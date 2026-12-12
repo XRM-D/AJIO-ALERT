@@ -965,11 +965,12 @@ async def _fetch_via_scraperapi(
     if cookie_header:
         base_headers["Cookie"] = cookie_header
 
-    attempts = []
+    attempts = [
+        ("scraperapi_in_json", {"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "desktop"}, False),
+    ]
     if cookie_header:
         attempts.append(("scraperapi_in_account_json", {"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "desktop", "keep_headers": "true"}, True))
     attempts.extend([
-        ("scraperapi_in_json", {"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "desktop"}, False),
         ("scraperapi_in_premium_json", {"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "desktop", "premium": "true", "keep_headers": "true"}, bool(cookie_header)),
         ("scraperapi_in_premium_html", {"api_key": scraperapi_key, "url": resolved_url, "country_code": "in", "device_type": "desktop", "premium": "true"}, False),
     ])

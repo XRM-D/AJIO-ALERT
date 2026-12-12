@@ -462,6 +462,7 @@ def main_menu_text(chat_id: int) -> str:
         interval = _get_interval_minutes(db)
         d_fee, free_min, p_fee = _get_fee_config(db)
         sapi_keys = _get_scraperapi_keys(db)
+        px_list = _get_proxies(db)
     finally:
         db.close()
 
