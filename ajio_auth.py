@@ -1,13 +1,6 @@
-"""
-Interactive In-Bot Ajio OTP Login Manager (Playwright)
-------------------------------------------------------
-Allows the Admin to log in to Ajio directly inside Telegram:
-  1. Send 10-digit mobile number -> Playwright opens ajio.com & triggers OTP
-  2. Send received OTP -> Playwright enters OTP, verifies login & saves ajio_cookies.json
-"""
-
 import asyncio
 import logging
+import os
 from typing import Dict, Optional, Tuple
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page, Playwright
 
@@ -17,14 +10,15 @@ logger = logging.getLogger("ajiopulse-auth")
 
 
 class AjioLoginSession:
-    def __init__(self, chat_id: int):
+    def __init__(self, chat_id: int, proxy_url: str = ""):
         self.chat_id = chat_id
+        self.proxy_url = (proxy_url or os.getenv("PROXY_URL", "")).strip()
         self.pw: Optional[Playwright] = None
         self.browser: Optional[Browser] = None
         self.context: Optional[BrowserContext] = None
         self.page: Optional[Page] = None
         self.phone: str = ""
-        self.step: str = "init"  # init -> waiting_otp -> done
+        self.step: str = "init"
         self._timeout_task: Optional[asyncio.Task] = None
 
     async def close(self):
@@ -46,27 +40,26 @@ class AjioLoginSession:
 
     async def _auto_expire(self, seconds: int = 240):
         await asyncio.sleep(seconds)
-        logger.info("Auto-closing expired Ajio login session for chat %s", self.chat_id)
         await self.close()
         ACTIVE_SESSIONS.pop(self.chat_id, None)
 
     async def start_and_send_otp(self, phone: str) -> Tuple[bool, str, Optional[bytes]]:
-        """
-        Opens ajio.com in headless Chromium with stealth flags, enters 10-digit phone,
-        clicks Continue to trigger OTP, and returns (ok, message, optional_screenshot_png).
-        """
         self.phone = phone
         try:
             self.pw = await async_playwright().start()
-            self.browser = await self.pw.chromium.launch(
-                headless=True,
-                args=[
+            launch_kwargs = {
+                "headless": True,
+                "args": [
                     "--no-sandbox",
                     "--disable-setuid-sandbox",
                     "--disable-blink-features=AutomationControlled",
                     "--disable-dev-shm-usage",
                 ],
-            )
+            }
+            if self.proxy_url:
+                launch_kwargs["proxy"] = {"server": self.proxy_url}
+
+            self.browser = await self.pw.chromium.launch(**launch_kwargs)
             self.context = await self.browser.new_context(
                 user_agent=(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -77,9 +70,7 @@ class AjioLoginSession:
                 timezone_id="Asia/Kolkata",
                 viewport={"width": 1366, "height": 900},
             )
-            await self.context.add_init_script(
-                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-            )
+            await self.context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
             self.page = await self.context.new_page()
 
             await self.page.goto("https://www.ajio.com/", wait_until="domcontentloaded", timeout=35000)
@@ -91,21 +82,13 @@ class AjioLoginSession:
                 await self.close()
                 return (
                     False,
-                    "Ajio ne Render ke cloud IP par 'Access Denied' (Akamai block) dikhaya. "
-                    "Agar ye baar-baar aaye toh PC/Kiwi Browser se `ajio_cookies.json` bhejein ya `QUICKCOMMERCE_API_KEY` use karein.",
+                    "Ajio ne cloud IP par Akamai 'Access Denied' dikhaya. "
+                    "⚙️ Settings mein <b>🔑 Set API Key</b> ya <b>🌐 Set Indian Proxy</b> daal dein!",
                     shot,
                 )
 
-            # Click Sign In / Join AJIO button
             clicked_signin = False
-            for sel in (
-                "#loginAjio",
-                "span#loginAjio",
-                "text=Sign In / Join AJIO",
-                "text=Sign In",
-                ".login-form-trigger",
-                "a[href*='login']",
-            ):
+            for sel in ("#loginAjio", "span#loginAjio", "text=Sign In / Join AJIO", "text=Sign In", ".login-form-trigger", "a[href*='login']"):
                 try:
                     loc = self.page.locator(sel).first
                     if await loc.is_visible(timeout=2500):
@@ -118,19 +101,12 @@ class AjioLoginSession:
             if not clicked_signin:
                 shot = await self.page.screenshot(type="png")
                 await self.close()
-                return False, "Ajio Sign-In button page par nahi mila (screenshot neeche hai).", shot
+                return False, "Ajio Sign-In button nahi mila (screenshot neeche hai).", shot
 
             await self.page.wait_for_timeout(2000)
 
-            # Enter 10-digit mobile number
             entered_phone = False
-            for sel in (
-                "input[name='username']",
-                "input[type='tel']",
-                "input[placeholder*='Mobile']",
-                "input[placeholder*='mobile']",
-                "input.username",
-            ):
+            for sel in ("input[name='username']", "input[type='tel']", "input[placeholder*='Mobile']", "input[placeholder*='mobile']", "input.username"):
                 try:
                     loc = self.page.locator(sel).first
                     if await loc.is_visible(timeout=2500):
@@ -147,15 +123,7 @@ class AjioLoginSession:
 
             await self.page.wait_for_timeout(800)
 
-            # Click Continue button
-            for sel in (
-                "input[type='submit']",
-                "button[type='submit']",
-                "input.login-btn",
-                "button:has-text('Continue')",
-                "input[value*='Continue']",
-                "button:has-text('CONTINUE')",
-            ):
+            for sel in ("input[type='submit']", "button[type='submit']", "input.login-btn", "button:has-text('Continue')", "input[value*='Continue']", "button:has-text('CONTINUE')"):
                 try:
                     loc = self.page.locator(sel).first
                     if await loc.is_visible(timeout=2000):
@@ -171,9 +139,7 @@ class AjioLoginSession:
 
             return (
                 True,
-                f"📲 <b>+91 {phone}</b> par OTP request bhej di gayi hai!\n"
-                "Ab apna <b>OTP</b> (sirf digits, e.g. <code>1234</code> ya <code>123456</code>) yahan reply karein.\n"
-                "<i>(Cancel karne ke liye /cancel_login bhejein)</i>",
+                f"📲 <b>+91 {phone}</b> par OTP bhej diya gaya hai! Ab OTP reply karein (ya /cancel_login).",
                 shot,
             )
         except Exception as exc:
@@ -187,21 +153,11 @@ class AjioLoginSession:
             return False, f"Ajio login error: {exc}", shot
 
     async def verify_otp_and_save(self, otp: str) -> Tuple[bool, str, Optional[bytes]]:
-        """Enters OTP into Ajio's verification box, submits, and saves logged-in session cookies."""
         if not self.page or not self.context:
             return False, "Login session expire ho gaya hai. Dobara /login karein.", None
-
         try:
-            # Handle either single OTP input or multi-box OTP inputs
             otp_entered = False
-            for sel in (
-                "input[name='otp']",
-                "input[placeholder*='OTP']",
-                "input[placeholder*='otp']",
-                "input.otp-input",
-                "input[type='tel']",
-                "input[type='number']",
-            ):
+            for sel in ("input[name='otp']", "input[placeholder*='OTP']", "input[placeholder*='otp']", "input.otp-input", "input[type='tel']", "input[type='number']"):
                 try:
                     locs = self.page.locator(sel)
                     cnt = await locs.count()
@@ -216,23 +172,11 @@ class AjioLoginSession:
                         break
                 except Exception:
                     continue
-
             if not otp_entered:
-                # Fallback: type directly into focused element
                 await self.page.keyboard.type(otp, delay=80)
 
             await self.page.wait_for_timeout(800)
-
-            # Click Start Shopping / Verify / Submit
-            for sel in (
-                "input[type='submit']",
-                "button[type='submit']",
-                "input[value*='START SHOPPING']",
-                "input[value*='Start Shopping']",
-                "button:has-text('START SHOPPING')",
-                "button:has-text('Verify')",
-                "button:has-text('Submit')",
-            ):
+            for sel in ("input[type='submit']", "button[type='submit']", "input[value*='START SHOPPING']", "input[value*='Start Shopping']", "button:has-text('START SHOPPING')", "button:has-text('Verify')", "button:has-text('Submit')"):
                 try:
                     loc = self.page.locator(sel).first
                     if await loc.is_visible(timeout=2000):
@@ -243,7 +187,6 @@ class AjioLoginSession:
 
             await self.page.wait_for_timeout(4500)
             shot = await self.page.screenshot(type="png")
-
             cookies = await self.context.cookies()
             ajio_cookies = [c for c in cookies if "ajio.com" in c.get("domain", "")]
             save_cookies(ajio_cookies)
@@ -251,9 +194,7 @@ class AjioLoginSession:
 
             return (
                 True,
-                f"✅ <b>Ajio Account Login Complete!</b>\n"
-                f"🔐 <b>{len(ajio_cookies)} session cookies</b> save ho gayi hain.\n"
-                f"Ab koi bhi Ajio link paste karke live price &amp; coupons track karein!",
+                f"✅ <b>Ajio Login Complete!</b> ({len(ajio_cookies)} cookies saved). Ab Ajio links paste karein!",
                 shot,
             )
         except Exception as exc:
@@ -264,8 +205,7 @@ class AjioLoginSession:
                 except Exception:
                     pass
             await self.close()
-            return False, f"OTP verify karte waqt error aaya: {exc}", shot
+            return False, f"OTP verify error: {exc}", shot
 
 
-# Active in-memory login sessions keyed by Telegram chat_id
 ACTIVE_SESSIONS: Dict[int, AjioLoginSession] = {}

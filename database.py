@@ -92,7 +92,7 @@ class Alert(Base):
     id = Column(Integer, primary_key=True, index=True)
     chat_id = Column(BigInteger, index=True, nullable=False)
     product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), index=True, nullable=False)
-    alert_type = Column(String(32), nullable=False)  # 'price', 'restock', 'coupon'
+    alert_type = Column(String(32), nullable=False)
     target_price = Column(Integer, nullable=True)
     target_size = Column(String(64), nullable=True)
     is_active = Column(Boolean, default=True)
@@ -113,11 +113,18 @@ def init_db():
     Base.metadata.create_all(bind=engine)
 
 
-def get_setting_int(db, key: str, default: int) -> int:
+def get_setting_str(db, key: str, default: str = "") -> str:
     row = db.query(BotSetting).filter(BotSetting.key == key).first()
-    if row:
+    if row and row.value is not None:
+        return str(row.value).strip()
+    return default
+
+
+def get_setting_int(db, key: str, default: int) -> int:
+    val = get_setting_str(db, key, "")
+    if val:
         try:
-            return int(row.value)
+            return int(val)
         except Exception:
             pass
     return default
@@ -126,7 +133,7 @@ def get_setting_int(db, key: str, default: int) -> int:
 def set_setting(db, key: str, value: str) -> None:
     row = db.query(BotSetting).filter(BotSetting.key == key).first()
     if row:
-        row.value = str(value)
+        row.value = str(value).strip()
     else:
-        db.add(BotSetting(key=key, value=str(value)))
+        db.add(BotSetting(key=key, value=str(value).strip()))
     db.commit()
