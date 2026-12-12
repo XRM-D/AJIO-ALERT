@@ -581,24 +581,176 @@ async def _fetch_via_playwright(
     return None
 
 
+
+
+async def check_scraperapi_credits(api_key: str) -> Tuple[bool, str]:
+    key = (api_key or "").strip()
+    if not key:
+        return False, "ScraperAPI Key set nahi hai."
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get("https://api.scraperapi.com/account", params={"api_key": key})
+            if resp.status_code == 200:
+                d = resp.json()
+                used = int(d.get("requestCount", 0) or 0)
+                limit = int(d.get("requestLimit", 0) or 0)
+                rem = max(0, limit - used)
+                return True, f"ScraperAPI: {rem:,} / {limit:,} credits left (Used: {used:,})"
+            return False, f"HTTP {resp.status_code}: {resp.text[:160]}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _parse_ajio_pdp_dict(data: Dict[str, Any], sku: str, source: str) -> Optional[Dict[str, Any]]:
+    if not isinstance(data, dict):
+        return None
+    price_obj = data.get("price") or {}
+    mrp_obj = data.get("wasPriceData") or data.get("mrp") or {}
+    selling_price = _parse_int(price_obj.get("value") if isinstance(price_obj, dict) else price_obj)
+    mrp = _parse_int(mrp_obj.get("value") if isinstance(mrp_obj, dict) else mrp_obj) or selling_price
+    if selling_price <= 0:
+        return None
+    images = data.get("images") or []
+    img_url = ""
+    if isinstance(images, list) and images and isinstance(images[0], dict):
+        img_url = str(images[0].get("url", ""))
+    brand = (
+        data.get("brandName")
+        or (data.get("fnlColorVariantData") or {}).get("brandName")
+        or "Ajio"
+    )
+    return {
+        "sku": sku,
+        "brand": str(brand),
+        "title": str(data.get("name") or f"Ajio Product {sku}"),
+        "image_url": img_url,
+        "current_price": selling_price,
+        "mrp": max(mrp, selling_price),
+        "sizes": _extract_sizes_from_json(data),
+        "coupons": _extract_coupons_from_json(data),
+        "source": source,
+    }
+
+
+def _extract_preloaded_state(html_text: str) -> Optional[Dict[str, Any]]:
+    m = re.search(r"window\.__PRELOADED_STATE__\s*=\s*(\{.*?\});\s*</script>", html_text, re.S)
+    if not m:
+        return None
+    try:
+        state = json.loads(m.group(1))
+        prod = state.get("product") or {}
+        if isinstance(prod, dict) and isinstance(prod.get("productDetails"), dict):
+            return prod["productDetails"]
+    except Exception:
+        return None
+    return None
+
+
+async def _fetch_via_scraperapi(
+    sku: str, resolved_url: str, scraperapi_key: str, cookies: List[Dict[str, Any]]
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Fetches live Ajio product JSON (full sizes, stock, coupons, MRP, selling price)
+    using ScraperAPI with Indian IP (country_code=in).
+    Tries low-cost JSON API first, then residential Indian IP (premium=true), then PDP HTML.
+    """
+    api_url = f"https://www.ajio.com/api/p/{sku}"
+    cookie_header = _cookies_to_header(cookies)
+    base_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-IN,en;q=0.9",
+        "Referer": resolved_url or "https://www.ajio.com/",
+    }
+    if cookie_header:
+        base_headers["Cookie"] = cookie_header
+
+    attempts = [
+        ("scraperapi_in_json", api_url, {"api_key": scraperapi_key, "url": api_url, "country_code": "in"}, False),
+        ("scraperapi_in_premium_json", api_url, {"api_key": scraperapi_key, "url": api_url, "country_code": "in", "premium": "true", "keep_headers": "true"}, True),
+        ("scraperapi_in_premium_html", resolved_url, {"api_key": scraperapi_key, "url": resolved_url, "country_code": "in", "premium": "true"}, False),
+    ]
+
+    last_err = ""
+    async with httpx.AsyncClient(timeout=65.0, follow_redirects=True) as client:
+        for label, target, params, send_hdrs in attempts:
+            try:
+                resp = await client.get(
+                    "https://api.scraperapi.com",
+                    params=params,
+                    headers=base_headers if send_hdrs else None,
+                )
+                if resp.status_code != 200:
+                    last_err = f"{label}: HTTP {resp.status_code}"
+                    continue
+
+                text = resp.text or ""
+                if "access denied" in text[:1000].lower() or "errors.edgesuite.net" in text[:1000].lower():
+                    last_err = f"{label}: Akamai Access Denied"
+                    continue
+
+                # Try JSON parse first
+                try:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        LAST_RAW_DEBUG["scraperapi_source"] = label
+                        LAST_RAW_DEBUG["scraperapi_keys"] = list(data.keys())[:30]
+                        parsed = _parse_ajio_pdp_dict(data, sku, label)
+                        if parsed:
+                            return parsed, ""
+                except Exception:
+                    pass
+
+                # Fallback: HTML __PRELOADED_STATE__
+                pdp_dict = _extract_preloaded_state(text)
+                if pdp_dict:
+                    LAST_RAW_DEBUG["scraperapi_source"] = label
+                    LAST_RAW_DEBUG["scraperapi_keys"] = list(pdp_dict.keys())[:30]
+                    parsed = _parse_ajio_pdp_dict(pdp_dict, sku, label)
+                    if parsed:
+                        return parsed, ""
+
+                last_err = f"{label}: parsed 0 price"
+            except Exception as exc:
+                last_err = f"{label}: {exc}"
+
+    return None, last_err
+
+
 async def fetch_ajio_product(
     url: str,
     api_key: str = "",
     proxy_url: str = "",
+    scraperapi_key: str = "",
 ) -> Dict[str, Any]:
     resolved_url = await resolve_short_url(url)
     sku = extract_ajio_sku(resolved_url)
     cookies = load_saved_cookies()
 
+    eff_sapi = (scraperapi_key or os.getenv("SCRAPERAPI_KEY", "")).strip()
     eff_key = (api_key or os.getenv("QUICKCOMMERCE_API_KEY", "")).strip()
     eff_proxy = (proxy_url or os.getenv("PROXY_URL", "")).strip()
 
-    qc_err = ""
+    err_notes = []
+    if eff_sapi:
+        res, sapi_err = await _fetch_via_scraperapi(sku, resolved_url, eff_sapi, cookies)
+        if res and res.get("current_price", 0) > 0:
+            res["resolved_url"] = resolved_url
+            return res
+        if sapi_err:
+            err_notes.append(f"ScraperAPI: {sapi_err}")
+
     if eff_key:
         res, qc_err = await _fetch_via_managed_api(sku, resolved_url, eff_key)
         if res and res.get("current_price", 0) > 0:
             res["resolved_url"] = resolved_url
             return res
+        if qc_err:
+            err_notes.append(f"QuickCommerce: {qc_err}")
 
     res = await _fetch_via_ajio_api(sku, cookies, proxy_url=eff_proxy)
     if res and res.get("current_price", 0) > 0:
@@ -610,7 +762,7 @@ async def fetch_ajio_product(
         res["resolved_url"] = resolved_url
         return res
 
-    detail = f" (API detail: {qc_err})" if qc_err else ""
+    detail = f" ({ ' | '.join(err_notes) })" if err_notes else ""
     raise RuntimeError(
         f"Ajio fetch failed{detail}. "
         "Bot ke ⚙️ Settings mein API Key ya Indian Proxy check karein."

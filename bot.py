@@ -47,6 +47,7 @@ from scraper import (
     DEFAULT_PLATFORM_FEE,
     calculate_final_bill,
     check_qc_credits,
+    check_scraperapi_credits,
     clear_cookies,
     extract_ajio_sku,
     extract_all_ajio_urls,
@@ -96,7 +97,8 @@ def _is_admin(chat_id: int) -> bool:
 def _get_runtime_creds(db):
     api_key = get_setting_str(db, "quickcommerce_api_key", os.getenv("QUICKCOMMERCE_API_KEY", ""))
     proxy_url = get_setting_str(db, "proxy_url", os.getenv("PROXY_URL", ""))
-    return api_key, proxy_url
+    scraperapi_key = get_setting_str(db, "scraperapi_key", os.getenv("SCRAPERAPI_KEY", ""))
+    return api_key, proxy_url, scraperapi_key
 
 
 def _get_fee_config(db):
@@ -148,8 +150,8 @@ def reschedule_monitor_job(app: Application, minutes: int) -> None:
 
 # ==================== CORE SCRAPE & FORMATTERS ====================
 async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None) -> Product:
-    api_key, proxy_url = _get_runtime_creds(db)
-    scraped = await fetch_ajio_product(url, api_key=api_key, proxy_url=proxy_url)
+    api_key, proxy_url, scraperapi_key = _get_runtime_creds(db)
+    scraped = await fetch_ajio_product(url, api_key=api_key, proxy_url=proxy_url, scraperapi_key=scraperapi_key)
     final_url = scraped.get("resolved_url") or url
     sku = scraped.get("sku") or extract_ajio_sku(final_url)
     now = datetime.now(timezone.utc)
@@ -251,12 +253,13 @@ def main_menu_text(chat_id: int) -> str:
         alert_count = db.query(Alert).filter(Alert.chat_id == chat_id, Alert.is_active == True).count()
         interval = _get_interval_minutes(db)
         d_fee, free_min, p_fee = _get_fee_config(db)
-        api_key, proxy_url = _get_runtime_creds(db)
+        api_key, proxy_url, scraperapi_key = _get_runtime_creds(db)
     finally:
         db.close()
 
     cookies_count = len(load_saved_cookies())
-    api_badge = "🟢 Connected" if api_key else "🔴 Not Set"
+    sapi_badge = "🟢 Connected" if scraperapi_key else "🔴 Not Set"
+    api_badge = "🟢 Connected" if api_key else "⚪ Off"
     cookie_badge = f"🟢 {cookies_count} cookies" if cookies_count > 0 else "🔴 Not Logged In"
     proxy_badge = "🟢 Active" if proxy_url else "⚪ Off"
 
@@ -264,8 +267,8 @@ def main_menu_text(chat_id: int) -> str:
         "🔥 <b>❰ AJIOPULSE PRO BOT ❱</b>\n"
         f"<blockquote>"
         f"📦 <b>Tracked Products:</b> {watch_count}  |  🔔 <b>Alerts:</b> {alert_count}\n"
-        f"🔑 <b>API Key:</b> {api_badge}  |  🌐 <b>Proxy:</b> {proxy_badge}\n"
-        f"🔐 <b>Ajio Account:</b> {cookie_badge}\n"
+        f"🚀 <b>ScraperAPI:</b> {sapi_badge}  |  🔑 <b>QC API:</b> {api_badge}\n"
+        f"🌐 <b>Proxy:</b> {proxy_badge}  |  🔐 <b>Cookies:</b> {cookie_badge}\n"
         f"⏱️ <b>Check Speed:</b> Every <b>{interval} min</b>\n"
         f"🚚 <b>Fees:</b> Delivery ₹{d_fee} (Free ₹{free_min}+) | Platform ₹{p_fee}"
         f"</blockquote>\n"
@@ -295,17 +298,19 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
 def settings_menu_text() -> str:
     db = SessionLocal()
     try:
-        api_key, proxy_url = _get_runtime_creds(db)
+        api_key, proxy_url, scraperapi_key = _get_runtime_creds(db)
         d_fee, free_min, p_fee = _get_fee_config(db)
     finally:
         db.close()
 
+    masked_sapi = (scraperapi_key[:6] + "••••" + scraperapi_key[-4:]) if len(scraperapi_key) >= 12 else ("Set" if scraperapi_key else "Not Set")
     masked_key = (api_key[:6] + "••••" + api_key[-4:]) if len(api_key) >= 12 else ("Set" if api_key else "Not Set")
     cookies_count = len(load_saved_cookies())
 
     return (
         "⚙️ <b>❰ BOT ADMIN SETTINGS ❱</b>\n"
         f"<blockquote>"
+        f"🚀 <b>ScraperAPI Key (5,000 Free):</b> <code>{html.escape(masked_sapi)}</code>\n"
         f"🔑 <b>QuickCommerce API Key:</b> <code>{html.escape(masked_key)}</code>\n"
         f"🔐 <b>Ajio Account Cookies:</b> {cookies_count} loaded\n"
         f"🌐 <b>Indian Proxy:</b> {'Configured' if proxy_url else 'Not Set'}\n"
@@ -318,13 +323,15 @@ def settings_menu_text() -> str:
 def settings_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [styled_btn("🔑 Set / Update API Key", callback_data="cfg:api_key", style="success")],
+            [styled_btn("🚀 Set ScraperAPI Key (5,000 Free)", callback_data="cfg:scraperapi", style="success")],
+            [styled_btn("🔑 Set QuickCommerce API Key", callback_data="cfg:api_key", style="primary")],
             [styled_btn("🇮🇳 Auto-Find Free Indian IP", callback_data="cfg:find_ip", style="success")],
             [styled_btn("🔐 Ajio Account Login (OTP)", callback_data="menu:login", style="success")],
             [styled_btn("🌐 Set Manual Proxy URL", callback_data="cfg:proxy", style="primary"),
              styled_btn("🚚 Set Delivery & Fees", callback_data="cfg:fees", style="primary")],
             [styled_btn("🧪 Check API Credits", callback_data="cfg:credits", style="primary")],
-            [styled_btn("🗑️ Clear API Key / Proxy / Cookies", callback_data="cfg:clear_all", style="danger")],
+            [styled_btn("🧹 Clear Proxy Only", callback_data="cfg:clear_proxy", style="primary"),
+             styled_btn("🗑️ Clear All", callback_data="cfg:clear_all", style="danger")],
             [styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
         ]
     )
@@ -711,7 +718,8 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     tg_file = await doc.get_file()
     raw = await tg_file.download_as_bytearray()
     try:
-        cookies = json.loads(raw.decode("utf-8"))
+        parsed_json = json.loads(raw.decode("utf-8"))
+        cookies = parsed_json["cookies"] if isinstance(parsed_json, dict) and isinstance(parsed_json.get("cookies"), list) else parsed_json
         if not isinstance(cookies, list):
             raise ValueError("JSON must be a list of cookie objects")
         save_cookies(cookies)
@@ -732,6 +740,21 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat_id in PENDING_INPUT:
         state_obj = PENDING_INPUT.pop(chat_id)
         mode = state_obj.get("mode")
+
+        if mode == "scraperapi":
+            db = SessionLocal()
+            try:
+                set_setting(db, "scraperapi_key", text)
+            finally:
+                db.close()
+            ok, info = await check_scraperapi_credits(text)
+            badge = "✅ Verified!" if ok else "⚠️ Saved (check key)"
+            await update.message.reply_text(
+                f"🚀 <b>ScraperAPI Key {badge}</b>\n<blockquote><code>{html.escape(info)}</code></blockquote>\nAb koi bhi Ajio app ya web link paste karke test karein!",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Main Menu", callback_data="menu:home", style="success")]]),
+            )
+            return
 
         if mode == "api_key":
             db = SessionLocal()
@@ -786,7 +809,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             db = SessionLocal()
             try:
-                _, proxy_url = _get_runtime_creds(db)
+                _, proxy_url, _ = _get_runtime_creds(db)
             finally:
                 db.close()
             fallback_proxies = []
@@ -930,6 +953,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if sess:
                     await sess.close()
                 await q.message.reply_text("❌ Cancelled.", reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")]]))
+            elif sub == "scraperapi":
+                PENDING_INPUT[chat_id] = {"mode": "scraperapi"}
+                await q.message.reply_text(
+                    "🚀 Apna <b>ScraperAPI Key</b> yahin chat mein paste kar dein (5,000 free Indian-IP credits):",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
+                )
             elif sub == "api_key":
                 PENDING_INPUT[chat_id] = {"mode": "api_key"}
                 await q.message.reply_text(
@@ -954,14 +984,26 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
                 )
             elif sub == "credits":
-                api_key, _ = _get_runtime_creds(db)
-                ok, info = await check_qc_credits(api_key)
-                await q.message.reply_text(f"🧪 <b>API Credit Status:</b>\n<code>{html.escape(info)}</code>", parse_mode=ParseMode.HTML)
+                api_key, _, scraperapi_key = _get_runtime_creds(db)
+                lines = ["🧪 <b>API Credit Status:</b>"]
+                if scraperapi_key:
+                    _, s_info = await check_scraperapi_credits(scraperapi_key)
+                    lines.append(f"• {html.escape(s_info)}")
+                if api_key:
+                    _, q_info = await check_qc_credits(api_key)
+                    lines.append(f"• QuickCommerce: {html.escape(q_info)}")
+                if len(lines) == 1:
+                    lines.append("• Koi API key set nahi hai.")
+                await q.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+            elif sub == "clear_proxy":
+                set_setting(db, "proxy_url", "")
+                await q.message.reply_text("🧹 Proxy URL clear kar diya gaya hai (API Keys &amp; Cookies safe hain).", parse_mode=ParseMode.HTML, reply_markup=settings_menu_keyboard())
             elif sub == "clear_all":
+                set_setting(db, "scraperapi_key", "")
                 set_setting(db, "quickcommerce_api_key", "")
                 set_setting(db, "proxy_url", "")
                 clear_cookies()
-                await q.message.reply_text("🗑️ API Key, Proxy, aur Cookies clear kar di gayi hain.", reply_markup=settings_menu_keyboard())
+                await q.message.reply_text("🗑️ Sabhi API Keys, Proxy, aur Cookies clear kar di gayi hain.", reply_markup=settings_menu_keyboard())
 
         elif action == "menu":
             sub = parts[1]
