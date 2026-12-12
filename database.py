@@ -11,6 +11,8 @@ from sqlalchemy import (
     Text,
     ForeignKey,
     UniqueConstraint,
+    inspect as sa_inspect,
+    text as sa_text,
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship
 
@@ -93,8 +95,9 @@ class Alert(Base):
     chat_id = Column(BigInteger, index=True, nullable=False)
     product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), index=True, nullable=False)
     alert_type = Column(String(32), nullable=False)
-    target_price = Column(Integer, nullable=True)
-    target_size = Column(String(64), nullable=True)
+    target_price = Column(Integer, nullable=True)  # 0 or None = Any price (notify on stock/restock)
+    target_size = Column(String(64), nullable=True)  # "ALL" or specific size
+    check_interval_min = Column(Integer, default=5)
     is_active = Column(Boolean, default=True)
     last_triggered_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
@@ -109,8 +112,22 @@ class BotSetting(Base):
     value = Column(Text, nullable=False)
 
 
+def _auto_migrate_columns():
+    """Safely adds new columns on existing SQLite/Postgres databases without losing data."""
+    try:
+        insp = sa_inspect(engine)
+        if "alerts" in insp.get_table_names():
+            cols = {c["name"] for c in insp.get_columns("alerts")}
+            if "check_interval_min" not in cols:
+                with engine.begin() as conn:
+                    conn.execute(sa_text("ALTER TABLE alerts ADD COLUMN check_interval_min INTEGER DEFAULT 5"))
+    except Exception:
+        pass
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
+    _auto_migrate_columns()
 
 
 def get_setting_str(db, key: str, default: str = "") -> str:

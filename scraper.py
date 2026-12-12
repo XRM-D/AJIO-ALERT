@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 import httpx
@@ -22,6 +23,14 @@ AJIO_URL_REGEX = re.compile(
 # Stores last raw Ajio API response keys for /debug_last
 LAST_RAW_DEBUG: Dict[str, Any] = {}
 _KEY_RR_IDX = 0
+_SCREENSHOT_CACHE: Dict[str, Tuple[float, bytes]] = {}
+_SCREENSHOT_TTL_SEC = 600
+
+
+def is_product_out_of_stock(sizes: List[Dict[str, Any]]) -> bool:
+    if not sizes:
+        return False
+    return not any(bool(s.get("in_stock")) for s in sizes)
 
 DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -902,7 +911,7 @@ async def fetch_ajio_product(
 
 
 async def _playwright_readonly_screenshot(url: str, scraperapi_key: str) -> Tuple[Optional[bytes], str]:
-    """Read-only Playwright fallback screenshot routed via ScraperAPI's Indian proxy port."""
+    """Fast read-only Playwright screenshot via ScraperAPI Indian proxy with resource blocking."""
     try:
         from playwright.async_api import async_playwright
     except Exception as exc:
@@ -928,52 +937,89 @@ async def _playwright_readonly_screenshot(url: str, scraperapi_key: str) -> Tupl
                 }
             ctx = await browser.new_context(**ctx_kwargs)
             page = await ctx.new_page()
-            await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-            await page.wait_for_timeout(4500)
+
+            async def _block_heavy(route):
+                if route.request.resource_type in ("media", "font", "websocket"):
+                    await route.abort()
+                elif any(ad in route.request.url.lower() for ad in ("google-analytics", "doubleclick", "facebook", "hotjar", "clarity", "gtm.js")):
+                    await route.abort()
+                else:
+                    await route.continue_()
+
+            await page.route("**/*", _block_heavy)
+            await page.goto(url, wait_until="domcontentloaded", timeout=22000)
+            await page.wait_for_timeout(1800)
             png = await page.screenshot(type="png", full_page=False)
             await browser.close()
             if png and png[:8] == b"\x89PNG\r\n\x1a\n":
                 return png, ""
             return None, "Empty screenshot"
     except Exception as exc:
-        return None, str(exc)[:180]
+        return None, str(exc)[:140]
+
+
+async def _scraperapi_screenshot(url: str, key: str) -> Tuple[Optional[bytes], str]:
+    try:
+        async with httpx.AsyncClient(timeout=28.0, follow_redirects=True) as client:
+            resp = await client.get(
+                "https://api.scraperapi.com",
+                params={
+                    "api_key": key,
+                    "url": url,
+                    "country_code": "in",
+                    "device_type": "mobile",
+                    "premium": "true",
+                    "render": "true",
+                    "screenshot": "true",
+                },
+            )
+            if resp.status_code == 200 and resp.content[:8] == b"\x89PNG\r\n\x1a\n":
+                return resp.content, ""
+            return None, f"ScraperAPI HTTP {resp.status_code}"
+    except Exception as exc:
+        return None, str(exc)[:120]
 
 
 async def fetch_ajio_page_screenshot(
-    url: str, scraperapi_key: str = "", scraperapi_keys: Optional[List[str]] = None
+    url: str,
+    scraperapi_key: str = "",
+    scraperapi_keys: Optional[List[str]] = None,
+    force_refresh: bool = False,
 ) -> Tuple[Optional[bytes], str]:
-    """Captures a read-only PNG screenshot of the live Ajio web page via ScraperAPI key pool with Playwright fallback."""
+    """Fast read-only PNG screenshot: 10-min instant cache + parallel race (Playwright proxy vs ScraperAPI)."""
+    now = time.time()
+    if not force_refresh and url in _SCREENSHOT_CACHE:
+        ts, cached_png = _SCREENSHOT_CACHE[url]
+        if (now - ts) < _SCREENSHOT_TTL_SEC:
+            return cached_png, ""
+
     key_list = _rotate_keys(list(scraperapi_keys or []) + ([scraperapi_key] if scraperapi_key else []))
     if not key_list:
         return None, "ScraperAPI Key set nahi hai."
 
-    last_err = ""
-    async with httpx.AsyncClient(timeout=85.0, follow_redirects=True) as client:
-        for key in key_list:
-            for dev in ("mobile", "desktop"):
+    key = key_list[0]
+    t_pw = asyncio.create_task(_playwright_readonly_screenshot(url, key))
+    t_api = asyncio.create_task(_scraperapi_screenshot(url, key))
+    tasks = {t_pw, t_api}
+    errors = []
+
+    try:
+        while tasks:
+            done, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
                 try:
-                    resp = await client.get(
-                        "https://api.scraperapi.com",
-                        params={
-                            "api_key": key,
-                            "url": url,
-                            "country_code": "in",
-                            "device_type": dev,
-                            "premium": "true",
-                            "render": "true",
-                            "screenshot": "true",
-                        },
-                    )
-                    if resp.status_code == 200 and resp.content[:8] == b"\x89PNG\r\n\x1a\n":
-                        return resp.content, ""
-                    last_err = f"ScraperAPI HTTP {resp.status_code}"
-                    if resp.status_code in (401, 403, 429):
-                        break
+                    png, err = t.result()
                 except Exception as exc:
-                    last_err = str(exc)[:140]
+                    png, err = None, str(exc)[:100]
+                if png:
+                    for rem in tasks:
+                        rem.cancel()
+                    _SCREENSHOT_CACHE[url] = (time.time(), png)
+                    return png, ""
+                if err:
+                    errors.append(err)
+    finally:
+        for rem in tasks:
+            rem.cancel()
 
-    png, pw_err = await _playwright_readonly_screenshot(url, key_list[0])
-    if png:
-        return png, ""
-
-    return None, f"{last_err} | Fallback: {pw_err}"
+    return None, " | ".join(errors) or "Screenshot failed"
