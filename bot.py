@@ -74,6 +74,7 @@ RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "730"))
 MAX_API_KEYS = 25
 MAX_PROXIES = 100
 LAST_PROXY_RESULTS: Dict[str, Dict[str, Any]] = {}
+LAST_UI_MSGS: Dict[int, List[int]] = {}  # Tracks active UI messages per chat for clean auto-erase
 IST = timezone(timedelta(hours=5, minutes=30))
 
 # Interactive chat input states & runtime monitor telemetry
@@ -463,6 +464,11 @@ def main_menu_text(chat_id: int) -> str:
         d_fee, free_min, p_fee = _get_fee_config(db)
         sapi_keys = _get_scraperapi_keys(db)
         px_list = _get_proxies(db)
+        latest_p = db.query(Product).order_by(Product.last_checked_at.desc()).first()
+        if latest_p and latest_p.last_checked_at:
+            last_scrape_str = f"{_fmt_ist_time(latest_p.last_checked_at)} ({_time_ago(latest_p.last_checked_at)})"
+        else:
+            last_scrape_str = "Not scraped yet"
     finally:
         db.close()
 
@@ -478,6 +484,7 @@ def main_menu_text(chat_id: int) -> str:
         f"🚀 ScraperAPI Pool: {sapi_badge}   |   🌐 Proxies: {len(px_list)}\n"
         f"🍪 Ajio Cookies: {cookie_badge}\n"
         f"⏱️ Default Speed: Every {interval}m\n"
+        f"🕒 Last Scrape: {last_scrape_str}\n"
         f"🧾 Charges: Delivery FREE (coupon / ≥₹{free_min}) · Platform ₹{p_fee}"
         f"</b></blockquote>\n"
         "<b>👇 Koi bhi Ajio App ya Web link paste karein (ek saath 25 links tak)!</b>"
@@ -1384,24 +1391,74 @@ async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon:
     kb = product_keyboard(p, active_alert=al)
     img = _upgrade_ajio_image_hd(p.image_url or "")
     col_s = f" [{p.color}]" if getattr(p, "color", "") else ""
-    if img.startswith("http"):
-        try:
-            await bot.send_photo(
-                chat_id=chat_id,
-                photo=img,
-                caption=f"<b>🛍️ {html.escape(p.brand.upper())}{html.escape(col_s)} — {html.escape(p.title[:80])}</b>",
-                parse_mode=ParseMode.HTML,
-            )
-        except Exception as exc:
-            logger.debug("send_photo skipped: %s", exc)
+    await _cleanup_ui_msgs(bot, chat_id)
     if delete_msg:
         try:
             await delete_msg.delete()
         except Exception:
             pass
-    await _send_rich_html(bot, chat_id, rich_html, fallback_html, reply_markup=kb)
+    if img.startswith("http"):
+        try:
+            ph = await bot.send_photo(
+                chat_id=chat_id,
+                photo=img,
+                caption=f"<b>🛍️ {html.escape(p.brand.upper())}{html.escape(col_s)} — {html.escape(p.title[:80])}</b>",
+                parse_mode=ParseMode.HTML,
+            )
+            _track_ui_msg(chat_id, ph.message_id)
+        except Exception as exc:
+            logger.debug("send_photo skipped: %s", exc)
+    await _send_rich_html(bot, chat_id, rich_html, fallback_html, reply_markup=kb, clean_prev=False, track_ui=True)
 
 
+
+
+
+
+def _track_ui_msg(chat_id: int, msg_id: Optional[int]) -> None:
+    if not chat_id or not msg_id:
+        return
+    lst = LAST_UI_MSGS.setdefault(chat_id, [])
+    if msg_id not in lst:
+        lst.append(msg_id)
+    if len(lst) > 12:
+        del lst[:-12]
+
+
+async def _cleanup_ui_msgs(bot, chat_id: int, keep_msg_id: Optional[int] = None) -> None:
+    """Deletes previous bot UI messages so the chat stays spotless like a native app (never deletes alert notifications)."""
+    ids = list(LAST_UI_MSGS.get(chat_id) or [])
+    if not ids:
+        return
+    remaining = []
+    for mid in ids:
+        if keep_msg_id and mid == keep_msg_id:
+            remaining.append(mid)
+            continue
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=mid)
+        except Exception:
+            pass
+    LAST_UI_MSGS[chat_id] = remaining
+
+
+async def _send_ui_text(
+    bot,
+    chat_id: int,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    clean_prev: bool = True,
+) -> Optional[int]:
+    if clean_prev:
+        await _cleanup_ui_msgs(bot, chat_id)
+    msg = await bot.send_message(
+        chat_id=chat_id,
+        text=text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=reply_markup,
+    )
+    _track_ui_msg(chat_id, msg.message_id)
+    return msg.message_id
 
 
 async def _send_rich_html(
@@ -1410,8 +1467,12 @@ async def _send_rich_html(
     rich_html: str,
     fallback_html: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
-) -> bool:
+    clean_prev: bool = True,
+    track_ui: bool = True,
+) -> Optional[int]:
     """Sends a native Telegram Bot API 10.1+ Rich Message (real bordered <table>) with automatic HTML fallback."""
+    if clean_prev:
+        await _cleanup_ui_msgs(bot, chat_id)
     if TELEGRAM_BOT_TOKEN and rich_html:
         try:
             payload: Dict[str, Any] = {
@@ -1426,18 +1487,25 @@ async def _send_rich_html(
                 json=payload,
                 timeout=12.0,
             )
-            if resp.status_code == 200 and resp.json().get("ok"):
-                return True
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get("ok"):
+                    mid = (data.get("result") or {}).get("message_id")
+                    if track_ui and mid:
+                        _track_ui_msg(chat_id, mid)
+                    return mid
             logger.debug("sendRichMessage fallback (%s): %s", resp.status_code, resp.text[:160])
         except Exception as exc:
             logger.debug("sendRichMessage error fallback: %s", exc)
-    await bot.send_message(
+    msg = await bot.send_message(
         chat_id=chat_id,
         text=fallback_html,
         parse_mode=ParseMode.HTML,
         reply_markup=reply_markup,
     )
-    return False
+    if track_ui:
+        _track_ui_msg(chat_id, msg.message_id)
+    return msg.message_id
 
 
 async def _edit_rich_html(
@@ -1644,9 +1712,10 @@ def _render_single_alert_manager(a: Alert) -> Tuple[str, InlineKeyboardMarkup]:
 
 # ==================== COMMANDS ====================
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
+    await _send_ui_text(
+        context.bot,
+        update.effective_chat.id,
         main_menu_text(update.effective_chat.id),
-        parse_mode=ParseMode.HTML,
         reply_markup=main_menu_keyboard(),
     )
 
@@ -1665,7 +1734,7 @@ async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _is_admin(update.effective_chat.id):
         await update.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
         return
-    await update.message.reply_text(settings_menu_text(), parse_mode=ParseMode.HTML, reply_markup=settings_menu_keyboard())
+    await _send_ui_text(context.bot, update.effective_chat.id, settings_menu_text(), reply_markup=settings_menu_keyboard())
 
 
 async def cmd_setkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1811,7 +1880,7 @@ async def _send_watchlist(chat_id: int, reply_fn, bot=None):
         db.close()
 
 
-async def _send_alerts(chat_id: int, reply_fn):
+async def _send_alerts(chat_id: int, reply_fn, bot=None):
     db = SessionLocal()
     try:
         alerts = db.query(Alert).filter(Alert.chat_id == chat_id).order_by(Alert.id.desc()).all()
@@ -1918,7 +1987,7 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await _send_alerts(update.effective_chat.id, update.message.reply_text)
+    await _send_alerts(update.effective_chat.id, update.message.reply_text, bot=context.bot)
 
 
 async def cmd_export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2280,7 +2349,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
 
             if sub == "api_menu":
-                wait = await q.message.reply_text("<b>🧪 Saari API keys ke live credits check ho rahe hain...</b>", parse_mode=ParseMode.HTML)
+                await _cleanup_ui_msgs(context.bot, chat_id)
+                wait = await context.bot.send_message(chat_id, "<b>🧪 Saari API keys ke live credits check ho rahe hain...</b>", parse_mode=ParseMode.HTML)
+                _track_ui_msg(chat_id, wait.message_id)
                 text, kb = await _render_api_manager(db)
                 await _edit_card(wait, text, kb)
             elif sub == "api_add":
@@ -2355,7 +2426,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await _edit_rich_html(q.message, f"<p><b>🧹 All {cnt} proxies removed!</b></p>" + rich_h, f"<b>🧹 All {cnt} proxies removed!</b>\n\n" + fb_h, kb)
             elif sub == "cookie_menu":
                 text, kb = _render_cookie_manager()
-                await q.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+                await _send_ui_text(context.bot, chat_id, text, reply_markup=kb)
             elif sub == "cookie_add":
                 await q.message.reply_text(
                     "<b>🍪 Apni Ajio <code>.json</code> cookie file yahin chat mein attach/send karein — wo automatically DB mein permanently save ho jayegi!</b>",
@@ -2388,7 +2459,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif action == "menu":
             sub = parts[1] if len(parts) > 1 else "home"
             if sub == "home":
-                await q.message.reply_text(main_menu_text(chat_id), parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard())
+                await _send_ui_text(context.bot, chat_id, main_menu_text(chat_id), reply_markup=main_menu_keyboard())
             elif sub == "status":
                 rich_h, fb_h, kb = _render_status_rich_bundle(chat_id)
                 await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
@@ -2399,11 +2470,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if not _is_admin(chat_id):
                     await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
                     return
-                await q.message.reply_text(settings_menu_text(), parse_mode=ParseMode.HTML, reply_markup=settings_menu_keyboard())
+                await _send_ui_text(context.bot, chat_id, settings_menu_text(), reply_markup=settings_menu_keyboard())
             elif sub == "list":
                 await _send_watchlist(chat_id, q.message.reply_text, bot=context.bot)
             elif sub == "alerts":
-                await _send_alerts(chat_id, q.message.reply_text)
+                await _send_alerts(chat_id, q.message.reply_text, bot=context.bot)
             elif sub == "csv":
                 await _send_csv_export(chat_id, context.bot)
             elif sub == "latex":
@@ -2414,7 +2485,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await _edit_card(wait, f"<b>✅ Done! {cnt} product(s) refreshed live.</b>", InlineKeyboardMarkup([[styled_btn("📡 View Status", callback_data="menu:status", style="primary")]]))
             elif sub == "speed":
                 cur = _get_interval_minutes(db)
-                await q.message.reply_text(f"<b>⏱️ Default Auto-Check Speed\nCurrent: Every {cur} min</b>", parse_mode=ParseMode.HTML, reply_markup=speed_keyboard(cur))
+                await _send_ui_text(context.bot, chat_id, f"<b>⏱️ Default Auto-Check Speed\nCurrent: Every {cur} min</b>", reply_markup=speed_keyboard(cur))
 
         elif action == "logs":
             sub = parts[1] if len(parts) > 1 else "all"
@@ -2482,15 +2553,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             p = db.query(Product).filter(Product.id == pid).first()
             if p:
                 sel = SELECTED_COUPON.get((chat_id, pid), "")
-                al = _get_user_alert(db, chat_id, p.id)
-                await _edit_rich_html(q.message, format_product_card_rich(p, db=db, selected_coupon=sel, active_alert=al), format_product_card(p, db=db, selected_coupon=sel, active_alert=al), product_keyboard(p, active_alert=al))
+                await _send_product_card(context.bot, chat_id, p, db, selected_coupon=sel)
 
         elif action == "colors":
             pid = int(parts[1])
             p = db.query(Product).filter(Product.id == pid).first()
             if p:
                 text, kb = _render_color_picker(p)
-                await q.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+                await _send_ui_text(context.bot, chat_id, text, reply_markup=kb)
 
         elif action == "pick_col":
             pid, cidx = int(parts[1]), int(parts[2])
@@ -2618,7 +2688,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             al = db.query(Alert).filter(Alert.id == aid, Alert.chat_id == chat_id).first()
             if al:
                 t_msg, kb = _render_single_alert_manager(al)
-                await q.message.reply_text(t_msg, parse_mode=ParseMode.HTML, reply_markup=kb)
+                await _send_ui_text(context.bot, chat_id, t_msg, reply_markup=kb)
             else:
                 await q.message.reply_text("<b>⚠️ Alert delete ho chuka hai ya nahi mila.</b>", parse_mode=ParseMode.HTML)
 
@@ -2874,7 +2944,7 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                     fb_msg = f"{reason}\n\n" + format_product_card(prod, db=ldb, active_alert=al)
                     rich_msg = f"<p>{reason}</p>" + format_product_card_rich(prod, db=ldb, active_alert=al)
                     try:
-                        await _send_rich_html(context.bot, al.chat_id, rich_msg, fb_msg, reply_markup=alert_notification_keyboard(prod, al))
+                        await _send_rich_html(context.bot, al.chat_id, rich_msg, fb_msg, reply_markup=alert_notification_keyboard(prod, al), clean_prev=False, track_ui=False)
                         al.last_triggered_at = now
                         ldb.commit()
                         verdicts.append(f"🔔 Alert Sent! (Size {tgt_sz_raw} · ₹{prod.current_price:,})")
