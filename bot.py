@@ -48,6 +48,7 @@ from scraper import (
     clear_cookies,
     extract_ajio_sku,
     extract_all_ajio_urls,
+    fetch_ajio_page_screenshot,
     fetch_ajio_product,
     load_saved_cookies,
     save_cookies,
@@ -65,6 +66,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 # Interactive chat input states:
 # PENDING_INPUT[chat_id] = {"mode": "price"|"scraperapi"|"fees", "product_id": int}
 PENDING_INPUT: Dict[int, dict] = {}
+SELECTED_COUPON: Dict[tuple, str] = {}
 
 _BTN_HAS_NATIVE_STYLE = "style" in inspect.signature(InlineKeyboardButton.__init__).parameters
 
@@ -322,78 +324,126 @@ def settings_menu_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def format_product_card(p: Product) -> str:
+def _receipt_line(label: str, value: str, width: int = 29) -> str:
+    gap = max(1, width - len(label) - len(value))
+    return f"{label}{' ' * gap}{value}"
+
+
+def format_product_card(p: Product, db=None, selected_coupon: str = "") -> str:
     sizes = json.loads(p.sizes_json or "[]")
     coupons = json.loads(p.coupons_json or "[]")
-    bill = calculate_final_bill(p.current_price, coupons, p.delivery_fee or 0, DEFAULT_FREE_DELIVERY_MIN, p.platform_fee or 0)
+    if db is not None:
+        d_cfg, free_min, p_cfg = _get_fee_config(db)
+    else:
+        d_cfg, free_min, p_cfg = DEFAULT_DELIVERY_FEE, DEFAULT_FREE_DELIVERY_MIN, DEFAULT_PLATFORM_FEE
+
+    eff_deliv = p.delivery_fee if p.delivery_fee else d_cfg
+    eff_plat = p.platform_fee if p.platform_fee else p_cfg
+    bill = calculate_final_bill(
+        p.current_price, coupons, eff_deliv, free_min, eff_plat, selected_coupon=selected_coupon
+    )
 
     in_stock = [s["size"] for s in sizes if s.get("in_stock")]
     oos = [s["size"] for s in sizes if not s.get("in_stock")]
-
     if sizes:
-        size_block = (
-            f"\n<blockquote>"
-            f"<b>👟 SIZES ({len(in_stock)}/{len(sizes)} IN STOCK)</b>\n"
-            f"✅ <b>Available:</b> {', '.join(in_stock) if in_stock else 'None'}\n"
-            f"❌ <b>Sold Out:</b> {', '.join(oos) if oos else 'None'}"
-            f"</blockquote>"
-        )
+        in_txt = ", ".join(in_stock[:8]) if in_stock else "None"
+        out_txt = ", ".join(oos[:8]) if oos else "None"
+        size_line = f"👟 <b>In Stock:</b> <code>{html.escape(in_txt)}</code>  ·  <b>Out:</b> {html.escape(out_txt)}"
     else:
-        size_block = "\n<blockquote><b>👟 SIZES:</b> Not listed for this SKU</blockquote>"
+        size_line = "👟 <b>Sizes:</b> Check on Ajio"
 
+    sep = "─" * 29
+    rec_lines = [
+        "AJIO ORDER BILL",
+        sep,
+        _receipt_line("Selling Price", f"₹{bill['selling_price']:,}"),
+    ]
     if bill["best_coupon_code"] and bill["best_coupon_savings"] > 0:
-        tag = " <i>(New Acc)</i>" if bill["best_is_new_user"] else ""
-        extra = f" · +{len(coupons) - 1} offers" if len(coupons) > 1 else ""
-        coupon_line = f"🎟️ <b>Best Coupon:</b> <code>{html.escape(bill['best_coupon_code'])}</code>{tag} <b>(-₹{bill['best_coupon_savings']:,})</b>{extra}"
-    elif coupons:
-        coupon_line = f"🎟️ <b>Offers:</b> {len(coupons)} live (tap Bill &amp; All Coupons)"
+        c_lbl = f"Coupon ({bill['best_coupon_code'][:10]})"
+        rec_lines.append(_receipt_line(c_lbl, f"-₹{bill['best_coupon_savings']:,}"))
+    elif selected_coupon == "__NONE__":
+        rec_lines.append(_receipt_line("Coupon", "None"))
     else:
-        coupon_line = "🎟️ <b>Coupons:</b> No active discount coupon"
+        rec_lines.append(_receipt_line("Coupon", "None"))
 
-    all_user_line = ""
-    if bill["best_is_new_user"] and bill["best_all_user_code"]:
-        all_user_line = f"\n👤 <b>All-User Bill:</b> ₹{bill['best_all_user_payable']:,} <i>(via <code>{html.escape(bill['best_all_user_code'])}</code> -₹{bill['best_all_user_savings']:,})</i>"
+    deliv_val = "FREE" if "FREE" in bill["delivery_reason"] else (f"₹{bill['delivery_fee']}" if bill["delivery_fee"] > 0 else "Ajio Bag")
+    rec_lines.append(_receipt_line("Delivery Fee", deliv_val))
 
-    deliv_txt = f"<b>{html.escape(bill['delivery_reason'])}</b> ✅" if "FREE" in bill["delivery_reason"] else html.escape(bill["delivery_reason"])
-    hike_line = "\n⚠️ <b>PRE-SALE PRICE HIKE DETECTED!</b>" if p.pre_sale_hike else ""
-    plat_line = f"🧾 <b>Platform Fee:</b> ₹{bill['platform_fee']}\n" if bill["platform_fee"] > 0 else ""
+    if bill["platform_fee"] > 0:
+        rec_lines.append(_receipt_line("Platform Fee", f"₹{bill['platform_fee']}"))
+
+    rec_lines.extend([
+        sep,
+        _receipt_line("FINAL PAYABLE", f"₹{bill['final_payable']:,}"),
+    ])
+    receipt_block = "<pre>" + html.escape("\n".join(rec_lines)) + "</pre>"
+
+    hike_line = "\n⚠️ <b>PRE-SALE PRICE HIKE!</b>" if p.pre_sale_hike else ""
     checked_ist = datetime.now(IST).strftime("%I:%M %p IST")
 
     return (
-        f"🛍️ <b>{html.escape(p.brand.upper())}</b>\n"
-        f"{html.escape(p.title)}\n"
-        f"<blockquote>"
-        f"💰 <b>Price:</b> <b>₹{p.current_price:,}</b>  <s>₹{p.mrp:,}</s>  <i>({p.discount_pct}% OFF)</i>\n"
-        f"📊 <b>Low:</b> ₹{p.all_time_low:,}  ·  <b>High:</b> ₹{p.all_time_high:,}  ·  <b>Avg:</b> ₹{p.avg_price:,}\n"
-        f"{coupon_line}\n"
-        f"🚚 <b>Delivery:</b> {deliv_txt}\n"
-        f"{plat_line}"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"💳 <b>FINAL PAYABLE: ₹{bill['final_payable']:,}</b>"
-        f"{all_user_line}"
-        f"{hike_line}"
-        f"</blockquote>"
-        f"{size_block}\n"
-        f"<i>🕒 Checked: {checked_ist}</i>"
+        f"🛍️ <b>{html.escape(p.brand.upper())}</b> — {html.escape(p.title[:65])}\n"
+        f"MRP: <s>₹{p.mrp:,}</s>  |  <b>Live: ₹{p.current_price:,}</b> <i>({p.discount_pct}% OFF)</i>\n\n"
+        f"{size_line}\n\n"
+        f"{receipt_block}"
+        f"{hike_line}\n"
+        f"<i>📊 Low ₹{p.all_time_low:,} · High ₹{p.all_time_high:,} · 🕒 {checked_ist}</i>"
     )
 
 
 def product_keyboard(p: Product) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
+            [styled_btn("🎟️ Change Coupon", callback_data=f"bill:{p.id}", style="primary"),
+             styled_btn("📸 Web Screenshot", callback_data=f"shot:{p.id}", style="primary")],
             [styled_btn("📉 Price Alert", callback_data=f"al_price:{p.id}", style="success"),
              styled_btn("👟 Size Alert", callback_data=f"al_size:{p.id}", style="success")],
-            [styled_btn("🧾 Bill & All Coupons", callback_data=f"bill:{p.id}", style="primary"),
-             styled_btn("🔄 Refresh Live", callback_data=f"refresh:{p.id}", style="primary")],
             [styled_btn("📊 30D", callback_data=f"graph:{p.id}:30", style="primary"),
              styled_btn("📊 90D", callback_data=f"graph:{p.id}:90", style="primary"),
              styled_btn("📊 1Y", callback_data=f"graph:{p.id}:365", style="primary"),
              styled_btn("📊 2Y", callback_data=f"graph:{p.id}:730", style="primary")],
-            [styled_btn("🛒 Buy on Ajio", url=p.url, style="success"),
-             styled_btn("🗑️ Untrack", callback_data=f"untrack:{p.id}", style="danger")],
-            [styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
+            [styled_btn("🔄 Refresh Live", callback_data=f"refresh:{p.id}", style="primary"),
+             styled_btn("🛒 Buy on Ajio", url=p.url, style="success")],
+            [styled_btn("🗑️ Untrack", callback_data=f"untrack:{p.id}", style="danger"),
+             styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
         ]
     )
+
+
+async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon: str = "", delete_msg=None):
+    caption = format_product_card(p, db=db, selected_coupon=selected_coupon)
+    kb = product_keyboard(p)
+    img = (p.image_url or "").strip()
+    if img.startswith("//"):
+        img = "https:" + img
+    elif img.startswith("/"):
+        img = "https://assets.ajio.com" + img
+    if img.startswith("http"):
+        try:
+            await bot.send_photo(chat_id=chat_id, photo=img, caption=caption, parse_mode=ParseMode.HTML, reply_markup=kb)
+            if delete_msg:
+                try:
+                    await delete_msg.delete()
+                except Exception:
+                    pass
+            return
+        except Exception as exc:
+            logger.debug("send_photo fallback to text: %s", exc)
+    if delete_msg:
+        await delete_msg.edit_text(caption, parse_mode=ParseMode.HTML, reply_markup=kb)
+    else:
+        await bot.send_message(chat_id=chat_id, text=caption, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def _edit_card(msg, text: str, reply_markup: InlineKeyboardMarkup):
+    try:
+        if msg.photo:
+            await msg.edit_caption(caption=text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+        else:
+            await msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+    except Exception as exc:
+        if "not modified" not in str(exc).lower():
+            raise
 
 
 def speed_keyboard(current_min: int) -> InlineKeyboardMarkup:
@@ -782,7 +832,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if len(urls) == 1 and success:
         p = success[0]
-        await status_msg.edit_text(format_product_card(p), parse_mode=ParseMode.HTML, reply_markup=product_keyboard(p))
+        db2 = SessionLocal()
+        try:
+            sel = SELECTED_COUPON.get((chat_id, p.id), "")
+            await _send_product_card(context.bot, chat_id, p, db2, selected_coupon=sel, delete_msg=status_msg)
+        finally:
+            db2.close()
         return
 
     lines = [f"<b>✅ Track Complete ({len(success)}/{len(urls)} added):</b>\n"]
@@ -809,29 +864,27 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
     evs = bill["evaluated_coupons"]
     active_code = bill["best_coupon_code"].upper()
 
-    elig_lines, locked_lines = [], []
+    lines = []
     coupon_btns = []
     for ev in sorted(evs, key=lambda x: (not x["eligible"], x["is_free_deliv"], -x["savings"])):
         code = ev["code"]
         esc_code = html.escape(code)
-        desc = html.escape(ev["description"][:85])
         if ev["is_free_deliv"] and ev["eligible"]:
-            elig_lines.append(f"• <code>{esc_code}</code> — <b>FREE Delivery</b> <i>({desc})</i>")
+            lines.append(f"• <code>{esc_code}</code> — <b>FREE Delivery</b> ✅")
         elif ev["eligible"] and ev["savings"] > 0:
             fp = max(0, p.current_price - ev["savings"]) + bill["delivery_fee"] + bill["platform_fee"]
-            badge = "✨ New Acc" if ev["is_new_user"] else "👤 All Users"
             is_active = (code.upper() == active_code)
             mark = "✅ " if is_active else "• "
-            elig_lines.append(f"{mark}<code>{esc_code}</code> ({badge}) → <b>-₹{ev['savings']:,}</b> · Final <b>₹{fp:,}</b>\n  <i>{desc}</i>")
+            lines.append(f"{mark}<code>{esc_code}</code> (-₹{ev['savings']:,}) → <b>Final ₹{fp:,}</b>")
             coupon_btns.append(
                 styled_btn(
-                    f"{'✅ ' if is_active else '🎟️ '}{code} (-₹{ev['savings']:,})",
+                    f"{'✅ ' if is_active else '🎟️ '}{code} · ₹{fp:,}",
                     callback_data=f"apply_c:{p.id}:{code[:24]}",
                     style="success" if is_active else "primary",
                 )
             )
         elif not ev["eligible"]:
-            locked_lines.append(f"• <code>{esc_code}</code> — 🔒 Min ₹{ev['min_purchase']:,} <i>({desc})</i>")
+            lines.append(f"• ❌ <code>{esc_code}</code> — Min ₹{ev['min_purchase']:,} <i>(Not Applicable)</i>")
             coupon_btns.append(
                 styled_btn(
                     f"🔒 {code} (Min ₹{ev['min_purchase']:,})",
@@ -839,52 +892,36 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
                     style="danger",
                 )
             )
-        else:
-            elig_lines.append(f"• <code>{esc_code}</code> — <i>{desc}</i>")
 
-    coupon_sections = ""
-    if elig_lines:
-        coupon_sections += f"\n<blockquote><b>✅ AVAILABLE COUPONS ({len(elig_lines)})</b>\n" + "\n".join(elig_lines[:6]) + "</blockquote>"
-    if locked_lines:
-        coupon_sections += f"\n<blockquote expandable><b>🔒 NEED HIGHER CART ({len(locked_lines)})</b>\n" + "\n".join(locked_lines[:6]) + "</blockquote>"
-    if not coupon_sections:
-        coupon_sections = "\n<blockquote><b>🎟️ COUPONS:</b> Is product par koi active coupon nahi hai.</blockquote>"
-
-    deliv_note = f"₹0 ({html.escape(bill['delivery_reason'])} ✅)" if "FREE" in bill["delivery_reason"] else html.escape(bill["delivery_reason"])
-    plat_bill_line = f"• Platform Fee: <b>+ ₹{bill['platform_fee']}</b>\n" if bill["platform_fee"] > 0 else ""
-    note_line = f"\n⚠️ <i>{html.escape(bill['coupon_note'])}</i>" if bill["coupon_note"] else ""
-    applied_lbl = f"<code>{html.escape(bill['best_coupon_code'])}</code>" if bill["best_coupon_code"] else "None"
+    body = "\n".join(lines[:7]) if lines else "• Is product par koi active coupon nahi hai."
+    note = f"\n⚠️ <i>{html.escape(bill['coupon_note'])}</i>" if bill["coupon_note"] else ""
+    deliv_s = "FREE" if "FREE" in bill["delivery_reason"] else (f"₹{bill['delivery_fee']}" if bill["delivery_fee"] > 0 else "Ajio Bag")
+    plat_s = f" · Platform ₹{bill['platform_fee']}" if bill["platform_fee"] > 0 else ""
 
     msg = (
-        f"🧾 <b>FINAL CHECKOUT BILL</b>\n"
-        f"<b>{html.escape(p.brand)} — {html.escape(p.title)}</b>\n"
-        f"<blockquote>"
-        f"• MRP: <s>₹{p.mrp:,}</s>\n"
-        f"• Ajio Price: <b>₹{bill['selling_price']:,}</b>\n"
-        f"• Applied Coupon ({applied_lbl}): <b>- ₹{bill['best_coupon_savings']:,}</b>\n"
-        f"• Delivery: <b>{deliv_note}</b>\n"
-        f"{plat_bill_line}"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"💳 <b>FINAL PAYABLE: ₹{bill['final_payable']:,}</b>"
-        f"{note_line}"
-        f"</blockquote>"
-        f"{coupon_sections}\n"
-        f"<i>👇 Neeche kisi bhi coupon par tap karke switch karein:</i>"
+        f"🎟️ <b>SELECT COUPON</b> — {html.escape(p.brand)}\n"
+        f"<i>Price ₹{p.current_price:,} · Delivery {deliv_s}{plat_s}</i>\n\n"
+        f"<blockquote>{body}</blockquote>"
+        f"{note}\n"
+        f"💳 <b>Selected Final: ₹{bill['final_payable']:,}</b>"
     )
 
     rows = []
-    for i in range(0, len(coupon_btns[:8]), 2):
+    for i in range(0, len(coupon_btns[:6]), 2):
         rows.append(coupon_btns[i : i + 2])
-    if coupons:
-        no_c_active = (selected_coupon == "__NONE__")
-        rows.append([
-            styled_btn(
-                f"{'✅ ' if no_c_active else '🚫 '}Without Coupon (₹{p.current_price:,})",
-                callback_data=f"apply_c:{p.id}:__NONE__",
-                style="success" if no_c_active else "primary",
-            )
-        ])
-    rows.append([styled_btn("🛒 Buy on Ajio", url=p.url, style="success")])
+    no_c_active = (selected_coupon == "__NONE__")
+    no_c_price = p.current_price + bill["delivery_fee"] + bill["platform_fee"]
+    rows.append([
+        styled_btn(
+            f"{'✅ ' if no_c_active else '🚫 '}No Coupon · ₹{no_c_price:,}",
+            callback_data=f"apply_c:{p.id}:__NONE__",
+            style="success" if no_c_active else "primary",
+        )
+    ])
+    rows.append([
+        styled_btn("⬅️ Back to Product", callback_data=f"back_p:{p.id}", style="success"),
+        styled_btn("🛒 Buy on Ajio", url=p.url, style="primary"),
+    ])
     return msg, InlineKeyboardMarkup(rows)
 
 
@@ -965,18 +1002,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif action == "open":
             p = db.query(Product).filter(Product.id == int(parts[1])).first()
             if p:
-                await q.message.reply_text(format_product_card(p), parse_mode=ParseMode.HTML, reply_markup=product_keyboard(p))
+                sel = SELECTED_COUPON.get((chat_id, p.id), "")
+                await _send_product_card(context.bot, chat_id, p, db, selected_coupon=sel)
 
         elif action == "refresh":
             p = db.query(Product).filter(Product.id == int(parts[1])).first()
             if p:
                 try:
                     p = await upsert_and_scrape_product(db, p.url, chat_id=chat_id)
-                    try:
-                        await q.message.edit_text(format_product_card(p), parse_mode=ParseMode.HTML, reply_markup=product_keyboard(p))
-                    except Exception as edit_exc:
-                        if "not modified" not in str(edit_exc).lower():
-                            raise
+                    sel = SELECTED_COUPON.get((chat_id, p.id), "")
+                    await _edit_card(q.message, format_product_card(p, db=db, selected_coupon=sel), product_keyboard(p))
                 except Exception as exc:
                     await q.message.reply_text(f"❌ Refresh error: {exc}")
 
@@ -984,8 +1019,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             p = db.query(Product).filter(Product.id == int(parts[1])).first()
             if not p:
                 return
-            msg, kb = _render_bill_card_and_kb(p, db, selected_coupon="")
-            await q.message.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=kb)
+            sel = SELECTED_COUPON.get((chat_id, p.id), "")
+            msg, kb = _render_bill_card_and_kb(p, db, selected_coupon=sel)
+            await _edit_card(q.message, msg, kb)
 
         elif action == "apply_c":
             pid = int(parts[1])
@@ -993,12 +1029,37 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             p = db.query(Product).filter(Product.id == pid).first()
             if not p:
                 return
+            SELECTED_COUPON[(chat_id, pid)] = code
             msg, kb = _render_bill_card_and_kb(p, db, selected_coupon=code)
-            try:
-                await q.message.edit_text(msg, parse_mode=ParseMode.HTML, reply_markup=kb)
-            except Exception as edit_exc:
-                if "not modified" not in str(edit_exc).lower():
-                    raise
+            await _edit_card(q.message, msg, kb)
+
+        elif action == "back_p":
+            pid = int(parts[1])
+            p = db.query(Product).filter(Product.id == pid).first()
+            if not p:
+                return
+            sel = SELECTED_COUPON.get((chat_id, pid), "")
+            await _edit_card(q.message, format_product_card(p, db=db, selected_coupon=sel), product_keyboard(p))
+
+        elif action == "shot":
+            pid = int(parts[1])
+            p = db.query(Product).filter(Product.id == pid).first()
+            if not p:
+                return
+            wait = await q.message.reply_text("📸 Live Ajio web page screenshot capture ho raha hai (10–15 sec)...")
+            sapi_key = _get_scraperapi_key(db)
+            png, err = await fetch_ajio_page_screenshot(p.url, scraperapi_key=sapi_key)
+            if png:
+                await q.message.reply_photo(
+                    photo=io.BytesIO(png),
+                    caption=f"📸 Live Ajio Web Screenshot — {p.brand} (₹{p.current_price:,})",
+                )
+                try:
+                    await wait.delete()
+                except Exception:
+                    pass
+            else:
+                await wait.edit_text(f"❌ Screenshot error: {err}")
 
         elif action == "graph":
             pid, days = int(parts[1]), int(parts[2])

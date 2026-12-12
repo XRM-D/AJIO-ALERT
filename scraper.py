@@ -703,3 +703,27 @@ async def fetch_ajio_product(
     raise RuntimeError(
         f"Ajio live fetch failed{detail}. ⚙️ Settings mein ScraperAPI Key aur credits check karein."
     )
+
+
+async def fetch_ajio_page_screenshot(url: str, scraperapi_key: str = "") -> Tuple[Optional[bytes], str]:
+    """Captures a read-only PNG screenshot of the live Ajio web page via ScraperAPI (Indian IP)."""
+    key = (scraperapi_key or os.getenv("SCRAPERAPI_KEY", "")).strip()
+    if not key:
+        return None, "ScraperAPI Key set nahi hai."
+    try:
+        async with httpx.AsyncClient(timeout=75.0, follow_redirects=True) as client:
+            resp = await client.get(
+                "https://api.scraperapi.com",
+                params={
+                    "api_key": key,
+                    "url": url,
+                    "country_code": "in",
+                    "device_type": "mobile",
+                    "screenshot": "true",
+                },
+            )
+            if resp.status_code == 200 and resp.content[:8] == b"\x89PNG\r\n\x1a\n":
+                return resp.content, ""
+            return None, f"Screenshot HTTP {resp.status_code}"
+    except Exception as exc:
+        return None, str(exc)
