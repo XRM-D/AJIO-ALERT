@@ -46,6 +46,7 @@ from scraper import (
     DEFAULT_PLATFORM_FEE,
     LAST_RAW_DEBUG,
     LAST_SHOT_META,
+    _get_http_client,
     _upgrade_ajio_image_hd,
     add_cookie_profile,
     calculate_final_bill,
@@ -337,6 +338,10 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
     prod.discount_pct = int(round(((mrp - price) / mrp) * 100)) if mrp > 0 else 0
     prod.coupons_json = json.dumps(coupons)
     prod.sizes_json = json.dumps(sizes)
+    if scraped.get("color"):
+        prod.color = str(scraped["color"])[:120]
+    if scraped.get("colors"):
+        prod.colors_json = json.dumps(scraped["colors"])
     prod.delivery_fee = bill["delivery_fee"]
     prod.platform_fee = bill["platform_fee"]
     prod.final_payable = bill["final_payable"]
@@ -368,10 +373,10 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
     rem_txt = f" · Left: {cr_rem:,}/{cr_lim:,}" if (cr_rem is not None and cr_lim) else ""
     key_txt = f" · Key {key_m}{rem_txt}" if key_m else ""
     if is_oos:
-        det = f"🚫 OOS (0 sizes) · {method} ({dur}s){key_txt}"
+        det = f"🚫 Out of Stock (0 sizes) · ({dur}s){key_txt}"
     else:
         cpn = f" · {bill['best_coupon_code']}" if bill.get("best_coupon_code") else ""
-        det = f"Live ₹{price:,} · Bill ₹{bill['final_payable']:,}{cpn} · {method} ({dur}s){key_txt}"
+        det = f"Live ₹{price:,} · Bill ₹{bill['final_payable']:,}{cpn} · ({dur}s){key_txt}"
     prod._last_log_meta = {
         "trigger": trigger,
         "status": "OOS" if is_oos else "OK",
@@ -672,7 +677,7 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
             latest_line = "Abhi koi product check nahi hua"
 
         if filter_mode == "check":
-            filtered = [r for r in all_rows if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "SCREENSHOT")]
+            filtered = [r for r in all_rows if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "COLOR_SWITCH", "SCREENSHOT")]
             mode_label = "🔄 Checks &amp; Visits"
         elif filter_mode == "alert":
             filtered = [r for r in all_rows if r.event_type in ("ALERT_HIT", "ALERT_SAVE") or r.status == "ALERT"]
@@ -789,8 +794,15 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
             if active_alert
             else "<b>🔔 Neeche 'Notify Back in Stock' dabakar alert lagayein — stock aate hi turant message milega!</b>"
         )
+        colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
+        col_name = getattr(p, "color", "") or ""
+        col_line = ""
+        if col_name or len(colors) > 1:
+            extra_c = f"  ·  🎨 {len(colors)} Colours" if len(colors) > 1 else ""
+            col_line = f"<b>🎨 Colour: {html.escape(col_name or 'Default')}{extra_c}</b>\n"
         return (
             f"<b>🛍️ {html.escape(p.brand.upper())} — {html.escape(p.title[:65])}</b>\n"
+            f"{col_line}"
             f"{price_line}\n\n"
             f"<blockquote>"
             f"<b>🚫 CURRENTLY OUT OF STOCK</b>\n"
@@ -854,8 +866,15 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         else ""
     )
 
+    colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
+    col_name = getattr(p, "color", "") or ""
+    col_line = ""
+    if col_name or len(colors) > 1:
+        extra_c = f"  ·  🎨 {len(colors)} Colours" if len(colors) > 1 else ""
+        col_line = f"<b>🎨 Colour: {html.escape(col_name or 'Default')}{extra_c}</b>\n"
     return (
         f"<b>🛍️ {html.escape(p.brand.upper())} — {html.escape(p.title[:65])}</b>\n"
+        f"{col_line}"
         f"<b>MRP: <s>₹{p.mrp:,}</s>  |  Live: ₹{p.current_price:,} ({p.discount_pct}% OFF){deal_badge}</b>\n\n"
         f"{size_line}\n\n"
         f"{receipt_block}\n"
@@ -866,61 +885,447 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
 
 def product_keyboard(p: Product, active_alert: Optional[Alert] = None) -> InlineKeyboardMarkup:
     sizes = json.loads(p.sizes_json or "[]")
+    colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
     is_oos = is_product_out_of_stock(sizes)
+    col_row = [styled_btn(f"🎨 All Colours ({len(colors)}) · Switch / Track All", callback_data=f"colors:{p.id}", style="primary")] if len(colors) > 1 else []
     if is_oos:
         al_btn = (
             styled_btn(f"✅ Alert Active ({active_alert.check_interval_min or 5}m) · Edit", callback_data=f"al_mg:{active_alert.id}", style="success")
             if active_alert
             else styled_btn("🔔 Notify Back in Stock", callback_data=f"al_start:{p.id}", style="success")
         )
-        return InlineKeyboardMarkup(
-            [
-                [al_btn],
-                [styled_btn("📸 Web Screenshot", callback_data=f"shot:{p.id}", style="primary"),
-                 styled_btn("🔄 Refresh Live", callback_data=f"refresh:{p.id}", style="primary")],
-                [styled_btn("🛒 View on Ajio", url=p.url, style="primary")],
-                [styled_btn("🗑️ Untrack", callback_data=f"untrack:{p.id}", style="danger"),
-                 styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
-            ]
-        )
+        rows = [[al_btn]]
+        if col_row:
+            rows.append(col_row)
+        rows.extend([
+            [styled_btn("📸 Web Screenshot", callback_data=f"shot:{p.id}", style="primary"),
+             styled_btn("🔄 Refresh Live", callback_data=f"refresh:{p.id}", style="primary")],
+            [styled_btn("🛒 View on Ajio", url=p.url, style="primary")],
+            [styled_btn("🗑️ Untrack", callback_data=f"untrack:{p.id}", style="danger"),
+             styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
+        ])
+        return InlineKeyboardMarkup(rows)
+
     al_btn = (
         styled_btn(f"✅ Alert Active ({active_alert.check_interval_min or 5}m) · Edit", callback_data=f"al_mg:{active_alert.id}", style="success")
         if active_alert
         else styled_btn("🔔 Set Alert", callback_data=f"al_start:{p.id}", style="success")
     )
-    return InlineKeyboardMarkup(
-        [
-            [styled_btn("🎟️ Change Coupon", callback_data=f"bill:{p.id}", style="primary"),
-             styled_btn("📸 Web Screenshot", callback_data=f"shot:{p.id}", style="primary")],
-            [al_btn,
-             styled_btn("🔄 Refresh Live", callback_data=f"refresh:{p.id}", style="primary")],
-            [styled_btn("🛒 Buy on Ajio", url=p.url, style="success")],
-            [styled_btn("🗑️ Untrack", callback_data=f"untrack:{p.id}", style="danger"),
-             styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
-        ]
+    rows = [
+        [styled_btn("🎟️ Change Coupon", callback_data=f"bill:{p.id}", style="primary"),
+         styled_btn("📸 Web Screenshot", callback_data=f"shot:{p.id}", style="primary")],
+        [al_btn,
+         styled_btn("🔄 Refresh Live", callback_data=f"refresh:{p.id}", style="primary")],
+    ]
+    if col_row:
+        rows.append(col_row)
+    rows.extend([
+        [styled_btn("🛒 Buy on Ajio", url=p.url, style="success")],
+        [styled_btn("🗑️ Untrack", callback_data=f"untrack:{p.id}", style="danger"),
+         styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def _render_color_picker(p: Product) -> Tuple[str, InlineKeyboardMarkup]:
+    colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
+    cur_col = getattr(p, "color", "") or "Current"
+    if not colors:
+        return (
+            f"<b>🎨 Is product ka koi dusra colour available nahi mila.</b>",
+            InlineKeyboardMarkup([[styled_btn("⬅️ Back to Product", callback_data=f"back_p:{p.id}", style="primary")]]),
+        )
+    rows = []
+    btns = []
+    for idx, c in enumerate(colors[:16]):
+        cname = str(c.get("color") or c.get("sku") or f"Colour {idx + 1}")[:22]
+        is_sel = (str(c.get("sku") or "").lower() == (p.sku or "").lower())
+        lbl = f"✅ {cname}" if is_sel else f"🎨 {cname}"
+        btns.append(
+            styled_btn(lbl, callback_data=f"pick_col:{p.id}:{idx}", style=("success" if is_sel else "primary"))
+        )
+    for i in range(0, len(btns), 2):
+        rows.append(btns[i : i + 2])
+    if len(colors) > 1:
+        rows.append([styled_btn(f"⚡ Scrape & Track ALL {len(colors)} Colours", callback_data=f"track_all_col:{p.id}", style="success")])
+    rows.append([
+        styled_btn("⬅️ Back to Product", callback_data=f"back_p:{p.id}", style="primary"),
+        styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary"),
+    ])
+    text = (
+        f"<b>🎨 SELECT COLOUR  ·  {len(colors)} AVAILABLE</b>\n"
+        f"<blockquote><b>"
+        f"🛍️ {html.escape(p.brand.upper())} — {html.escape(p.title[:55])}\n"
+        f"✅ Current Colour: {html.escape(cur_col)}\n"
+        f"👇 Kisi bhi colour pe click karein uska live price, size &amp; bill dekhne ke liye, ya ek tap me saare colours track karein!"
+        f"</b></blockquote>"
     )
+    return text, InlineKeyboardMarkup(rows)
+
+
+
+
+def format_product_card_rich(p: Product, db=None, selected_coupon: str = "", active_alert: Optional[Alert] = None) -> str:
+    """Native Telegram Rich HTML Product Card with real bordered <table> Order Bill (ALL BOLD)."""
+    sizes = json.loads(p.sizes_json or "[]")
+    coupons = json.loads(p.coupons_json or "[]")
+    colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
+    col_name = getattr(p, "color", "") or ""
+    is_oos = is_product_out_of_stock(sizes)
+    checked_ist = datetime.now(IST).strftime("%I:%M %p IST")
+
+    col_line = ""
+    if col_name or len(colors) > 1:
+        extra_c = f" · 🎨 {len(colors)} Colours" if len(colors) > 1 else ""
+        col_line = f"<p><b>🎨 Colour: {html.escape(col_name or 'Default')}{extra_c}</b></p>"
+
+    if is_oos:
+        out_txt = ", ".join(s["size"] for s in sizes[:10]) or "All Sizes"
+        price_line = f"<b>MRP: ₹{p.mrp:,}</b>"
+        if p.current_price and p.current_price != p.mrp:
+            price_line += f"  |  <b>Last Price: ₹{p.current_price:,}</b>"
+        al_txt = (
+            f"✅ Alert Active ({_fmt_price_cond(active_alert.target_price)} · {_fmt_size_cond(active_alert.target_size)} · {active_alert.check_interval_min or 5}m)"
+            if active_alert
+            else "🔔 Neeche 'Notify Back in Stock' dabakar alert lagayein"
+        )
+        return (
+            f"<p><b>🛍️ {html.escape(p.brand.upper())} — {html.escape(p.title[:70])}</b></p>"
+            f"{col_line}"
+            f"<p>{price_line}</p>"
+            f"<table>"
+            f"<tr><th><b>Status</b></th><th><b>Details</b></th></tr>"
+            f"<tr><td><b>🚫 Availability</b></td><td><b>Out of Stock</b></td></tr>"
+            f"<tr><td><b>👟 Sold Out Sizes</b></td><td><b>{html.escape(out_txt)}</b></td></tr>"
+            f"<tr><td><b>🔔 Alert</b></td><td><b>{html.escape(al_txt)}</b></td></tr>"
+            f"</table>"
+            f"<p><b>🕒 Checked: {checked_ist}</b></p>"
+        )
+
+    if db is not None:
+        d_cfg, free_min, p_cfg = _get_fee_config(db)
+    else:
+        d_cfg, free_min, p_cfg = DEFAULT_DELIVERY_FEE, DEFAULT_FREE_DELIVERY_MIN, DEFAULT_PLATFORM_FEE
+
+    bill = calculate_final_bill(
+        p.current_price, coupons, d_cfg, free_min, p_cfg, selected_coupon=selected_coupon
+    )
+    in_stock = [s["size"] for s in sizes if s.get("in_stock")]
+    oos = [s["size"] for s in sizes if not s.get("in_stock")]
+    in_txt = ", ".join(in_stock[:8]) if in_stock else "Check on Ajio"
+    out_txt = ", ".join(oos[:8]) if oos else "None"
+
+    deal_badge = " 🔥" if p.discount_pct >= 50 else (" ✨" if p.discount_pct >= 30 else "")
+    cpn_lbl = f"Coupon ({bill['best_coupon_code'][:10]})" if (bill["best_coupon_code"] and bill["best_coupon_savings"] > 0) else "Coupon"
+    cpn_val = f"-₹{bill['best_coupon_savings']:,}" if (bill["best_coupon_code"] and bill["best_coupon_savings"] > 0) else "None"
+    deliv_val = "FREE" if bill["delivery_fee"] == 0 else f"₹{bill['delivery_fee']}"
+
+    bill_rows = [
+        f"<tr><th><b>🧾 Ajio Order Bill</b></th><th><b>Amount</b></th></tr>",
+        f"<tr><td><b>Selling Price</b></td><td><b>₹{bill['selling_price']:,}</b></td></tr>",
+        f"<tr><td><b>{html.escape(cpn_lbl)}</b></td><td><b>{cpn_val}</b></td></tr>",
+        f"<tr><td><b>Delivery Fee</b></td><td><b>{deliv_val}</b></td></tr>",
+    ]
+    if bill["platform_fee"] > 0:
+        bill_rows.append(f"<tr><td><b>Platform Fee</b></td><td><b>₹{bill['platform_fee']}</b></td></tr>")
+    bill_rows.append(f"<tr><td><b>✅ FINAL PAYABLE</b></td><td><b>₹{bill['final_payable']:,}</b></td></tr>")
+
+    al_line = (
+        f"<p><b>✅ Alert Active: {_fmt_price_cond(active_alert.target_price)} · {html.escape(_fmt_size_cond(active_alert.target_size))} · Every {active_alert.check_interval_min or 5}m</b></p>"
+        if active_alert
+        else ""
+    )
+
+    return (
+        f"<p><b>🛍️ {html.escape(p.brand.upper())} — {html.escape(p.title[:70])}</b></p>"
+        f"{col_line}"
+        f"<p><b>MRP: <s>₹{p.mrp:,}</s>  |  Live: ₹{p.current_price:,} ({p.discount_pct}% OFF){deal_badge}</b></p>"
+        f"<p><b>👟 In Stock: {html.escape(in_txt)}  ·  Out of Stock: {html.escape(out_txt)}</b></p>"
+        f"<table>{''.join(bill_rows)}</table>"
+        f"{al_line}"
+        f"<p><b>🕒 Checked: {checked_ist}</b></p>"
+    )
+
+
+def _render_logs_rich_bundle(filter_mode: str = "all", page: int = 0) -> Tuple[str, str, InlineKeyboardMarkup]:
+    """Returns (rich_html_table, fallback_html, keyboard) for 📜 Bot Logs (ALL BOLD)."""
+    fallback_html, kb = _render_logs_viewer(filter_mode, page)
+    per_page = 6
+    page = max(0, int(page or 0))
+    db = SessionLocal()
+    try:
+        now_ist = datetime.now(IST)
+        start_today_utc = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        all_rows = db.query(ActivityLog).order_by(ActivityLog.id.desc()).all()
+
+        credits_today = 0
+        latest_left = ""
+        for r in all_rows:
+            cr = int(r.credits_used or 0)
+            dt = r.created_at
+            if dt:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if dt >= start_today_utc:
+                    credits_today += cr
+            if not latest_left and r.details:
+                m_l = re.search(r"Left:\s*([0-9,]+/[0-9,]+)", r.details)
+                if m_l:
+                    latest_left = m_l.group(1)
+
+        latest_prod = db.query(Product).order_by(Product.last_checked_at.desc()).first()
+        if latest_prod:
+            lp_sizes = json.loads(latest_prod.sizes_json or "[]")
+            lp_st = "🟠 Out of Stock" if is_product_out_of_stock(lp_sizes) else f"🟢 ₹{latest_prod.final_payable:,}"
+            latest_line = f"{html.escape(latest_prod.brand)} ({lp_st} · {_time_ago(latest_prod.last_checked_at)})"
+        else:
+            latest_line = "No product checked yet"
+
+        if filter_mode == "check":
+            filtered = [r for r in all_rows if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "COLOR_SWITCH", "SCREENSHOT")]
+            mode_label = "🔄 Checks"
+        elif filter_mode == "alert":
+            filtered = [r for r in all_rows if r.event_type in ("ALERT_HIT", "ALERT_SAVE") or r.status == "ALERT"]
+            mode_label = "🔔 Alerts"
+        elif filter_mode == "error":
+            filtered = [r for r in all_rows if r.status == "ERR" or r.event_type == "ERROR"]
+            mode_label = "❌ Errors"
+        else:
+            filter_mode = "all"
+            filtered = all_rows
+            mode_label = "📋 All Activity"
+
+        total_pages = max(1, (len(filtered) + per_page - 1) // per_page)
+        if page >= total_pages:
+            page = total_pages - 1
+        chunk = filtered[page * per_page : (page + 1) * per_page]
+
+        ev_labels = {
+            "AUTO_CHECK": "Auto Check",
+            "CHECK_ALL": "Check All",
+            "TRACK": "Tracked",
+            "REFRESH": "Refresh",
+            "COLOR_SWITCH": "Colour",
+            "SCREENSHOT": "Screenshot",
+            "ALERT_HIT": "Alert Sent",
+            "ALERT_SAVE": "Alert Saved",
+            "BOOT": "Bot Started",
+            "ERROR": "Error",
+        }
+
+        t_rows = ["<tr><th><b>Time</b></th><th><b>Product &amp; Reason</b></th><th><b>Status</b></th><th><b>Credits</b></th></tr>"]
+        for r in chunk:
+            dt = r.created_at
+            if dt:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                t_str = dt.astimezone(IST).strftime("%I:%M %p")
+            else:
+                t_str = "—"
+
+            ev_nice = ev_labels.get(r.event_type or "", r.event_type or "Log")
+            det = r.details or ""
+
+            # Parse clean status cell
+            m_bill = re.search(r"Bill\s*(₹[0-9,]+)", det)
+            if r.status == "ERR":
+                st_cell = "🔴 Error"
+            elif r.status == "OOS":
+                st_cell = "🟠 Out of Stock"
+            elif r.event_type == "ALERT_HIT":
+                st_cell = "🔔 Sent"
+            elif r.event_type == "ALERT_SAVE":
+                st_cell = "🔔 Saved"
+            elif r.event_type == "BOOT":
+                st_cell = "🔵 Online"
+            elif m_bill:
+                st_cell = f"🟢 {m_bill.group(1)}"
+            else:
+                st_cell = "🟢 OK"
+
+            # Parse clean reason cell
+            prod_short = (r.product_title or "").split("—")[0].strip()[:22]
+            if "|" in det:
+                reason_part = det.split("|", 1)[1].strip()
+            else:
+                reason_part = re.sub(r"·\s*Key\s+[^|]+", "", det).strip()
+            reason_part = reason_part.replace("OOS", "Out of Stock").replace("⏭️ ", "").strip()[:58]
+            desc = f"{prod_short} · {ev_nice}" if prod_short else ev_nice
+            if reason_part:
+                desc += f" — {reason_part}"
+
+            # Parse actual credits & remaining
+            m_rem = re.search(r"Left:\s*([0-9,]+)", det)
+            cr_val = int(r.credits_used or 0)
+            if cr_val > 0 and m_rem:
+                cr_cell = f"-{cr_val} ({m_rem.group(1)})"
+            elif cr_val > 0:
+                cr_cell = f"-{cr_val} cr"
+            else:
+                cr_cell = "0 cr"
+
+            t_rows.append(
+                f"<tr>"
+                f"<td><b>{html.escape(t_str)}</b></td>"
+                f"<td><b>{html.escape(desc)}</b></td>"
+                f"<td><b>{html.escape(st_cell)}</b></td>"
+                f"<td><b>{html.escape(cr_cell)}</b></td>"
+                f"</tr>"
+            )
+    finally:
+        db.close()
+
+    left_str = f"  |  Left: {latest_left}" if latest_left else ""
+    if len(t_rows) == 1:
+        table_html = "<p><b>Koi log entry nahi mili. Koi Ajio link bhejein!</b></p>"
+    else:
+        table_html = f"<table>{''.join(t_rows)}</table>"
+
+    rich_html = (
+        f"<p><b>📜 BOT LOGS  ·  {mode_label}</b></p>"
+        f"<p><b>💳 Today Used: {credits_today} cr{left_str}</b></p>"
+        f"<p><b>📦 Latest: {latest_line}</b></p>"
+        f"{table_html}"
+    )
+    return rich_html, fallback_html, kb
+
+
+def _render_status_rich_bundle(chat_id: int) -> Tuple[str, str, InlineKeyboardMarkup]:
+    """Returns (rich_html_table, fallback_html, keyboard) for 📡 Live Status (ALL BOLD)."""
+    fallback_html, kb = _render_status_dashboard(chat_id)
+    db = SessionLocal()
+    try:
+        watches = db.query(UserWatch).filter(UserWatch.chat_id == chat_id).all()
+        active_alerts = db.query(Alert).filter(Alert.chat_id == chat_id, Alert.is_active == True).count()
+        t_rows = ["<tr><th><b>Product</b></th><th><b>Status</b></th><th><b>Alert</b></th><th><b>Checked</b></th></tr>"]
+        for w in watches[:12]:
+            p = w.product
+            if not p:
+                continue
+            sizes = json.loads(p.sizes_json or "[]")
+            col_s = f" [{p.color}]" if getattr(p, "color", "") else ""
+            st = "🟠 Out of Stock" if is_product_out_of_stock(sizes) else f"🟢 ₹{p.final_payable:,}"
+            al = _get_user_alert(db, chat_id, p.id)
+            al_s = f"🔔 {al.check_interval_min or 5}m" if al else "⏸️ Off"
+            t_rows.append(
+                f"<tr>"
+                f"<td><b>{html.escape((p.brand + col_s)[:26])}</b></td>"
+                f"<td><b>{st}</b></td>"
+                f"<td><b>{al_s}</b></td>"
+                f"<td><b>{_time_ago(p.last_checked_at)}</b></td>"
+                f"</tr>"
+            )
+    finally:
+        db.close()
+
+    last_run = _time_ago(MONITOR_STATS.get("last_run_at"))
+    uptime = _time_ago(MONITOR_STATS.get("started_at"))
+    ok_cnt = MONITOR_STATS.get("total_ok", 0)
+    err_cnt = MONITOR_STATS.get("total_err", 0)
+    tbl = f"<table>{''.join(t_rows)}</table>" if len(t_rows) > 1 else "<p><b>Koi product tracked nahi hai.</b></p>"
+    rich_html = (
+        f"<p><b>📡 LIVE MONITOR STATUS</b></p>"
+        f"<p><b>🟢 Running: {uptime}  |  🔄 Last Check: {last_run}</b></p>"
+        f"<p><b>✅ OK: {ok_cnt}  |  ❌ Errors: {err_cnt}  |  🔔 Active Alerts: {active_alerts}</b></p>"
+        f"{tbl}"
+    )
+    return rich_html, fallback_html, kb
 
 
 async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon: str = "", delete_msg=None):
     al = _get_user_alert(db, chat_id, p.id)
-    caption = format_product_card(p, db=db, selected_coupon=selected_coupon, active_alert=al)
+    fallback_html = format_product_card(p, db=db, selected_coupon=selected_coupon, active_alert=al)
+    rich_html = format_product_card_rich(p, db=db, selected_coupon=selected_coupon, active_alert=al)
     kb = product_keyboard(p, active_alert=al)
     img = _upgrade_ajio_image_hd(p.image_url or "")
-    if img.startswith("http") and len(caption) <= 1020:
+    col_s = f" [{p.color}]" if getattr(p, "color", "") else ""
+    if img.startswith("http"):
         try:
-            await bot.send_photo(chat_id=chat_id, photo=img, caption=caption, parse_mode=ParseMode.HTML, reply_markup=kb)
-            if delete_msg:
-                try:
-                    await delete_msg.delete()
-                except Exception:
-                    pass
-            return
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=img,
+                caption=f"<b>🛍️ {html.escape(p.brand.upper())}{html.escape(col_s)} — {html.escape(p.title[:80])}</b>",
+                parse_mode=ParseMode.HTML,
+            )
         except Exception as exc:
-            logger.debug("send_photo fallback to text: %s", exc)
+            logger.debug("send_photo skipped: %s", exc)
     if delete_msg:
-        await _edit_card(delete_msg, caption, kb)
-    else:
-        await bot.send_message(chat_id=chat_id, text=caption, parse_mode=ParseMode.HTML, reply_markup=kb)
+        try:
+            await delete_msg.delete()
+        except Exception:
+            pass
+    await _send_rich_html(bot, chat_id, rich_html, fallback_html, reply_markup=kb)
+
+
+
+
+async def _send_rich_html(
+    bot,
+    chat_id: int,
+    rich_html: str,
+    fallback_html: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> bool:
+    """Sends a native Telegram Bot API 10.1+ Rich Message (real bordered <table>) with automatic HTML fallback."""
+    if TELEGRAM_BOT_TOKEN and rich_html:
+        try:
+            payload: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "rich_message": {"html": rich_html},
+            }
+            if reply_markup is not None:
+                payload["reply_markup"] = reply_markup.to_dict()
+            client = _get_http_client()
+            resp = await client.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendRichMessage",
+                json=payload,
+                timeout=12.0,
+            )
+            if resp.status_code == 200 and resp.json().get("ok"):
+                return True
+            logger.debug("sendRichMessage fallback (%s): %s", resp.status_code, resp.text[:160])
+        except Exception as exc:
+            logger.debug("sendRichMessage error fallback: %s", exc)
+    await bot.send_message(
+        chat_id=chat_id,
+        text=fallback_html,
+        parse_mode=ParseMode.HTML,
+        reply_markup=reply_markup,
+    )
+    return False
+
+
+async def _edit_rich_html(
+    msg,
+    rich_html: str,
+    fallback_html: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> bool:
+    """Edits an existing message into a Telegram Bot API 10.1+ Rich Message with automatic HTML fallback."""
+    if TELEGRAM_BOT_TOKEN and rich_html and msg is not None and not (getattr(msg, "photo", None)):
+        try:
+            payload: Dict[str, Any] = {
+                "chat_id": msg.chat_id,
+                "message_id": msg.message_id,
+                "rich_message": {"html": rich_html},
+            }
+            if reply_markup is not None:
+                payload["reply_markup"] = reply_markup.to_dict()
+            client = _get_http_client()
+            resp = await client.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText",
+                json=payload,
+                timeout=12.0,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get("ok") or "not modified" in str(data.get("description", "")).lower():
+                    return True
+            logger.debug("editRichMessage fallback (%s): %s", resp.status_code, resp.text[:160])
+        except Exception as exc:
+            logger.debug("editRichMessage error fallback: %s", exc)
+    await _edit_card(msg, fallback_html, reply_markup)
+    return False
 
 
 async def _edit_card(msg, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None):
@@ -1102,13 +1507,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text, kb = _render_status_dashboard(update.effective_chat.id)
-    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    rich_h, fb_h, kb = _render_status_rich_bundle(update.effective_chat.id)
+    await _send_rich_html(context.bot, update.effective_chat.id, rich_h, fb_h, reply_markup=kb)
 
 
 async def cmd_logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text, kb = _render_logs_viewer("all", 0)
-    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    rich_h, fb_h, kb = _render_logs_rich_bundle("all", 0)
+    await _send_rich_html(context.bot, update.effective_chat.id, rich_h, fb_h, reply_markup=kb)
 
 
 async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1200,7 +1605,7 @@ async def cmd_setfees(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def _send_watchlist(chat_id: int, reply_fn):
+async def _send_watchlist(chat_id: int, reply_fn, bot=None):
     db = SessionLocal()
     try:
         watches = db.query(UserWatch).filter(UserWatch.chat_id == chat_id).all()
@@ -1213,6 +1618,7 @@ async def _send_watchlist(chat_id: int, reply_fn):
             return
         buttons = []
         lines = ["<b>📋 YOUR AJIO WATCHLIST</b>\n"]
+        t_rows = ["<tr><th><b>#</b></th><th><b>Product</b></th><th><b>Price</b></th><th><b>Alert</b></th></tr>"]
         for idx, w in enumerate(watches, 1):
             p = w.product
             if not p:
@@ -1220,17 +1626,30 @@ async def _send_watchlist(chat_id: int, reply_fn):
             sizes = json.loads(p.sizes_json or "[]")
             al = _get_user_alert(db, chat_id, p.id)
             al_tag = f"  ·  🔔 Alert ON ({al.check_interval_min or 5}m)" if al else ""
+            al_cell = f"🔔 {al.check_interval_min or 5}m" if al else "⏸️ Off"
+            col_s = f" [{p.color}]" if getattr(p, "color", "") else ""
+            short_t = (p.title[:34] + "…") if len(p.title) > 35 else p.title
             if is_product_out_of_stock(sizes):
                 st = f"🚫 Out of Stock{al_tag}"
-                btn_lbl = f"{'🔔' if al else '🚫'} {p.brand} · Out of Stock"
+                p_cell = "🟠 Out of Stock"
+                btn_lbl = f"{'🔔' if al else '🚫'} {p.brand}{col_s} · Out of Stock"
             else:
                 st = f"Live ₹{p.current_price:,} → Final ₹{p.final_payable:,}{al_tag}"
-                btn_lbl = f"{'🔔' if al else '🔍'} {p.brand} · ₹{p.final_payable:,}"
-            short_t = (p.title[:44] + "…") if len(p.title) > 45 else p.title
-            lines.append(f"<b>{idx}. {html.escape(p.brand)} — {html.escape(short_t)}\n   {st}</b>")
+                p_cell = f"🟢 ₹{p.final_payable:,}"
+                btn_lbl = f"{'🔔' if al else '🔍'} {p.brand}{col_s} · ₹{p.final_payable:,}"
+            lines.append(f"<b>{idx}. {html.escape(p.brand)}{html.escape(col_s)} — {html.escape(short_t)}\n   {st}</b>")
+            t_rows.append(
+                f"<tr><td><b>{idx}</b></td><td><b>{html.escape(p.brand + col_s)}</b></td><td><b>{p_cell}</b></td><td><b>{al_cell}</b></td></tr>"
+            )
             buttons.append([styled_btn(btn_lbl, callback_data=f"open:{p.id}", style="primary")])
         buttons.append([styled_btn("🏠 Main Menu", callback_data="menu:home", style="success")])
-        await reply_fn("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(buttons[:16]))
+        kb = InlineKeyboardMarkup(buttons[:16])
+        fb_html = "\n".join(lines)
+        rich_html = f"<p><b>📋 YOUR AJIO WATCHLIST ({len(t_rows) - 1})</b></p><table>{''.join(t_rows)}</table>"
+        if bot is not None:
+            await _send_rich_html(bot, chat_id, rich_html, fb_html, reply_markup=kb)
+        else:
+            await reply_fn(fb_html, parse_mode=ParseMode.HTML, reply_markup=kb)
     finally:
         db.close()
 
@@ -1338,7 +1757,7 @@ async def _send_latex_export(chat_id: int, bot):
 
 
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await _send_watchlist(update.effective_chat.id, update.message.reply_text)
+    await _send_watchlist(update.effective_chat.id, update.message.reply_text, bot=context.bot)
 
 
 async def cmd_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1750,18 +2169,18 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if sub == "home":
                 await q.message.reply_text(main_menu_text(chat_id), parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard())
             elif sub == "status":
-                text, kb = _render_status_dashboard(chat_id)
-                await q.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+                rich_h, fb_h, kb = _render_status_rich_bundle(chat_id)
+                await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
             elif sub == "logs":
-                text, kb = _render_logs_viewer("all", 0)
-                await q.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+                rich_h, fb_h, kb = _render_logs_rich_bundle("all", 0)
+                await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
             elif sub == "settings":
                 if not _is_admin(chat_id):
                     await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
                     return
                 await q.message.reply_text(settings_menu_text(), parse_mode=ParseMode.HTML, reply_markup=settings_menu_keyboard())
             elif sub == "list":
-                await _send_watchlist(chat_id, q.message.reply_text)
+                await _send_watchlist(chat_id, q.message.reply_text, bot=context.bot)
             elif sub == "alerts":
                 await _send_alerts(chat_id, q.message.reply_text)
             elif sub == "csv":
@@ -1785,12 +2204,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
                     return
                 deleted = clear_activity_logs(db)
-                text, kb = _render_logs_viewer("all", 0)
-                await _edit_card(q.message, f"<b>🧹 {deleted} log(s) cleared!</b>\n\n" + text, kb)
+                rich_h, fb_h, kb = _render_logs_rich_bundle("all", 0)
+                await _edit_rich_html(q.message, f"<p><b>🧹 {deleted} log(s) cleared!</b></p>" + rich_h, f"<b>🧹 {deleted} log(s) cleared!</b>\n\n" + fb_h, kb)
             else:
                 pg = int(parts[2]) if len(parts) > 2 else 0
-                text, kb = _render_logs_viewer(sub, pg)
-                await _edit_card(q.message, text, kb)
+                rich_h, fb_h, kb = _render_logs_rich_bundle(sub, pg)
+                await _edit_rich_html(q.message, rich_h, fb_h, kb)
 
         elif action == "speed":
             if parts[1] == "custom":
@@ -1819,7 +2238,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 p = await upsert_and_scrape_product(db, p.url, chat_id=chat_id, trigger="REFRESH")
                 sel = SELECTED_COUPON.get((chat_id, p.id), "")
                 al = _get_user_alert(db, chat_id, p.id)
-                await _edit_card(q.message, format_product_card(p, db=db, selected_coupon=sel, active_alert=al), product_keyboard(p, active_alert=al))
+                await _edit_rich_html(q.message, format_product_card_rich(p, db=db, selected_coupon=sel, active_alert=al), format_product_card(p, db=db, selected_coupon=sel, active_alert=al), product_keyboard(p, active_alert=al))
 
         elif action == "bill":
             p = db.query(Product).filter(Product.id == int(parts[1])).first()
@@ -1843,7 +2262,85 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if p:
                 sel = SELECTED_COUPON.get((chat_id, pid), "")
                 al = _get_user_alert(db, chat_id, p.id)
-                await _edit_card(q.message, format_product_card(p, db=db, selected_coupon=sel, active_alert=al), product_keyboard(p, active_alert=al))
+                await _edit_rich_html(q.message, format_product_card_rich(p, db=db, selected_coupon=sel, active_alert=al), format_product_card(p, db=db, selected_coupon=sel, active_alert=al), product_keyboard(p, active_alert=al))
+
+        elif action == "colors":
+            pid = int(parts[1])
+            p = db.query(Product).filter(Product.id == pid).first()
+            if p:
+                text, kb = _render_color_picker(p)
+                await q.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+        elif action == "pick_col":
+            pid, cidx = int(parts[1]), int(parts[2])
+            p = db.query(Product).filter(Product.id == pid).first()
+            if p:
+                colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
+                if 0 <= cidx < len(colors):
+                    target_c = colors[cidx]
+                    c_name = str(target_c.get("color") or target_c.get("sku") or "Colour")
+                    c_url = str(target_c.get("url") or f"https://www.ajio.com/p/{target_c.get('sku', '')}")
+                    wait = await q.message.reply_text(
+                        f"<b>🎨 {html.escape(c_name)} colour live scrape ho raha hai...</b>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    try:
+                        new_p = await upsert_and_scrape_product(db, c_url, chat_id=chat_id, trigger="COLOR_SWITCH")
+                        await _send_product_card(context.bot, chat_id, new_p, db, delete_msg=wait)
+                    except Exception as exc:
+                        await _edit_card(wait, f"<b>❌ {html.escape(c_name)} scrape error: {html.escape(str(exc)[:180])}</b>")
+
+        elif action == "track_all_col":
+            pid = int(parts[1])
+            p = db.query(Product).filter(Product.id == pid).first()
+            if p:
+                colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
+                if not colors:
+                    await q.message.reply_text("<b>🎨 Koi dusra colour available nahi hai.</b>", parse_mode=ParseMode.HTML)
+                else:
+                    wait = await q.message.reply_text(
+                        f"<b>⚡ {len(colors)} colours live scrape &amp; track ho rahe hain (fast concurrent mode)...</b>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    sem = asyncio.Semaphore(3)
+                    results_lines = []
+                    btn_rows = []
+
+                    async def _scrape_col(c_item):
+                        c_nm = str(c_item.get("color") or c_item.get("sku") or "Colour")
+                        c_u = str(c_item.get("url") or f"https://www.ajio.com/p/{c_item.get('sku', '')}")
+                        async with sem:
+                            cdb = SessionLocal()
+                            try:
+                                cp = await upsert_and_scrape_product(cdb, c_u, chat_id=chat_id, trigger="COLOR_SWITCH")
+                                szs = json.loads(cp.sizes_json or "[]")
+                                if is_product_out_of_stock(szs):
+                                    st = "🚫 OOS"
+                                else:
+                                    in_sz = [s["size"] for s in szs if s.get("in_stock")][:5]
+                                    st = f"🟢 ₹{cp.final_payable:,} ({', '.join(in_sz) if in_sz else 'In Stock'})"
+                                return (True, cp.id, c_nm, st)
+                            except Exception as exc:
+                                return (False, 0, c_nm, f"❌ {str(exc)[:45]}")
+                            finally:
+                                cdb.close()
+
+                    res_list = await asyncio.gather(*(_scrape_col(c) for c in colors[:12]))
+                    ok_c = 0
+                    for ok, cpid, cnm, st in res_list:
+                        results_lines.append(f"<b>• {html.escape(cnm)}: {html.escape(st)}</b>")
+                        if ok:
+                            ok_c += 1
+                            btn_rows.append([styled_btn(f"🎨 Open {cnm} · {st[:22]}", callback_data=f"open:{cpid}", style="primary")])
+                    btn_rows.append([styled_btn("📋 Watchlist", callback_data="menu:list", style="success"),
+                                     styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")])
+                    await _edit_card(
+                        wait,
+                        f"<b>🎨 ALL COLOURS TRACKED ({ok_c}/{len(res_list)})</b>\n"
+                        f"<blockquote><b>🛍️ {html.escape(p.brand.upper())} — {html.escape(p.title[:55])}</b></blockquote>\n"
+                        f"<blockquote>" + "\n".join(results_lines) + "</blockquote>",
+                        InlineKeyboardMarkup(btn_rows[:16]),
+                    )
 
         elif action == "shot":
             pid = int(parts[1])
@@ -2172,7 +2669,7 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                         else:
                             why_parts = []
                             if not size_ok:
-                                why_parts.append(f"Size {tgt_sz_raw} OOS (In Stock: {avail_preview})")
+                                why_parts.append(f"Size {tgt_sz_raw} Out of Stock (In Stock: {avail_preview})")
                             if not price_ok:
                                 why_parts.append(f"Price ₹{prod.current_price:,} > Target ₹{al.target_price:,}")
                             skip_why = "⏭️ No Alert: " + " & ".join(why_parts)
@@ -2185,16 +2682,17 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                         if tgt_sz_norm and tgt_sz_norm in in_stock_norm:
                             reason = f"<b>👟 SIZE BACK IN STOCK! Size {html.escape(tgt_sz_raw)} available at ₹{prod.current_price:,}</b>"
                         else:
-                            skip_why = f"⏭️ No Alert: Size {tgt_sz_raw} OOS (In Stock: {avail_preview})"
+                            skip_why = f"⏭️ No Alert: Size {tgt_sz_raw} Out of Stock (In Stock: {avail_preview})"
 
                     if not reason:
                         if skip_why:
                             verdicts.append(skip_why)
                         continue
 
-                    msg = f"{reason}\n\n" + format_product_card(prod, db=ldb, active_alert=al)
+                    fb_msg = f"{reason}\n\n" + format_product_card(prod, db=ldb, active_alert=al)
+                    rich_msg = f"<p>{reason}</p>" + format_product_card_rich(prod, db=ldb, active_alert=al)
                     try:
-                        await context.bot.send_message(chat_id=al.chat_id, text=msg, parse_mode=ParseMode.HTML, reply_markup=alert_notification_keyboard(prod, al))
+                        await _send_rich_html(context.bot, al.chat_id, rich_msg, fb_msg, reply_markup=alert_notification_keyboard(prod, al))
                         al.last_triggered_at = now
                         ldb.commit()
                         verdicts.append(f"🔔 Alert Sent! (Size {tgt_sz_raw} · ₹{prod.current_price:,})")

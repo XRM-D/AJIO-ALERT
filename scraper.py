@@ -23,6 +23,7 @@ AJIO_URL_REGEX = re.compile(
 # Stores last raw Ajio API response keys for /debug_last
 LAST_RAW_DEBUG: Dict[str, Any] = {}
 LAST_SHOT_META: Dict[str, Any] = {}
+_KEY_LAST_REMAINING: Dict[str, int] = {}  # Tracks real ScraperAPI credit delta (0-cost /account)
 
 
 def _estimate_sapi_credits(params: Dict[str, Any]) -> int:
@@ -798,6 +799,109 @@ def _extract_scraped_fees(data: Dict[str, Any]) -> Dict[str, int]:
     return fees
 
 
+
+def _format_color_name(raw: str, sku: str = "") -> str:
+    val = str(raw or "").strip()
+    if not val and "_" in (sku or ""):
+        val = sku.split("_", 1)[1]
+    val = re.sub(r"[_-]+", " ", val).strip()
+    if not val:
+        return ""
+    return val.title()[:40]
+
+
+def _extract_colors_from_json(data: Dict[str, Any], current_sku: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """Extracts current color and all available Ajio color variants (0 extra credits)."""
+    fnl = data.get("fnlColorVariantData") if isinstance(data.get("fnlColorVariantData"), dict) else {}
+    current_color = _format_color_name(
+        fnl.get("colorGroup") or fnl.get("color") or data.get("colorGroup") or data.get("color") or "",
+        current_sku,
+    )
+
+    colors: List[Dict[str, Any]] = []
+    seen_skus = set()
+
+    def _add_opt(code_val: str, color_val: str, url_val: str):
+        c_sku = str(code_val or "").strip()
+        if not c_sku and url_val:
+            c_sku = extract_ajio_sku(url_val)
+        if not c_sku or c_sku == "unknown_sku" or c_sku in seen_skus:
+            return
+        seen_skus.add(c_sku)
+        c_name = _format_color_name(color_val, c_sku) or c_sku
+        full_url = str(url_val or "").strip()
+        if full_url and full_url.startswith("/"):
+            full_url = "https://www.ajio.com" + full_url
+        if not full_url.startswith("http"):
+            full_url = f"https://www.ajio.com/p/{c_sku}"
+        colors.append({
+            "color": c_name,
+            "sku": c_sku,
+            "url": full_url,
+            "selected": (c_sku.lower() == (current_sku or "").lower()),
+        })
+
+    # 1) Ajio standard baseOptions (FnlColorVariant / color options)
+    for bo in (data.get("baseOptions") or []):
+        if not isinstance(bo, dict):
+            continue
+        vtype = str(bo.get("variantType") or "").lower()
+        sel = bo.get("selected") if isinstance(bo.get("selected"), dict) else None
+        opts = bo.get("options") if isinstance(bo.get("options"), list) else []
+
+        is_color_group = ("color" in vtype) or any(
+            isinstance(o, dict) and (
+                "_" in str(o.get("code") or "")
+                or o.get("colorGroup")
+                or any(
+                    isinstance(q, dict) and str(q.get("qualifier") or "").lower() in ("color", "colorgroup", "style")
+                    for q in (o.get("variantOptionQualifiers") or [])
+                )
+            )
+            for o in opts
+        )
+        if not is_color_group:
+            continue
+
+        all_items = ([sel] if sel else []) + list(opts)
+        for item in all_items:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("code") or "").strip()
+            url_v = str(item.get("url") or "").strip()
+            col_lbl = str(item.get("colorGroup") or item.get("color") or "").strip()
+            if not col_lbl:
+                for q in (item.get("variantOptionQualifiers") or []):
+                    if isinstance(q, dict) and str(q.get("qualifier") or "").lower() in ("color", "colorgroup", "colorname"):
+                        col_lbl = str(q.get("value") or q.get("name") or "").strip()
+                        if col_lbl:
+                            break
+            if code.lower() == (current_sku or "").lower() and col_lbl and not current_color:
+                current_color = _format_color_name(col_lbl, code)
+            _add_opt(code, col_lbl, url_v)
+
+    # 2) Fallback swatches / colorOptions arrays
+    for key in ("swatches", "colorOptions", "colorVariants", "similarColorVariants"):
+        arr = data.get(key)
+        if not isinstance(arr, list):
+            continue
+        for item in arr:
+            if not isinstance(item, dict):
+                continue
+            _add_opt(
+                item.get("code") or item.get("sku") or item.get("productCode") or "",
+                item.get("colorGroup") or item.get("color") or item.get("name") or "",
+                item.get("url") or item.get("pdpUrl") or "",
+            )
+
+    # Ensure current SKU is first/present if multiple colors found
+    if colors and current_sku and current_sku not in seen_skus:
+        _add_opt(current_sku, current_color, f"https://www.ajio.com/p/{current_sku}")
+
+    # Deduplicate by readable color if somehow same SKU differed only in case
+    return current_color, colors[:16]
+
+
 def _parse_ajio_pdp_dict(data: Dict[str, Any], sku: str, source: str) -> Optional[Dict[str, Any]]:
     if not isinstance(data, dict):
         return None
@@ -816,11 +920,16 @@ def _parse_ajio_pdp_dict(data: Dict[str, Any], sku: str, source: str) -> Optiona
     scraped_fees = _extract_scraped_fees(data)
     LAST_RAW_DEBUG["scraped_fees"] = scraped_fees
     LAST_RAW_DEBUG["hd_image_url"] = img_url
+    curr_color, color_variants = _extract_colors_from_json(data, sku)
+    LAST_RAW_DEBUG["color"] = curr_color
+    LAST_RAW_DEBUG["colors_count"] = len(color_variants)
     return {
         "sku": sku,
         "brand": str(brand),
         "title": str(data.get("name") or f"Ajio Product {sku}"),
         "image_url": img_url,
+        "color": curr_color,
+        "colors": color_variants,
         "current_price": selling_price,
         "mrp": max(mrp, selling_price),
         "sizes": _extract_sizes_from_json(data),
@@ -980,19 +1089,34 @@ async def fetch_ajio_product(
 
     sapi_err = ""
     for key in key_list:
+        before_rem = _KEY_LAST_REMAINING.get(key)
+        if before_rem is None:
+            try:
+                pre = await asyncio.wait_for(check_scraperapi_key_detail(key), timeout=3.0)
+                if pre.get("ok"):
+                    before_rem = int(pre["remaining"])
+                    _KEY_LAST_REMAINING[key] = before_rem
+            except Exception:
+                pass
+
         res, err = await _fetch_via_scraperapi(sku, resolved_url, key, cookies)
         if res and res.get("current_price", 0) > 0:
             res["resolved_url"] = resolved_url
             res["duration_sec"] = round(time.time() - t0, 1)
-            raw_k = res.pop("api_key_raw", "")
-            if raw_k:
-                try:
-                    info = await asyncio.wait_for(check_scraperapi_key_detail(raw_k), timeout=4.5)
-                    if info.get("ok"):
-                        res["credits_remaining"] = info["remaining"]
-                        res["credits_limit"] = info["limit"]
-                except Exception:
-                    pass
+            raw_k = res.pop("api_key_raw", "") or key
+            try:
+                post = await asyncio.wait_for(check_scraperapi_key_detail(raw_k), timeout=4.5)
+                if post.get("ok"):
+                    after_rem = int(post["remaining"])
+                    res["credits_remaining"] = after_rem
+                    res["credits_limit"] = int(post["limit"])
+                    if before_rem is not None and before_rem >= after_rem:
+                        delta = before_rem - after_rem
+                        if delta > 0:
+                            res["credits_used"] = delta
+                    _KEY_LAST_REMAINING[raw_k] = after_rem
+            except Exception:
+                pass
             return res
         sapi_err = err
 

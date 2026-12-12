@@ -47,6 +47,8 @@ class Product(Base):
     discount_pct = Column(Integer, default=0)
     coupons_json = Column(Text, default="[]")
     sizes_json = Column(Text, default="[]")
+    color = Column(String(120), default="")
+    colors_json = Column(Text, default="[]")
     delivery_fee = Column(Integer, default=0)
     platform_fee = Column(Integer, default=23)
     final_payable = Column(Integer, default=0)
@@ -130,11 +132,20 @@ def _auto_migrate_columns():
     """Safely adds new columns on existing SQLite/Postgres databases without losing data."""
     try:
         insp = sa_inspect(engine)
-        if "alerts" in insp.get_table_names():
+        tables = set(insp.get_table_names())
+        if "alerts" in tables:
             cols = {c["name"] for c in insp.get_columns("alerts")}
             if "check_interval_min" not in cols:
                 with engine.begin() as conn:
                     conn.execute(sa_text("ALTER TABLE alerts ADD COLUMN check_interval_min INTEGER DEFAULT 5"))
+        if "products" in tables:
+            pcols = {c["name"] for c in insp.get_columns("products")}
+            if "color" not in pcols:
+                with engine.begin() as conn:
+                    conn.execute(sa_text("ALTER TABLE products ADD COLUMN color VARCHAR(120) DEFAULT ''"))
+            if "colors_json" not in pcols:
+                with engine.begin() as conn:
+                    conn.execute(sa_text("ALTER TABLE products ADD COLUMN colors_json TEXT DEFAULT '[]'"))
     except Exception:
         pass
 
