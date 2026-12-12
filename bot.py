@@ -60,6 +60,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_TELEGRAM_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0") or "0")
 DEFAULT_CHECK_INTERVAL_MINUTES = int(os.getenv("CHECK_INTERVAL_MINUTES", "5"))
 RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "730"))
+IST = timezone(timedelta(hours=5, minutes=30))
 
 # Interactive chat input states:
 # PENDING_INPUT[chat_id] = {"mode": "price"|"scraperapi"|"fees", "product_id": int}
@@ -151,6 +152,8 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None)
     now = datetime.now(timezone.utc)
 
     delivery_cfg, free_min_cfg, platform_cfg = _get_fee_config(db)
+    eff_deliv = scraped["scraped_delivery_fee"] if scraped.get("scraped_delivery_fee") is not None else delivery_cfg
+    eff_plat = scraped["scraped_platform_fee"] if scraped.get("scraped_platform_fee") is not None else platform_cfg
     price = scraped["current_price"]
     mrp = scraped["mrp"]
     sizes = scraped.get("sizes", [])
@@ -159,9 +162,9 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None)
     bill = calculate_final_bill(
         selling_price=price,
         coupons=coupons,
-        delivery_fee_cfg=delivery_cfg,
+        delivery_fee_cfg=eff_deliv,
         free_delivery_min=free_min_cfg,
-        platform_fee_cfg=platform_cfg,
+        platform_fee_cfg=eff_plat,
     )
 
     prod = db.query(Product).filter(Product.sku == sku).first()
@@ -262,7 +265,7 @@ def main_menu_text(chat_id: int) -> str:
         f"🚀 <b>ScraperAPI (IN):</b> {sapi_badge}\n"
         f"🍪 <b>Ajio Cookies:</b> {cookie_badge}\n"
         f"⏱️ <b>Auto-Check:</b> Every <b>{interval}m</b>\n"
-        f"🚚 <b>Fees:</b> Free ≥ ₹{free_min} (else ₹{d_fee}) · Platform ₹{p_fee}"
+        f"🧾 <b>Charges:</b> Live from Ajio (Custom: ₹{d_fee} deliv / ₹{p_fee} fee)"
         f"</blockquote>\n"
         "👇 Koi bhi <b>Ajio App ya Web link</b> paste karein (ek saath 25 links tak)!"
     )
@@ -300,7 +303,7 @@ def settings_menu_text() -> str:
         f"🚀 <b>ScraperAPI Key:</b> <code>{html.escape(masked_sapi)}</code>\n"
         f"🍪 <b>Ajio Cookies:</b> {cookies_count} loaded (file bhejkar update karein)\n"
         f"⏱️ <b>Check Speed:</b> Every {interval} min\n"
-        f"🚚 <b>Fees:</b> Delivery ₹{d_fee} (Free ≥ ₹{free_min}) | Platform ₹{p_fee}"
+        f"🧾 <b>Extra Fees:</b> Delivery ₹{d_fee} | Platform ₹{p_fee} (0 = Ajio live only)"
         f"</blockquote>"
     )
 
@@ -322,6 +325,7 @@ def settings_menu_keyboard() -> InlineKeyboardMarkup:
 def format_product_card(p: Product) -> str:
     sizes = json.loads(p.sizes_json or "[]")
     coupons = json.loads(p.coupons_json or "[]")
+    bill = calculate_final_bill(p.current_price, coupons, p.delivery_fee or 0, DEFAULT_FREE_DELIVERY_MIN, p.platform_fee or 0)
 
     in_stock = [s["size"] for s in sizes if s.get("in_stock")]
     oos = [s["size"] for s in sizes if not s.get("in_stock")]
@@ -337,16 +341,22 @@ def format_product_card(p: Product) -> str:
     else:
         size_block = "\n<blockquote><b>👟 SIZES:</b> Not listed for this SKU</blockquote>"
 
-    if p.best_coupon_code and p.best_coupon_savings > 0:
-        extra = f" (+{len(coupons) - 1} more)" if len(coupons) > 1 else ""
-        coupon_line = f"🎟️ <b>Coupon:</b> <code>{html.escape(p.best_coupon_code)}</code> <b>(-₹{p.best_coupon_savings:,})</b>{extra}"
+    if bill["best_coupon_code"] and bill["best_coupon_savings"] > 0:
+        tag = " <i>(New Acc)</i>" if bill["best_is_new_user"] else ""
+        extra = f" · +{len(coupons) - 1} offers" if len(coupons) > 1 else ""
+        coupon_line = f"🎟️ <b>Best Coupon:</b> <code>{html.escape(bill['best_coupon_code'])}</code>{tag} <b>(-₹{bill['best_coupon_savings']:,})</b>{extra}"
     elif coupons:
-        coupon_line = f"🎟️ <b>Offers:</b> {len(coupons)} live (tap Final Bill)"
+        coupon_line = f"🎟️ <b>Offers:</b> {len(coupons)} live (tap Bill &amp; All Coupons)"
     else:
-        coupon_line = "🎟️ <b>Coupons:</b> No active coupon on Ajio"
+        coupon_line = "🎟️ <b>Coupons:</b> No active discount coupon"
 
-    deliv_txt = "<b>FREE</b> ✅" if p.delivery_fee == 0 else f"₹{p.delivery_fee}"
+    all_user_line = ""
+    if bill["best_is_new_user"] and bill["best_all_user_code"]:
+        all_user_line = f"\n👤 <b>All-User Bill:</b> ₹{bill['best_all_user_payable']:,} <i>(via <code>{html.escape(bill['best_all_user_code'])}</code> -₹{bill['best_all_user_savings']:,})</i>"
+
+    deliv_txt = f"<b>{html.escape(bill['delivery_reason'])}</b> ✅" if "FREE" in bill["delivery_reason"] else html.escape(bill["delivery_reason"])
     hike_line = "\n⚠️ <b>PRE-SALE PRICE HIKE DETECTED!</b>" if p.pre_sale_hike else ""
+    checked_ist = datetime.now(IST).strftime("%I:%M %p IST")
 
     return (
         f"🛍️ <b>{html.escape(p.brand.upper())}</b>\n"
@@ -355,12 +365,15 @@ def format_product_card(p: Product) -> str:
         f"💰 <b>Price:</b> <b>₹{p.current_price:,}</b>  <s>₹{p.mrp:,}</s>  <i>({p.discount_pct}% OFF)</i>\n"
         f"📊 <b>Low:</b> ₹{p.all_time_low:,}  ·  <b>High:</b> ₹{p.all_time_high:,}  ·  <b>Avg:</b> ₹{p.avg_price:,}\n"
         f"{coupon_line}\n"
-        f"🚚 <b>Delivery:</b> {deliv_txt}  ·  <b>Platform Fee:</b> ₹{p.platform_fee}\n"
+        f"🚚 <b>Delivery:</b> {deliv_txt}\n"
+        (f"🧾 <b>Platform Fee:</b> ₹{bill['platform_fee']}\n" if bill['platform_fee'] > 0 else "")
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"💳 <b>FINAL PAYABLE: ₹{p.final_payable:,}</b>"
+        f"💳 <b>FINAL PAYABLE: ₹{bill['final_payable']:,}</b>"
+        f"{all_user_line}"
         f"{hike_line}"
         f"</blockquote>"
-        f"{size_block}"
+        f"{size_block}\n"
+        f"<i>🕒 Checked: {checked_ist}</i>"
     )
 
 
@@ -680,7 +693,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
-    text = (update.message.text or "").strip()
+    text = (update.message.text or update.message.caption or "").strip()
 
     # 1) Pending Input Modes
     if chat_id in PENDING_INPUT:
@@ -867,7 +880,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if p:
                 try:
                     p = await upsert_and_scrape_product(db, p.url, chat_id=chat_id)
-                    await q.message.edit_text(format_product_card(p), parse_mode=ParseMode.HTML, reply_markup=product_keyboard(p))
+                    try:
+                        await q.message.edit_text(format_product_card(p), parse_mode=ParseMode.HTML, reply_markup=product_keyboard(p))
+                    except Exception as edit_exc:
+                        if "not modified" not in str(edit_exc).lower():
+                            raise
                 except Exception as exc:
                     await q.message.reply_text(f"❌ Refresh error: {exc}")
 
@@ -878,31 +895,51 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             coupons = json.loads(p.coupons_json or "[]")
             delivery_cfg, free_min_cfg, platform_cfg = _get_fee_config(db)
             bill = calculate_final_bill(p.current_price, coupons, delivery_cfg, free_min_cfg, platform_cfg)
+            evs = bill["evaluated_coupons"]
 
-            if coupons:
-                c_lines = []
-                for c in coupons[:8]:
-                    code = html.escape(str(c.get("code") or "OFFER"))
-                    desc = html.escape(str(c.get("description") or "")[:110])
-                    c_lines.append(f"• <code>{code}</code> — {desc}")
-                c_list = "\n".join(c_lines)
-            else:
-                c_list = "• Is product par Ajio ne koi active coupon list nahi kiya."
+            elig_lines, locked_lines = [], []
+            for ev in sorted(evs, key=lambda x: (not x["eligible"], x["is_free_deliv"], -x["savings"])):
+                code = html.escape(ev["code"])
+                desc = html.escape(ev["description"][:85])
+                if ev["is_free_deliv"] and ev["eligible"]:
+                    elig_lines.append(f"• <code>{code}</code> — <b>FREE Delivery</b> <i>({desc})</i>")
+                elif ev["eligible"] and ev["savings"] > 0:
+                    fp = max(0, p.current_price - ev["savings"]) + bill["delivery_fee"] + bill["platform_fee"]
+                    badge = "✨ New Acc" if ev["is_new_user"] else "👤 All Users"
+                    elig_lines.append(f"• <code>{code}</code> ({badge}) → <b>-₹{ev['savings']:,}</b> · Final <b>₹{fp:,}</b>\n  <i>{desc}</i>")
+                elif not ev["eligible"]:
+                    locked_lines.append(f"• <code>{code}</code> — 🔒 Min ₹{ev['min_purchase']:,} <i>({desc})</i>")
+                else:
+                    elig_lines.append(f"• <code>{code}</code> — <i>{desc}</i>")
 
-            deliv_note = f"₹0 (FREE ✅ · Bag ≥ ₹{free_min_cfg})" if bill["delivery_fee"] == 0 else f"+ ₹{bill['delivery_fee']} (Free ≥ ₹{free_min_cfg})"
+            coupon_sections = ""
+            if elig_lines:
+                coupon_sections += f"\n<blockquote><b>✅ APPLICABLE COUPONS ({len(elig_lines)})</b>\n" + "\n".join(elig_lines[:6]) + "</blockquote>"
+            if locked_lines:
+                coupon_sections += f"\n<blockquote expandable><b>🔒 NEED HIGHER CART ({len(locked_lines)})</b>\n" + "\n".join(locked_lines[:6]) + "</blockquote>"
+            if not coupon_sections:
+                coupon_sections = "\n<blockquote><b>🎟️ COUPONS:</b> No active coupon listed on Ajio</blockquote>"
+
+            deliv_note = f"₹0 ({html.escape(bill['delivery_reason'])} ✅)" if "FREE" in bill["delivery_reason"] else html.escape(bill["delivery_reason"])
+            all_u = (
+                f"\n👤 <b>All-User Final:</b> ₹{bill['best_all_user_payable']:,} (via <code>{html.escape(bill['best_all_user_code'])}</code>)"
+                if bill["best_is_new_user"] and bill["best_all_user_code"]
+                else ""
+            )
             msg = (
                 f"🧾 <b>FINAL CHECKOUT BILL</b>\n"
                 f"<b>{html.escape(p.brand)} — {html.escape(p.title)}</b>\n"
                 f"<blockquote>"
                 f"• MRP: <s>₹{p.mrp:,}</s>\n"
-                f"• Ajio Selling Price: <b>₹{bill['selling_price']:,}</b>\n"
+                f"• Ajio Price: <b>₹{bill['selling_price']:,}</b>\n"
                 f"• Best Coupon (<code>{html.escape(bill['best_coupon_code'] or 'None')}</code>): <b>- ₹{bill['best_coupon_savings']:,}</b>\n"
-                f"• Delivery Charge: <b>{deliv_note}</b>\n"
-                f"• Platform / Convenience Fee: <b>+ ₹{bill['platform_fee']}</b>\n"
+                f"• Delivery: <b>{deliv_note}</b>\n"
+                (f"• Platform Fee: <b>+ ₹{bill['platform_fee']}</b>\n" if bill['platform_fee'] > 0 else "")
                 f"━━━━━━━━━━━━━━━━━━\n"
                 f"💳 <b>FINAL PAYABLE: ₹{bill['final_payable']:,}</b>"
-                f"</blockquote>\n"
-                f"<blockquote><b>🎟️ LIVE SCRAPED AJIO COUPONS ({len(coupons)})</b>\n{c_list}</blockquote>"
+                f"{all_u}"
+                f"</blockquote>"
+                f"{coupon_sections}"
             )
             kb = InlineKeyboardMarkup([[styled_btn("🛒 Buy on Ajio", url=p.url, style="success")]])
             await q.message.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -1081,7 +1118,7 @@ def main():
     app.add_handler(CommandHandler("debug_last", cmd_debug_last))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_text))
 
     db = SessionLocal()
     try:

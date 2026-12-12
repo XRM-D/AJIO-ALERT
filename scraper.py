@@ -7,9 +7,9 @@ import httpx
 
 COOKIES_FILE = os.getenv("AJIO_COOKIES_FILE", "ajio_cookies.json")
 
-DEFAULT_DELIVERY_FEE = int(os.getenv("AJIO_DELIVERY_FEE", "99"))
+DEFAULT_DELIVERY_FEE = int(os.getenv("AJIO_DELIVERY_FEE", "0"))
 DEFAULT_FREE_DELIVERY_MIN = int(os.getenv("AJIO_FREE_DELIVERY_MIN", "799"))
-DEFAULT_PLATFORM_FEE = int(os.getenv("AJIO_PLATFORM_FEE", "19"))
+DEFAULT_PLATFORM_FEE = int(os.getenv("AJIO_PLATFORM_FEE", "0"))
 
 # Supports Ajio web links AND all Ajio mobile app share links (ajioapps.onelink.me, ajio.page.link, ajiio.in)
 AJIO_URL_REGEX = re.compile(
@@ -39,6 +39,17 @@ def extract_all_ajio_urls(text: str) -> List[str]:
     return cleaned
 
 
+def _clean_html_text(raw: str) -> str:
+    """Strips HTML tags (like <a href="/s/...">View All Products</a>) and cleans whitespace."""
+    if not raw:
+        return ""
+    s = re.sub(r"<a\b[^>]*>.*?</a>", "", str(raw), flags=re.I | re.S)
+    s = re.sub(r"<[^>]+>", "", s)
+    s = re.sub(r"\bView All Products\b", "", s, flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip(" .-\n\t")
+    return s
+
+
 def _extract_ajio_pdp_from_blob(blob: str) -> str:
     """Recursively URL-decodes a URL/HTML/referrer string to find a canonical ajio.com/.../p/<sku> URL."""
     cur = blob or ""
@@ -57,7 +68,6 @@ def _extract_ajio_pdp_from_blob(blob: str) -> str:
 
 
 def _clean_ajio_url(url: str) -> str:
-    """Extracts clean canonical https://www.ajio.com/.../p/<sku> from deep-link params or tracking URLs."""
     parsed = urlparse(url)
     qs = parse_qs(parsed.query)
     for param in ("deep_link_value", "af_android_url", "af_web_dp", "af_dp", "referrer", "url"):
@@ -72,12 +82,6 @@ def _clean_ajio_url(url: str) -> str:
 
 
 async def resolve_short_url(url: str, scraperapi_key: str = "") -> str:
-    """
-    Expands Ajio mobile app share links (ajioapps.onelink.me / ajio.page.link / ajiio.in)
-    into a clean https://www.ajio.com/.../p/<sku> URL.
-    Uses a Desktop UA so AppsFlyer OneLink redirects to ajio.com instead of Google Play Store,
-    and also decodes Play Store referrer / HTML / ScraperAPI fallback if needed.
-    """
     cleaned = _clean_ajio_url(url)
     if "ajio.com" in cleaned.lower() and "/p/" in cleaned:
         return cleaned
@@ -88,7 +92,6 @@ async def resolve_short_url(url: str, scraperapi_key: str = "") -> str:
         "Accept-Language": "en-IN,en;q=0.9",
     }
 
-    # 1. Direct desktop resolution (follows redirects + inspects history & HTML)
     try:
         async with httpx.AsyncClient(timeout=18.0, follow_redirects=True, headers=headers) as client:
             resp = await client.get(url)
@@ -108,7 +111,6 @@ async def resolve_short_url(url: str, scraperapi_key: str = "") -> str:
     except Exception:
         pass
 
-    # 2. Fallback via ScraperAPI (Indian desktop IP) for geo-gated OneLink redirects
     eff_sapi = (scraperapi_key or os.getenv("SCRAPERAPI_KEY", "")).strip()
     if eff_sapi:
         try:
@@ -198,40 +200,91 @@ def _parse_int(val: Any) -> int:
         return 0
 
 
-def _estimate_coupon_savings(selling_price: int, coupon: Dict[str, Any]) -> int:
-    bp = _parse_int(coupon.get("best_price"))
-    if 0 < bp < selling_price:
-        return selling_price - bp
+def _is_free_delivery_coupon(code: str, desc: str) -> bool:
+    c = (code or "").upper()
+    d = (desc or "").lower()
+    return c in ("FREEDEL", "FREESHIP", "FREEDELIVERY") or "free delivery" in d or "free shipping" in d
 
-    max_sav = _parse_int(coupon.get("max_saving"))
-    desc = str(coupon.get("description") or "")
 
-    # Check minimum order value constraint if explicitly stated
-    min_match = re.search(r"(?:min(?:imum)?|above|orders?\s+of|on)\s*(?:rs\.?|₹)\s*([\d,]+)", desc, re.I)
-    if min_match:
-        min_cart = _parse_int(min_match.group(1))
-        if min_cart > selling_price:
-            return 0
+def _extract_min_purchase(desc: str) -> int:
+    m = re.search(
+        r"(?:min(?:imum)?\s*(?:purchase|order|cart|bag)?\s*(?:of|value)?|orders?\s*(?:of|above)|above)\s*(?:rs\.?|₹)?\s*([\d,]+)",
+        desc or "",
+        re.I,
+    )
+    return _parse_int(m.group(1)) if m else 0
 
+
+def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Accurately evaluates a single scraped Ajio coupon against selling_price.
+    Returns: {code, description, min_purchase, is_free_deliv, eligible, savings, is_new_user}
+    """
+    code = str(coupon.get("code") or "OFFER").strip()
+    desc = _clean_html_text(str(coupon.get("description") or ""))
+    min_req = _extract_min_purchase(desc)
+    is_free_deliv = _is_free_delivery_coupon(code, desc)
+    is_new_user = bool(re.search(r"(?:NEW\d+|\d+NEW|FIRST|WELCOME)", code, re.I)) or "first order" in desc.lower()
+
+    eligible = (min_req == 0) or (selling_price >= min_req)
+
+    if is_free_deliv:
+        return {
+            "code": code,
+            "description": desc,
+            "min_purchase": min_req,
+            "is_free_deliv": True,
+            "eligible": eligible,
+            "savings": 0,
+            "is_new_user": is_new_user,
+        }
+
+    if not eligible:
+        return {
+            "code": code,
+            "description": desc,
+            "min_purchase": min_req,
+            "is_free_deliv": False,
+            "eligible": False,
+            "savings": 0,
+            "is_new_user": is_new_user,
+        }
+
+    savings = 0
+
+    # 1. Explicit percentage off (e.g., "Get flat 30% off upto Rs.400", "10% Off on ADIDAS")
     pct_match = re.search(r"(\d{1,2})\s*%\s*off", desc, re.I)
     if pct_match:
         pct = int(pct_match.group(1))
         disc = int(round(selling_price * (pct / 100.0)))
-        cap_match = re.search(r"(?:up\s*to|max(?:imum)?)\s*(?:rs\.?|₹)?\s*([\d,]+)", desc, re.I)
+        cap_match = re.search(r"(?:up\s*to|upto|max(?:imum)?)\s*(?:rs\.?|₹)?\s*([\d,]+)", desc, re.I)
         if cap_match:
             cap = _parse_int(cap_match.group(1))
             if cap > 0:
                 disc = min(disc, cap)
-        return min(disc, selling_price)
+        savings = min(disc, selling_price)
 
-    flat_match = re.search(r"(?:flat|save|get|extra)\s*(?:rs\.?|₹)\s*([\d,]+)\s*off", desc, re.I)
-    if flat_match:
-        return min(_parse_int(flat_match.group(1)), selling_price)
+    # 2. Explicit flat Rs off (e.g., "Flat Rs.300 off")
+    if savings == 0:
+        flat_match = re.search(r"(?:flat|save|get|extra)\s*(?:rs\.?|₹)\s*([\d,]+)\s*off", desc, re.I)
+        if flat_match:
+            savings = min(_parse_int(flat_match.group(1)), selling_price)
 
-    if 0 < max_sav < selling_price:
-        return max_sav
+    # 3. Fallback to Ajio's bestPrice ONLY if it is a realistic product discount (<= 70% off)
+    if savings == 0:
+        bp = _parse_int(coupon.get("best_price"))
+        if int(selling_price * 0.30) <= bp < selling_price:
+            savings = selling_price - bp
 
-    return 0
+    return {
+        "code": code,
+        "description": desc,
+        "min_purchase": min_req,
+        "is_free_deliv": False,
+        "eligible": True,
+        "savings": savings,
+        "is_new_user": is_new_user,
+    }
 
 
 def calculate_final_bill(
@@ -242,38 +295,76 @@ def calculate_final_bill(
     platform_fee_cfg: int = DEFAULT_PLATFORM_FEE,
 ) -> Dict[str, Any]:
     """
-    Calculates real Ajio final checkout bill:
-    - Picks highest-saving real scraped coupon applicable to the item price.
-    - Free Delivery threshold (default ₹799) is checked against the PRE-COUPON selling price
-      (Ajio does not re-add delivery fee just because a coupon like NEW30 lowers the payable below ₹799).
-    - Adds Ajio Platform / Convenience Fee (default ₹19).
+    Calculates exact Ajio final checkout bill using live scraped coupons:
+    - Evaluates every scraped coupon against its real min-purchase condition.
+    - Detects real Ajio FREEDEL coupon (e.g. Free delivery on Rs.499+) to waive delivery fee automatically.
+    - Never applies free-delivery promos as product price discounts.
+    - Separates best overall coupon (including New-Account coupons like NEW30) and best All-Users coupon.
     """
-    best_code = ""
-    best_savings = 0
-    best_desc = ""
-    for c in coupons or []:
-        sav = _estimate_coupon_savings(selling_price, c)
-        if sav > best_savings:
-            best_savings = sav
-            best_code = str(c.get("code") or "OFFER")
-            best_desc = str(c.get("description") or "")
+    evaluated = [evaluate_coupon(selling_price, c) for c in (coupons or [])]
+
+    # Check if any live scraped FREEDEL coupon waives delivery
+    free_deliv_coupon = ""
+    free_deliv_threshold = free_delivery_min
+    for ev in evaluated:
+        if ev["is_free_deliv"] and ev["eligible"]:
+            free_deliv_coupon = ev["code"]
+            if ev["min_purchase"] > 0:
+                free_deliv_threshold = min(free_deliv_threshold, ev["min_purchase"])
+
+    # Pick best price-discount coupon
+    discount_coupons = [ev for ev in evaluated if not ev["is_free_deliv"] and ev["eligible"] and ev["savings"] > 0]
+    discount_coupons.sort(key=lambda x: x["savings"], reverse=True)
+
+    best_ev = discount_coupons[0] if discount_coupons else None
+    all_user_evs = [ev for ev in discount_coupons if not ev["is_new_user"]]
+    best_all_user_ev = all_user_evs[0] if all_user_evs else None
+
+    best_code = best_ev["code"] if best_ev else ""
+    best_savings = best_ev["savings"] if best_ev else 0
+    best_desc = best_ev["description"] if best_ev else ""
 
     discounted_subtotal = max(0, selling_price - best_savings)
-    # Ajio checks free delivery against pre-coupon bag total (selling_price), not post-coupon total
-    delivery_fee = 0 if selling_price >= free_delivery_min else delivery_fee_cfg
-    platform_fee = platform_fee_cfg
+
+    # Delivery: driven ONLY by live scraped FREEDEL coupon or real scraped/configured fee (zero fake assumptions)
+    if free_deliv_coupon:
+        delivery_fee = 0
+        delivery_reason = f"FREE via {free_deliv_coupon}"
+    elif delivery_fee_cfg > 0 and selling_price < free_delivery_min:
+        delivery_fee = delivery_fee_cfg
+        delivery_reason = f"₹{delivery_fee_cfg}"
+    elif delivery_fee_cfg > 0 and selling_price >= free_delivery_min:
+        delivery_fee = 0
+        delivery_reason = "FREE"
+    else:
+        delivery_fee = 0
+        delivery_reason = "As per Ajio Bag"
+
+    platform_fee = max(0, platform_fee_cfg)
     final_payable = discounted_subtotal + delivery_fee + platform_fee
+
+    all_user_payable = (
+        max(0, selling_price - best_all_user_ev["savings"]) + delivery_fee + platform_fee
+        if best_all_user_ev
+        else selling_price + delivery_fee + platform_fee
+    )
 
     return {
         "selling_price": selling_price,
         "best_coupon_code": best_code,
         "best_coupon_desc": best_desc,
         "best_coupon_savings": best_savings,
+        "best_is_new_user": bool(best_ev["is_new_user"]) if best_ev else False,
+        "best_all_user_code": best_all_user_ev["code"] if best_all_user_ev else "",
+        "best_all_user_savings": best_all_user_ev["savings"] if best_all_user_ev else 0,
+        "best_all_user_payable": all_user_payable,
         "discounted_subtotal": discounted_subtotal,
         "delivery_fee": delivery_fee,
-        "free_delivery_min": free_delivery_min,
+        "delivery_reason": delivery_reason,
+        "free_delivery_min": free_deliv_threshold,
         "platform_fee": platform_fee,
         "final_payable": final_payable,
+        "evaluated_coupons": evaluated,
     }
 
 
@@ -283,18 +374,20 @@ def _extract_coupons_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     for key in ("potentialPromotions", "promotions", "offers", "coupons", "bankOffers", "bank_offers", "discounts"):
         items = data.get(key)
         if isinstance(items, str) and items.strip():
-            if items[:30] not in seen:
-                seen.add(items[:30])
-                coupons.append({"code": "AJIO_OFFER", "description": items.strip(), "best_price": 0, "max_saving": 0})
+            clean_d = _clean_html_text(items)
+            if clean_d and clean_d[:30] not in seen:
+                seen.add(clean_d[:30])
+                coupons.append({"code": "AJIO_OFFER", "description": clean_d, "best_price": 0, "max_saving": 0})
         elif isinstance(items, list):
             for item in items:
                 if isinstance(item, str) and item.strip():
-                    if item[:30] not in seen:
-                        seen.add(item[:30])
-                        code_m = re.search(r"(?:code|use)\s+([A-Z0-9]{4,15})", item, re.I)
+                    clean_d = _clean_html_text(item)
+                    if clean_d and clean_d[:30] not in seen:
+                        seen.add(clean_d[:30])
+                        code_m = re.search(r"(?:code|use)\s+([A-Z0-9]{4,15})", clean_d, re.I)
                         coupons.append({
                             "code": code_m.group(1).upper() if code_m else "AJIO_OFFER",
-                            "description": item.strip(),
+                            "description": clean_d,
                             "best_price": 0,
                             "max_saving": 0,
                         })
@@ -307,13 +400,14 @@ def _extract_coupons_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
                         or item.get("title")
                         or ""
                     ).strip()
-                    desc = str(
+                    raw_desc = str(
                         item.get("description")
                         or item.get("message")
                         or item.get("offerDescription")
                         or item.get("text")
                         or ""
-                    ).strip()
+                    )
+                    desc = _clean_html_text(raw_desc)
                     best_price = _parse_int(item.get("bestPrice") or item.get("offerPrice") or item.get("best_price"))
                     max_saving = _parse_int(item.get("maxSavingPrice") or item.get("voucherValue") or item.get("discountValue"))
                     dedup = code or desc[:32]
@@ -389,6 +483,25 @@ async def check_scraperapi_credits(api_key: str) -> Tuple[bool, str]:
         return False, str(exc)
 
 
+
+def _extract_scraped_fees(data: Dict[str, Any]) -> Dict[str, int]:
+    """Extracts ONLY real delivery/platform/convenience fees if Ajio's live JSON explicitly returns them."""
+    fees = {"delivery_fee": 0, "platform_fee": 0, "has_delivery_field": 0, "has_platform_field": 0}
+    if not isinstance(data, dict):
+        return fees
+    for k in ("deliveryFee", "deliveryCharge", "deliveryCharges", "shippingFee", "shippingCharge"):
+        if k in data and data[k] is not None:
+            fees["delivery_fee"] = _parse_int(data[k])
+            fees["has_delivery_field"] = 1
+            break
+    for k in ("platformFee", "convenienceFee", "handlingFee", "serviceFee"):
+        if k in data and data[k] is not None:
+            fees["platform_fee"] = _parse_int(data[k])
+            fees["has_platform_field"] = 1
+            break
+    return fees
+
+
 def _parse_ajio_pdp_dict(data: Dict[str, Any], sku: str, source: str) -> Optional[Dict[str, Any]]:
     if not isinstance(data, dict):
         return None
@@ -407,6 +520,8 @@ def _parse_ajio_pdp_dict(data: Dict[str, Any], sku: str, source: str) -> Optiona
         or (data.get("fnlColorVariantData") or {}).get("brandName")
         or "Ajio"
     )
+    scraped_fees = _extract_scraped_fees(data)
+    LAST_RAW_DEBUG["scraped_fees"] = scraped_fees
     return {
         "sku": sku,
         "brand": str(brand),
@@ -416,6 +531,8 @@ def _parse_ajio_pdp_dict(data: Dict[str, Any], sku: str, source: str) -> Optiona
         "mrp": max(mrp, selling_price),
         "sizes": _extract_sizes_from_json(data),
         "coupons": _extract_coupons_from_json(data),
+        "scraped_delivery_fee": scraped_fees["delivery_fee"] if scraped_fees["has_delivery_field"] else None,
+        "scraped_platform_fee": scraped_fees["platform_fee"] if scraped_fees["has_platform_field"] else None,
         "source": source,
     }
 
