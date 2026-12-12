@@ -2,6 +2,7 @@ import json
 import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urlparse
 import httpx
 
 COOKIES_FILE = os.getenv("AJIO_COOKIES_FILE", "ajio_cookies.json")
@@ -10,10 +11,14 @@ DEFAULT_DELIVERY_FEE = int(os.getenv("AJIO_DELIVERY_FEE", "99"))
 DEFAULT_FREE_DELIVERY_MIN = int(os.getenv("AJIO_FREE_DELIVERY_MIN", "799"))
 DEFAULT_PLATFORM_FEE = int(os.getenv("AJIO_PLATFORM_FEE", "19"))
 
+# Supports Ajio web links AND all Ajio mobile app share links (ajioapps.onelink.me, ajio.page.link, ajiio.in)
 AJIO_URL_REGEX = re.compile(
-    r"https?://(?:www\.)?(?:ajio\.com|ajio\.page\.link|ajiio\.in)/[^\s<>\"']+",
+    r"https?://(?:www\.)?(?:ajio\.com|ajioapps\.onelink\.me|ajio\.page\.link|ajiio\.in)/[^\s<>\"']+",
     re.IGNORECASE,
 )
+
+# Stores last raw QuickCommerceAPI response keys for /debug_last
+LAST_RAW_DEBUG: Dict[str, Any] = {}
 
 
 def extract_all_ajio_urls(text: str) -> List[str]:
@@ -28,19 +33,49 @@ def extract_all_ajio_urls(text: str) -> List[str]:
     return cleaned
 
 
+def _clean_ajio_url(url: str) -> str:
+    """Extracts clean canonical https://www.ajio.com/.../p/<sku> from deep-link params or tracking URLs."""
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query)
+    for param in ("deep_link_value", "af_android_url", "af_web_dp", "url"):
+        if param in qs and qs[param]:
+            candidate = unquote(qs[param][0])
+            if "ajio.com" in candidate.lower() and "/p/" in candidate:
+                return candidate.split("?")[0]
+    if "ajio.com" in parsed.netloc.lower() and "/p/" in parsed.path:
+        return f"https://www.ajio.com{parsed.path}"
+    return url
+
+
 async def resolve_short_url(url: str) -> str:
-    if "/p/" in url and "ajio.com" in url.lower():
-        return url
+    """Expands Ajio app share links (ajioapps.onelink.me / ajio.page.link / ajiio.in) into clean ajio.com/p/... URL."""
+    cleaned = _clean_ajio_url(url)
+    if "ajio.com" in cleaned.lower() and "/p/" in cleaned:
+        return cleaned
+
     try:
         async with httpx.AsyncClient(
-            timeout=15.0,
+            timeout=18.0,
             follow_redirects=True,
-            headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36"},
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Mobile Safari/537.36"
+                )
+            },
         ) as client:
             resp = await client.get(url)
-            return str(resp.url)
+            final_url = _clean_ajio_url(str(resp.url))
+            if "ajio.com" in final_url.lower() and "/p/" in final_url:
+                return final_url
+            # Some OneLink pages embed the target URL in HTML/JS
+            m = re.search(r"https?://(?:www\.)?ajio\.com/[^\"'\\s<>]+/p/[a-zA-Z0-9_-]+", resp.text)
+            if m:
+                return m.group(0).split("?")[0]
+            return final_url
     except Exception:
-        return url
+        return cleaned
 
 
 def extract_ajio_sku(url: str) -> str:
@@ -52,7 +87,6 @@ def extract_ajio_sku(url: str) -> str:
 
 
 def extract_url_slug_query(url: str) -> str:
-    """Extracts human-readable product words from an Ajio URL slug for search fallback."""
     m = re.search(r"ajio\.com/([^/?#]+)/p/", url, re.I)
     if not m:
         return ""
@@ -149,6 +183,7 @@ def calculate_final_bill(
     delivery_fee_cfg: int = DEFAULT_DELIVERY_FEE,
     free_delivery_min: int = DEFAULT_FREE_DELIVERY_MIN,
     platform_fee_cfg: int = DEFAULT_PLATFORM_FEE,
+    apply_new30: bool = False,
 ) -> Dict[str, Any]:
     best_code = ""
     best_savings = 0
@@ -159,6 +194,14 @@ def calculate_final_bill(
             best_savings = sav
             best_code = str(c.get("code") or "OFFER")
             best_desc = str(c.get("description") or "")
+
+    # Optional NEW30 simulator (30% off up to ₹300 on ₹1,000+)
+    if apply_new30 and selling_price >= 1000:
+        new30_sav = min(300, int(round(selling_price * 0.30)))
+        if new30_sav > best_savings:
+            best_savings = new30_sav
+            best_code = "NEW30 (Est.)"
+            best_desc = "30% off up to ₹300 on ₹1,000+ (New Account)"
 
     discounted_subtotal = max(0, selling_price - best_savings)
     delivery_fee = 0 if discounted_subtotal >= free_delivery_min else delivery_fee_cfg
@@ -181,18 +224,28 @@ def calculate_final_bill(
 def _extract_coupons_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     coupons: List[Dict[str, Any]] = []
     seen = set()
-    for key in ("potentialPromotions", "promotions", "offers", "coupons", "bankOffers"):
+    for key in ("potentialPromotions", "promotions", "offers", "coupons", "bankOffers", "bank_offers", "discounts"):
         items = data.get(key)
-        if isinstance(items, list):
+        if isinstance(items, str) and items.strip():
+            if items[:30] not in seen:
+                seen.add(items[:30])
+                coupons.append({"code": "AJIO_OFFER", "description": items.strip(), "best_price": 0})
+        elif isinstance(items, list):
             for item in items:
                 if isinstance(item, str) and item.strip():
                     if item[:30] not in seen:
                         seen.add(item[:30])
-                        coupons.append({"code": "AJIO_OFFER", "description": item.strip(), "best_price": 0})
+                        code_m = re.search(r"(?:code|use)\s+([A-Z0-9]{4,15})", item, re.I)
+                        coupons.append({
+                            "code": code_m.group(1).upper() if code_m else "AJIO_OFFER",
+                            "description": item.strip(),
+                            "best_price": 0,
+                        })
                 elif isinstance(item, dict):
                     code = str(
                         item.get("code")
                         or item.get("couponCode")
+                        or item.get("coupon_code")
                         or item.get("promoCode")
                         or item.get("title")
                         or ""
@@ -201,9 +254,10 @@ def _extract_coupons_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
                         item.get("description")
                         or item.get("message")
                         or item.get("offerDescription")
+                        or item.get("text")
                         or ""
                     ).strip()
-                    best_price = _parse_int(item.get("bestPrice") or item.get("offerPrice"))
+                    best_price = _parse_int(item.get("bestPrice") or item.get("offerPrice") or item.get("best_price"))
                     dedup = code or desc[:32]
                     if (code or desc) and dedup not in seen:
                         seen.add(dedup)
@@ -219,11 +273,17 @@ def _extract_coupons_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 def _extract_sizes_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     sizes: List[Dict[str, Any]] = []
-    variants = data.get("variantOptions") or data.get("sizes") or []
-    if isinstance(variants, list):
+    seen = set()
+    for key in ("variantOptions", "sizes", "variants", "available_sizes", "size_options", "options"):
+        variants = data.get(key)
+        if not isinstance(variants, list):
+            continue
         for v in variants:
             if isinstance(v, str) and v.strip():
-                sizes.append({"size": v.strip(), "in_stock": True})
+                lbl = v.strip()
+                if lbl not in seen:
+                    seen.add(lbl)
+                    sizes.append({"size": lbl, "in_stock": True})
                 continue
             if not isinstance(v, dict):
                 continue
@@ -232,13 +292,22 @@ def _extract_sizes_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
                 if isinstance(q, dict) and q.get("qualifier") in ("size", "sizeDisplayValue"):
                     label = str(q.get("value") or "").strip()
             if not label:
-                label = str(v.get("scDisplaySize") or v.get("size") or v.get("name") or "").strip()
-            if not label:
+                label = str(
+                    v.get("scDisplaySize")
+                    or v.get("size")
+                    or v.get("label")
+                    or v.get("value")
+                    or v.get("name")
+                    or ""
+                ).strip()
+            if not label or label in seen:
                 continue
-            stock = v.get("stock") or {}
-            status = str(stock.get("stockLevelStatus") or v.get("stockStatus") or "").lower()
-            qty = _parse_int(stock.get("stockLevel", 1 if "in" in status else 0))
-            in_stock = ("out" not in status) and (qty > 0 or status == "instock" or bool(v.get("available", True)))
+            seen.add(label)
+            stock = v.get("stock") if isinstance(v.get("stock"), dict) else {}
+            status = str(stock.get("stockLevelStatus") or v.get("stockStatus") or v.get("status") or "").lower()
+            qty = _parse_int(stock.get("stockLevel", v.get("inventory", v.get("quantity", 1 if "out" not in status else 0))))
+            avail_flag = v.get("in_stock", v.get("available", v.get("is_available", True)))
+            in_stock = bool(avail_flag) and ("out" not in status) and (qty > 0 or status in ("instock", "available", ""))
             sizes.append({"size": label, "in_stock": in_stock})
     return sizes
 
@@ -254,7 +323,8 @@ def _parse_qc_item(item: Dict[str, Any], sku: str) -> Optional[Dict[str, Any]]:
         return None
     mrp = _parse_int(item.get("mrp") or item.get("original_price")) or price
     return {
-        "sku": str(item.get("item_id") or item.get("id") or sku),
+        "sku": sku,
+        "qc_item_id": str(item.get("item_id") or item.get("id") or item.get("product_id") or ""),
         "brand": str(item.get("brand") or item.get("brand_name") or "Ajio"),
         "title": str(item.get("name") or item.get("title") or f"Ajio Product {sku}"),
         "image_url": str(item.get("image") or item.get("image_url") or ""),
@@ -282,48 +352,46 @@ async def check_qc_credits(api_key: str) -> Tuple[bool, str]:
         return False, str(exc)
 
 
+async def _fetch_qc_item_details(client: httpx.AsyncClient, headers: dict, item_id: str, sku: str) -> Optional[Dict[str, Any]]:
+    if not item_id:
+        return None
+    try:
+        r = await client.get(
+            "https://api.quickcommerceapi.com/v1/item",
+            headers=headers,
+            params={"item_id": item_id, "platform": "Ajio", "lat": "28.6139", "lon": "77.2090"},
+        )
+        if r.status_code == 200:
+            payload = r.json()
+            cand = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else payload
+            if isinstance(cand, dict):
+                LAST_RAW_DEBUG["item_keys"] = list(cand.keys())[:30]
+                return _parse_qc_item(cand, sku)
+    except Exception:
+        pass
+    return None
+
+
 async def _fetch_via_managed_api(
     sku: str, url: str, api_key: str
 ) -> Tuple[Optional[Dict[str, Any]], str]:
-    """
-    Calls QuickCommerceAPI dynamically:
-      1) /v1/item?item_id=<sku>&platform=Ajio
-      2) /v1/search?q=<sku>&platform=Ajio
-      3) /v1/search?q=<url slug words>&platform=Ajio
-    """
     if not api_key:
         return None, "no_api_key"
 
     headers = {"X-API-Key": api_key}
     base = "https://api.quickcommerceapi.com"
     last_err = ""
+    numeric_sku = sku.split("_")[0]
 
     async with httpx.AsyncClient(timeout=22.0) as client:
-        # 1) Direct item endpoint
-        try:
-            r = await client.get(
-                f"{base}/v1/item",
-                headers=headers,
-                params={"item_id": sku, "platform": "Ajio", "lat": "28.6139", "lon": "77.2090"},
-            )
-            if r.status_code == 200:
-                payload = r.json()
-                cand = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else payload
-                if isinstance(cand, dict):
-                    parsed = _parse_qc_item(cand, sku)
-                    if parsed:
-                        return parsed, ""
-            elif r.status_code in (401, 402, 403):
-                return None, f"QuickCommerceAPI HTTP {r.status_code}: {r.text[:120]}"
-        except Exception as exc:
-            last_err = str(exc)
+        # 1) Try /v1/item directly with full SKU and numeric SKU (gets sizes + offers!)
+        for candidate_id in dict.fromkeys([sku, numeric_sku]):
+            detailed = await _fetch_qc_item_details(client, headers, candidate_id, sku)
+            if detailed:
+                return detailed, ""
 
-        # 2) Search endpoint by SKU, then by URL slug words
-        queries = [sku]
-        slug_q = extract_url_slug_query(url)
-        if slug_q:
-            queries.append(slug_q)
-
+        # 2) Search endpoint by SKU, numeric SKU, then URL slug words
+        queries = list(dict.fromkeys([q for q in [sku, numeric_sku, extract_url_slug_query(url)] if q]))
         for q_text in queries:
             try:
                 r = await client.get(
@@ -351,15 +419,24 @@ async def _fetch_via_managed_api(
                         items = payload.get("products") or payload.get("results") or payload.get("items") or []
 
                 if isinstance(items, list) and items:
-                    # Prefer exact SKU match if present
                     chosen = items[0]
                     for it in items:
-                        if isinstance(it, dict) and sku.lower() in json.dumps(it).lower():
+                        if isinstance(it, dict) and (sku.lower() in json.dumps(it).lower() or numeric_sku in json.dumps(it)):
                             chosen = it
                             break
                     if isinstance(chosen, dict):
+                        LAST_RAW_DEBUG["search_keys"] = list(chosen.keys())[:30]
                         parsed = _parse_qc_item(chosen, sku)
                         if parsed:
+                            # Follow up with /v1/item using returned item_id to enrich sizes & offers!
+                            qc_id = parsed.get("qc_item_id", "")
+                            if qc_id and (not parsed["sizes"] or not parsed["coupons"]):
+                                enriched = await _fetch_qc_item_details(client, headers, qc_id, sku)
+                                if enriched:
+                                    if enriched["sizes"]:
+                                        parsed["sizes"] = enriched["sizes"]
+                                    if enriched["coupons"]:
+                                        parsed["coupons"] = enriched["coupons"]
                             return parsed, ""
             except Exception as exc:
                 last_err = str(exc)
@@ -498,53 +575,7 @@ async def _fetch_via_playwright(
                     "coupons": _extract_coupons_from_json(data),
                     "source": "playwright_intercept",
                 }
-
-            dom = await page.evaluate(
-                """() => {
-                    const txt = (s) => { const e = document.querySelector(s); return e ? e.innerText.trim() : ''; };
-                    const brand = txt('.brand-name, h2.brand-name');
-                    const title = txt('.prod-name, h1.prod-name');
-                    const price = txt('.prod-sp, .prod-price-section .prod-sp');
-                    const mrp = txt('.prod-cp, .prod-mrp');
-                    const imgEl = document.querySelector('.rilrtl-lazy-img, .zoom-wrap img, img.img-alignment');
-                    const image_url = imgEl ? (imgEl.src || '') : '';
-                    const sizes = [];
-                    document.querySelectorAll('.size-swatch, .circle.size-variant-item').forEach(el => {
-                        const label = el.innerText.trim();
-                        if (!label) return;
-                        const disabled = el.className.includes('out-of-stock') || el.className.includes('disabled');
-                        sizes.push({ size: label, in_stock: !disabled });
-                    });
-                    const coupons = [];
-                    document.querySelectorAll('.promo-title-blck, .offer-section, .promo-desc-block').forEach(el => {
-                        const text = el.innerText.trim().replace(/\\s+/g, ' ');
-                        if (text) {
-                            const codeMatch = text.match(/Use\\s+Code\\s+([A-Z0-9]+)/i);
-                            coupons.push({
-                                code: codeMatch ? codeMatch[1].toUpperCase() : 'AJIO_OFFER',
-                                description: text.slice(0, 180),
-                                best_price: 0
-                            });
-                        }
-                    });
-                    return { brand, title, price, mrp, image_url, sizes, coupons };
-                }"""
-            )
             await browser.close()
-            selling_price = _parse_int(dom.get("price"))
-            mrp = _parse_int(dom.get("mrp")) or selling_price
-            if selling_price > 0 or dom.get("title"):
-                return {
-                    "sku": sku,
-                    "brand": dom.get("brand") or "Ajio",
-                    "title": dom.get("title") or f"Ajio Product {sku}",
-                    "image_url": dom.get("image_url") or "",
-                    "current_price": selling_price,
-                    "mrp": max(mrp, selling_price),
-                    "sizes": dom.get("sizes") or [],
-                    "coupons": dom.get("coupons") or [],
-                    "source": "playwright_dom",
-                }
     except Exception:
         return None
     return None
@@ -555,11 +586,6 @@ async def fetch_ajio_product(
     api_key: str = "",
     proxy_url: str = "",
 ) -> Dict[str, Any]:
-    """
-    Dynamic master fetcher:
-      - If QuickCommerce API Key is set (via Telegram Settings OR env), tries it FIRST (fast & bypasses Akamai).
-      - Also tries authenticated Ajio JSON API & Playwright (using saved cookies + optional Indian proxy).
-    """
     resolved_url = await resolve_short_url(url)
     sku = extract_ajio_sku(resolved_url)
     cookies = load_saved_cookies()
@@ -587,5 +613,5 @@ async def fetch_ajio_product(
     detail = f" (API detail: {qc_err})" if qc_err else ""
     raise RuntimeError(
         f"Ajio fetch failed{detail}. "
-        "Bot ke ⚙️ Admin Settings mein apna QuickCommerce API Key ya Indian Proxy set karein."
+        "Bot ke ⚙️ Settings mein API Key ya Indian Proxy check karein."
     )

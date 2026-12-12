@@ -27,6 +27,7 @@ from telegram.ext import (
 load_dotenv()
 
 from ajio_auth import ACTIVE_SESSIONS, AjioLoginSession
+from proxy_finder import find_working_indian_proxies
 from chart_gen import generate_price_chart_png
 from database import (
     Alert,
@@ -41,6 +42,7 @@ from database import (
 )
 from scraper import (
     DEFAULT_DELIVERY_FEE,
+    LAST_RAW_DEBUG,
     DEFAULT_FREE_DELIVERY_MIN,
     DEFAULT_PLATFORM_FEE,
     calculate_final_bill,
@@ -317,8 +319,9 @@ def settings_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [styled_btn("🔑 Set / Update API Key", callback_data="cfg:api_key", style="success")],
+            [styled_btn("🇮🇳 Auto-Find Free Indian IP", callback_data="cfg:find_ip", style="success")],
             [styled_btn("🔐 Ajio Account Login (OTP)", callback_data="menu:login", style="success")],
-            [styled_btn("🌐 Set Indian Proxy URL", callback_data="cfg:proxy", style="primary"),
+            [styled_btn("🌐 Set Manual Proxy URL", callback_data="cfg:proxy", style="primary"),
              styled_btn("🚚 Set Delivery & Fees", callback_data="cfg:fees", style="primary")],
             [styled_btn("🧪 Check API Credits", callback_data="cfg:credits", style="primary")],
             [styled_btn("🗑️ Clear API Key / Proxy / Cookies", callback_data="cfg:clear_all", style="danger")],
@@ -333,13 +336,19 @@ def format_product_card(p: Product) -> str:
 
     in_stock = [s["size"] for s in sizes if s.get("in_stock")]
     oos = [s["size"] for s in sizes if not s.get("in_stock")]
-    size_block = ""
     if sizes:
         size_block = (
-            f"\n<blockquote expandable>"
-            f"<b>👟 SIZE AVAILABILITY</b>\n"
+            f"\n<blockquote>"
+            f"<b>👟 SIZE AVAILABILITY ({len(in_stock)}/{len(sizes)} In Stock)</b>\n"
             f"✅ In Stock: {', '.join(in_stock) if in_stock else 'None'}\n"
             f"❌ Out of Stock: {', '.join(oos) if oos else 'None'}"
+            f"</blockquote>"
+        )
+    else:
+        size_block = (
+            f"\n<blockquote>"
+            f"<b>👟 SIZE AVAILABILITY</b>\n"
+            f"⚠️ API ne size list return nahi ki (tap 🔄 Refresh ya /debug_last)"
             f"</blockquote>"
         )
 
@@ -357,7 +366,7 @@ def format_product_card(p: Product) -> str:
         f"<b>{html.escape(p.title)}</b>\n"
         f"<blockquote>"
         f"💰 <b>Price:</b> ₹{p.current_price:,}  <s>₹{p.mrp:,}</s> ({p.discount_pct}% OFF)\n"
-        f"📉 <b>All-Time Low:</b> ₹{p.all_time_low:,}  |  <b>Avg:</b> ₹{p.avg_price:,}\n"
+        f"📉 <b>Low:</b> ₹{p.all_time_low:,}  |  📈 <b>High:</b> ₹{p.all_time_high:,}  |  <b>Avg:</b> ₹{p.avg_price:,}\n"
         f"{coupon_line}\n"
         f"🚚 <b>Delivery:</b> {deliv_txt}  |  <b>Platform Fee:</b> ₹{p.platform_fee}\n"
         f"💳 <b>FINAL CHECKOUT BILL: ₹{p.final_payable:,}</b>"
@@ -622,6 +631,75 @@ async def cmd_checknow(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ Check complete! {count} product(s) updated.")
 
 
+async def cmd_debug_last(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update.effective_chat.id):
+        await update.message.reply_text("⛔ Admin only.")
+        return
+    if not LAST_RAW_DEBUG:
+        await update.message.reply_text("Abhi tak koi live API fetch nahi hua. Pehle koi Ajio link bhejein.")
+        return
+    payload = json.dumps(LAST_RAW_DEBUG, indent=2, default=str)[:3500]
+    await update.message.reply_text(
+        f"🛠️ <b>Last Live Fetch Debug:</b>\n<pre>{html.escape(payload)}</pre>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def _run_find_indian_ip(reply_fn):
+    status = await reply_fn(
+        "🇮🇳 <b>Free Indian IPs scan ho rahe hain...</b>\n"
+        "ProxyScrape + GeoNode se fresh Indian proxies nikaal kar Ajio Akamai test chal raha hai (10–15 sec)...",
+        parse_mode=ParseMode.HTML,
+    )
+    res = await find_working_indian_proxies(max_test=80, concurrency=25)
+    best = res.get("best_proxy", "")
+    proxies = res.get("proxies", [])
+    if not best:
+        await status.edit_text(
+            f"❌ Abhi {res['total_fetched']} free Indian proxies test kiye, par koi live respond nahi kiya.\n"
+            f"1–2 min baad dobara try karein ya manual Indian proxy / <code>ajio_cookies.json</code> use karein.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[styled_btn("🔄 Try Again", callback_data="cfg:find_ip", style="primary")]]),
+        )
+        return
+
+    db = SessionLocal()
+    try:
+        set_setting(db, "proxy_url", best)
+    finally:
+        db.close()
+
+    top_lines = []
+    for item in proxies[:4]:
+        tag = "🟢 Ajio-Clean" if item["ajio_ok"] else "🟡 Alive IN"
+        top_lines.append(f"• <code>{html.escape(item['proxy'])}</code> ({item['latency_ms']}ms · {tag})")
+
+    msg = (
+        f"✅ <b>Free Indian IP Mil Gaya &amp; Auto-Save Ho Gaya!</b>\n"
+        f"<blockquote>"
+        f"🔎 Tested: <b>{res['total_fetched']}</b> | Alive: <b>{res['alive_count']}</b> | Ajio-Clean: <b>{res['ajio_clean_count']}</b>\n"
+        f"🏆 Active IP: <code>{html.escape(best)}</code>\n\n"
+        + "\n".join(top_lines)
+        + "</blockquote>\n"
+        "Ab seedha <b>🔐 Ajio Account Login (OTP)</b> par tap karein!"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [styled_btn("🔐 Ajio OTP Login Now", callback_data="menu:login", style="success")],
+            [styled_btn("🔄 Find Another Indian IP", callback_data="cfg:find_ip", style="primary")],
+            [styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
+        ]
+    )
+    await status.edit_text(msg, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def cmd_find_ip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update.effective_chat.id):
+        await update.message.reply_text("⛔ Admin only.")
+        return
+    await _run_find_indian_ip(update.message.reply_text)
+
+
 # ==================== MESSAGE HANDLERS ====================
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
@@ -711,10 +789,40 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 _, proxy_url = _get_runtime_creds(db)
             finally:
                 db.close()
-            wait_msg = await update.message.reply_text(f"⏳ Ajio open karke <b>+91 {digits}</b> par OTP bheja ja raha hai...", parse_mode=ParseMode.HTML)
+            fallback_proxies = []
+            if not proxy_url:
+                wait_msg = await update.message.reply_text(
+                    f"🇮🇳 Koi Indian IP set nahi hai — pehle automatic <b>Free Indian IP</b> dhoonda ja raha hai, phir <b>+91 {digits}</b> par OTP bhejenge...",
+                    parse_mode=ParseMode.HTML,
+                )
+                res = await find_working_indian_proxies(max_test=70, concurrency=25)
+                fallback_proxies = [r["proxy"] for r in res.get("proxies", [])[:4]]
+                if fallback_proxies:
+                    proxy_url = fallback_proxies[0]
+                    await wait_msg.edit_text(
+                        f"🇮🇳 Indian IP mil gaya (<code>{html.escape(proxy_url)}</code>)! Ab Ajio open karke <b>+91 {digits}</b> par OTP bheja ja raha hai...",
+                        parse_mode=ParseMode.HTML,
+                    )
+                else:
+                    await wait_msg.edit_text(
+                        f"⚠️ Koi working free Indian IP nahi mila — direct try kar rahe hain <b>+91 {digits}</b> par...",
+                        parse_mode=ParseMode.HTML,
+                    )
+            else:
+                wait_msg = await update.message.reply_text(
+                    f"⏳ Indian IP (<code>{html.escape(proxy_url)}</code>) se Ajio open karke <b>+91 {digits}</b> par OTP bheja ja raha hai...",
+                    parse_mode=ParseMode.HTML,
+                )
+
             session = AjioLoginSession(chat_id, proxy_url=proxy_url)
             ACTIVE_SESSIONS[chat_id] = session
-            ok, msg, shot = await session.start_and_send_otp(digits)
+            ok, msg, shot, used_proxy = await session.start_and_send_otp(digits, fallback_proxies=fallback_proxies)
+            if ok and used_proxy:
+                db = SessionLocal()
+                try:
+                    set_setting(db, "proxy_url", used_proxy)
+                finally:
+                    db.close()
             if not ok:
                 ACTIVE_SESSIONS.pop(chat_id, None)
             await wait_msg.edit_text(msg, parse_mode=ParseMode.HTML)
@@ -829,6 +937,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
                 )
+            elif sub == "find_ip":
+                await _run_find_indian_ip(q.message.reply_text)
             elif sub == "proxy":
                 PENDING_INPUT[chat_id] = {"mode": "proxy"}
                 await q.message.reply_text(
@@ -908,17 +1018,28 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 except Exception as exc:
                     await q.message.reply_text(f"❌ Refresh error: {exc}")
 
-        elif action == "bill":
+        elif action in ("bill", "bill_new30"):
             p = db.query(Product).filter(Product.id == int(parts[1])).first()
             if not p:
                 return
+            use_new30 = (action == "bill_new30")
             coupons = json.loads(p.coupons_json or "[]")
             delivery_cfg, free_min_cfg, platform_cfg = _get_fee_config(db)
-            bill = calculate_final_bill(p.current_price, coupons, delivery_cfg, free_min_cfg, platform_cfg)
+            bill = calculate_final_bill(
+                p.current_price, coupons, delivery_cfg, free_min_cfg, platform_cfg, apply_new30=use_new30
+            )
             c_list = "\n".join(f"• <code>{html.escape(c['code'])}</code>: {html.escape(c['description'][:90])}" for c in coupons[:5]) or "• Koi active coupon detect nahi hua."
             deliv_note = f"₹0 (FREE ≥ ₹{free_min_cfg})" if bill["delivery_fee"] == 0 else f"₹{bill['delivery_fee']} (Free on ₹{free_min_cfg}+)"
+            new30_note = ""
+            if use_new30:
+                if p.current_price < 1000:
+                    need = 1000 - p.current_price
+                    new30_note = f"\nℹ️ <b>NEW30 Tip:</b> ₹1,000+ cart par 30% OFF (max ₹300) milta hai — ₹{need:,} ka item aur add karein!"
+                else:
+                    new30_note = "\n✨ <b>NEW30 Applied</b> (New Account 30% OFF up to ₹300)"
+            title_tag = "FINAL CHECKOUT BILL (NEW30)" if use_new30 else "FINAL CHECKOUT BILL"
             msg = (
-                f"🧾 <b>❰ FINAL CHECKOUT BILL ❱</b>\n"
+                f"🧾 <b>❰ {title_tag} ❱</b>\n"
                 f"<b>{html.escape(p.brand)} — {html.escape(p.title)}</b>\n"
                 f"<blockquote>"
                 f"• MRP: <s>₹{p.mrp:,}</s>\n"
@@ -928,10 +1049,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"• Platform / Convenience Fee: <b>+ ₹{bill['platform_fee']}</b>\n"
                 f"━━━━━━━━━━━━━━━━━━\n"
                 f"💳 <b>FINAL PAYABLE: ₹{bill['final_payable']:,}</b>"
+                f"{new30_note}"
                 f"</blockquote>\n"
                 f"<blockquote expandable><b>🎟️ SCRAPED COUPONS / OFFERS</b>\n{c_list}</blockquote>"
             )
-            await q.message.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[styled_btn("🛒 Buy on Ajio", url=p.url, style="success")]]))
+            toggle_btn = (
+                styled_btn("🧾 Normal Bill", callback_data=f"bill:{p.id}", style="primary")
+                if use_new30
+                else styled_btn("🎟️ Check with NEW30", callback_data=f"bill_new30:{p.id}", style="primary")
+            )
+            kb = InlineKeyboardMarkup([[toggle_btn], [styled_btn("🛒 Buy on Ajio", url=p.url, style="success")]])
+            await q.message.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=kb)
 
         elif action == "graph":
             pid, days = int(parts[1]), int(parts[2])
@@ -940,8 +1068,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             snaps = db.query(PriceSnapshot).filter(PriceSnapshot.product_id == pid).order_by(PriceSnapshot.recorded_at.asc()).all()
             points = [(s.recorded_at, s.selling_price) for s in snaps] or [(datetime.now(timezone.utc), p.current_price)]
-            png_bytes = generate_price_chart_png(p.brand, p.title, points, days=days)
-            await q.message.reply_photo(photo=io.BytesIO(png_bytes), caption=f"📊 {p.brand} — {p.title[:45]} ({days}D History)\nNow: ₹{p.current_price:,} | ATL: ₹{p.all_time_low:,}")
+            png_bytes = generate_price_chart_png(
+                p.brand, p.title, points, days=days, mrp=p.mrp, final_payable=p.final_payable
+            )
+            note = "\nℹ️ Abhi 1st snapshot hai — har auto-check ke baad live history graph banega!" if len(points) < 2 else ""
+            cap = (
+                f"📊 {p.brand} — {p.title[:45]} ({days}D)\n"
+                f"Now: ₹{p.current_price:,} | High: ₹{p.all_time_high:,} | Low: ₹{p.all_time_low:,} | Points: {len(points)}"
+                f"{note}"
+            )
+            await q.message.reply_photo(photo=io.BytesIO(png_bytes), caption=cap)
 
         elif action == "al_price":
             pid = int(parts[1])
@@ -1076,6 +1212,8 @@ def main():
     app.add_handler(CommandHandler("export_csv", cmd_export_csv))
     app.add_handler(CommandHandler("export_latex", cmd_export_latex))
     app.add_handler(CommandHandler("checknow", cmd_checknow))
+    app.add_handler(CommandHandler("debug_last", cmd_debug_last))
+    app.add_handler(CommandHandler("find_ip", cmd_find_ip))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))

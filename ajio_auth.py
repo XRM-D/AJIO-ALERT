@@ -1,12 +1,30 @@
 import asyncio
 import logging
 import os
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page, Playwright
 
 from scraper import save_cookies
 
 logger = logging.getLogger("ajiopulse-auth")
+
+
+def _parse_playwright_proxy(proxy_url: str) -> Optional[Dict[str, str]]:
+    p = (proxy_url or "").strip()
+    if not p:
+        return None
+    if "://" not in p:
+        p = f"http://{p}"
+    parsed = urlparse(p)
+    if not parsed.hostname or not parsed.port:
+        return {"server": p}
+    cfg: Dict[str, str] = {"server": f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"}
+    if parsed.username:
+        cfg["username"] = parsed.username
+    if parsed.password:
+        cfg["password"] = parsed.password
+    return cfg
 
 
 class AjioLoginSession:
@@ -43,114 +61,150 @@ class AjioLoginSession:
         await self.close()
         ACTIVE_SESSIONS.pop(self.chat_id, None)
 
-    async def start_and_send_otp(self, phone: str) -> Tuple[bool, str, Optional[bytes]]:
+    async def start_and_send_otp(
+        self, phone: str, fallback_proxies: Optional[List[str]] = None
+    ) -> Tuple[bool, str, Optional[bytes], str]:
+        """
+        Opens Ajio and sends OTP. If fallback_proxies are provided, automatically tries
+        each Indian proxy until one passes Akamai and sends OTP.
+        Returns: (ok, message, screenshot_bytes, used_proxy)
+        """
         self.phone = phone
-        try:
-            self.pw = await async_playwright().start()
-            launch_kwargs = {
-                "headless": True,
-                "args": [
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                    "--disable-blink-features=AutomationControlled",
-                    "--disable-dev-shm-usage",
-                ],
-            }
-            if self.proxy_url:
-                launch_kwargs["proxy"] = {"server": self.proxy_url}
+        proxy_queue: List[str] = []
+        if self.proxy_url:
+            proxy_queue.append(self.proxy_url)
+        for fp in (fallback_proxies or []):
+            if fp and fp not in proxy_queue:
+                proxy_queue.append(fp)
+        if not proxy_queue:
+            proxy_queue = [""]
 
-            self.browser = await self.pw.chromium.launch(**launch_kwargs)
-            self.context = await self.browser.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/131.0.0.0 Safari/537.36"
-                ),
-                locale="en-IN",
-                timezone_id="Asia/Kolkata",
-                viewport={"width": 1366, "height": 900},
-            )
-            await self.context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
-            self.page = await self.context.new_page()
+        last_err = ""
+        last_shot: Optional[bytes] = None
 
-            await self.page.goto("https://www.ajio.com/", wait_until="domcontentloaded", timeout=35000)
-            await self.page.wait_for_timeout(3000)
-
-            body_text = (await self.page.inner_text("body") or "").lower()
-            if "access denied" in body_text or "reference #" in body_text:
-                shot = await self.page.screenshot(type="png")
-                await self.close()
-                return (
-                    False,
-                    "Ajio ne cloud IP par Akamai 'Access Denied' dikhaya. "
-                    "⚙️ Settings mein <b>🔑 Set API Key</b> ya <b>🌐 Set Indian Proxy</b> daal dein!",
-                    shot,
-                )
-
-            clicked_signin = False
-            for sel in ("#loginAjio", "span#loginAjio", "text=Sign In / Join AJIO", "text=Sign In", ".login-form-trigger", "a[href*='login']"):
-                try:
-                    loc = self.page.locator(sel).first
-                    if await loc.is_visible(timeout=2500):
-                        await loc.click()
-                        clicked_signin = True
-                        break
-                except Exception:
-                    continue
-
-            if not clicked_signin:
-                shot = await self.page.screenshot(type="png")
-                await self.close()
-                return False, "Ajio Sign-In button nahi mila (screenshot neeche hai).", shot
-
-            await self.page.wait_for_timeout(2000)
-
-            entered_phone = False
-            for sel in ("input[name='username']", "input[type='tel']", "input[placeholder*='Mobile']", "input[placeholder*='mobile']", "input.username"):
-                try:
-                    loc = self.page.locator(sel).first
-                    if await loc.is_visible(timeout=2500):
-                        await loc.fill(phone)
-                        entered_phone = True
-                        break
-                except Exception:
-                    continue
-
-            if not entered_phone:
-                shot = await self.page.screenshot(type="png")
-                await self.close()
-                return False, "Mobile number input box nahi mila (screenshot neeche hai).", shot
-
-            await self.page.wait_for_timeout(800)
-
-            for sel in ("input[type='submit']", "button[type='submit']", "input.login-btn", "button:has-text('Continue')", "input[value*='Continue']", "button:has-text('CONTINUE')"):
-                try:
-                    loc = self.page.locator(sel).first
-                    if await loc.is_visible(timeout=2000):
-                        await loc.click()
-                        break
-                except Exception:
-                    continue
-
-            await self.page.wait_for_timeout(3500)
-            shot = await self.page.screenshot(type="png")
-            self.step = "waiting_otp"
-            self._timeout_task = asyncio.create_task(self._auto_expire(240))
-
-            return (
-                True,
-                f"📲 <b>+91 {phone}</b> par OTP bhej diya gaya hai! Ab OTP reply karein (ya /cancel_login).",
-                shot,
-            )
-        except Exception as exc:
-            shot = None
-            if self.page:
-                try:
-                    shot = await self.page.screenshot(type="png")
-                except Exception:
-                    pass
+        for idx, cur_proxy in enumerate(proxy_queue[:4]):
             await self.close()
-            return False, f"Ajio login error: {exc}", shot
+            self.proxy_url = cur_proxy
+            try:
+                self.pw = await async_playwright().start()
+                launch_kwargs = {
+                    "headless": True,
+                    "args": [
+                        "--no-sandbox",
+                        "--disable-setuid-sandbox",
+                        "--disable-blink-features=AutomationControlled",
+                        "--disable-dev-shm-usage",
+                    ],
+                }
+                pw_proxy = _parse_playwright_proxy(cur_proxy)
+                if pw_proxy:
+                    launch_kwargs["proxy"] = pw_proxy
+
+                self.browser = await self.pw.chromium.launch(**launch_kwargs)
+                self.context = await self.browser.new_context(
+                    user_agent=(
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/131.0.0.0 Safari/537.36"
+                    ),
+                    locale="en-IN",
+                    timezone_id="Asia/Kolkata",
+                    viewport={"width": 1366, "height": 900},
+                    ignore_https_errors=True,
+                )
+                await self.context.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                )
+                self.page = await self.context.new_page()
+
+                await self.page.goto("https://www.ajio.com/", wait_until="domcontentloaded", timeout=28000)
+                await self.page.wait_for_timeout(3000)
+
+                body_text = (await self.page.inner_text("body") or "").lower()
+                if "access denied" in body_text or "reference #" in body_text or "errors.edgesuite.net" in body_text:
+                    last_shot = await self.page.screenshot(type="png")
+                    last_err = f"Akamai Access Denied on proxy {cur_proxy or 'Direct Cloud IP'}"
+                    logger.info("Proxy attempt %d blocked: %s", idx + 1, last_err)
+                    continue
+
+                clicked_signin = False
+                for sel in ("#loginAjio", "span#loginAjio", "text=Sign In / Join AJIO", "text=Sign In", ".login-form-trigger", "a[href*='login']"):
+                    try:
+                        loc = self.page.locator(sel).first
+                        if await loc.is_visible(timeout=2500):
+                            await loc.click()
+                            clicked_signin = True
+                            break
+                    except Exception:
+                        continue
+
+                if not clicked_signin:
+                    last_shot = await self.page.screenshot(type="png")
+                    last_err = "Ajio Sign-In button nahi mila."
+                    continue
+
+                await self.page.wait_for_timeout(2000)
+
+                entered_phone = False
+                for sel in ("input[name='username']", "input[type='tel']", "input[placeholder*='Mobile']", "input[placeholder*='mobile']", "input.username"):
+                    try:
+                        loc = self.page.locator(sel).first
+                        if await loc.is_visible(timeout=2500):
+                            await loc.fill(phone)
+                            entered_phone = True
+                            break
+                    except Exception:
+                        continue
+
+                if not entered_phone:
+                    last_shot = await self.page.screenshot(type="png")
+                    last_err = "Mobile number input box nahi mila."
+                    continue
+
+                await self.page.wait_for_timeout(800)
+
+                for sel in ("input[type='submit']", "button[type='submit']", "input.login-btn", "button:has-text('Continue')", "input[value*='Continue']", "button:has-text('CONTINUE')"):
+                    try:
+                        loc = self.page.locator(sel).first
+                        if await loc.is_visible(timeout=2000):
+                            await loc.click()
+                            break
+                    except Exception:
+                        continue
+
+                await self.page.wait_for_timeout(3500)
+                shot = await self.page.screenshot(type="png")
+                self.step = "waiting_otp"
+                self._timeout_task = asyncio.create_task(self._auto_expire(240))
+
+                ip_note = f"\n🇮🇳 <b>Indian IP Used:</b> <code>{cur_proxy}</code>" if cur_proxy else ""
+                return (
+                    True,
+                    f"📲 <b>+91 {phone}</b> par OTP bhej diya gaya hai!{ip_note}\nAb OTP reply karein (ya /cancel_login).",
+                    shot,
+                    cur_proxy,
+                )
+            except Exception as exc:
+                if self.page:
+                    try:
+                        last_shot = await self.page.screenshot(type="png")
+                    except Exception:
+                        pass
+                last_err = str(exc)
+                logger.info("Proxy attempt %d error: %s", idx + 1, last_err)
+                continue
+
+        await self.close()
+        return (
+            False,
+            f"❌ Sabhi Indian IPs ({len(proxy_queue[:4])}) par Ajio ne block/timeout kiya.\n"
+            f"Last error: <code>{last_err[:180]}</code>\n\n"
+            f"💡 <b>2 Best Options:</b>\n"
+            f"1) ⚙️ Settings mein <b>🇮🇳 Auto-Find Free Indian IP</b> dobara tap karein (fresh IP pool milta hai).\n"
+            f"2) Apne phone/PC ke Indian Jio/Airtel IP se <code>ajio_cookies.json</code> bhej dein (100% instant login!).",
+            last_shot,
+            "",
+        )
 
     async def verify_otp_and_save(self, otp: str) -> Tuple[bool, str, Optional[bytes]]:
         if not self.page or not self.context:
