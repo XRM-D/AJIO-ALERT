@@ -359,24 +359,36 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
 
     is_oos = is_product_out_of_stock(sizes)
     cr_used = int(scraped.get("credits_used") or 0)
+    cr_rem = scraped.get("credits_remaining")
+    cr_lim = scraped.get("credits_limit")
     visited = scraped.get("visited_url") or final_url
     method = scraped.get("fetch_method") or scraped.get("source") or "scraperapi"
     dur = scraped.get("duration_sec") or 0
     key_m = scraped.get("api_key_masked") or ""
+    rem_txt = f" · Left: {cr_rem:,}/{cr_lim:,}" if (cr_rem is not None and cr_lim) else ""
+    key_txt = f" · Key {key_m}{rem_txt}" if key_m else ""
     if is_oos:
-        det = f"🚫 OOS (0 sizes) · {method} ({dur}s)" + (f" · Key {key_m}" if key_m else "")
+        det = f"🚫 OOS (0 sizes) · {method} ({dur}s){key_txt}"
     else:
         cpn = f" · {bill['best_coupon_code']}" if bill.get("best_coupon_code") else ""
-        det = f"Live ₹{price:,} · Bill ₹{bill['final_payable']:,}{cpn} · {method} ({dur}s)" + (f" · Key {key_m}" if key_m else "")
-    add_activity_log(
-        db,
-        event_type=trigger,
-        status="OOS" if is_oos else "OK",
-        site_url=visited,
-        product_title=f"{prod.brand} — {prod.title}"[:120],
-        details=det,
-        credits_used=cr_used,
-    )
+        det = f"Live ₹{price:,} · Bill ₹{bill['final_payable']:,}{cpn} · {method} ({dur}s){key_txt}"
+    prod._last_log_meta = {
+        "trigger": trigger,
+        "status": "OOS" if is_oos else "OK",
+        "visited_url": visited,
+        "details": det,
+        "credits_used": cr_used,
+    }
+    if trigger not in ("AUTO_CHECK", "CHECK_ALL"):
+        add_activity_log(
+            db,
+            event_type=trigger,
+            status="OOS" if is_oos else "OK",
+            site_url=visited,
+            product_title=f"{prod.brand} — {prod.title}"[:120],
+            details=det,
+            credits_used=cr_used,
+        )
     return prod
 
 
@@ -660,7 +672,7 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
             latest_line = "Abhi koi product check nahi hua"
 
         if filter_mode == "check":
-            filtered = [r for r in all_rows if r.event_type in ("TRACK", "AUTO_CHECK", "REFRESH", "SCREENSHOT")]
+            filtered = [r for r in all_rows if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "SCREENSHOT")]
             mode_label = "🔄 Checks &amp; Visits"
         elif filter_mode == "alert":
             filtered = [r for r in all_rows if r.event_type in ("ALERT_HIT", "ALERT_SAVE") or r.status == "ALERT"]
@@ -698,7 +710,7 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
             if r.site_url:
                 lines.append(f"<b>🌐 <code>{html.escape(_short_site_url(r.site_url))}</code></b>")
             if r.details:
-                lines.append(f"<b>↳ {html.escape(r.details[:120])}</b>")
+                lines.append(f"<b>↳ {html.escape(r.details[:240])}</b>")
             entry_blocks.append("\n".join(lines))
     finally:
         db.close()
@@ -1036,6 +1048,18 @@ async def _prompt_alert_time_step(reply_fn, chat_id: int, p: Product, target_pri
         f"<b>Button select karein ya Custom Minutes type karein (e.g. <code>2</code> ya <code>10</code>):</b>",
         parse_mode=ParseMode.HTML,
         reply_markup=kb,
+    )
+
+
+def alert_notification_keyboard(p: Product, al: Alert) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [styled_btn("🛒 Buy on Ajio Now", url=p.url, style="success")],
+            [styled_btn("⏸️ Pause Alert (Save Credits)", callback_data=f"al_pause:{al.id}", style="danger"),
+             styled_btn("⚙️ Edit Alert", callback_data=f"al_mg:{al.id}", style="primary")],
+            [styled_btn("📸 Web Screenshot", callback_data=f"shot:{p.id}", style="primary"),
+             styled_btn("📜 Bot Logs", callback_data="menu:logs", style="primary")],
+        ]
     )
 
 
@@ -1976,8 +2000,85 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 al.is_active = not al.is_active
                 db.commit()
                 db.refresh(al)
+                st_lbl = "▶️ Resumed" if al.is_active else "⏸️ Paused (0 credits)"
+                add_activity_log(
+                    db,
+                    event_type="ALERT_SAVE",
+                    status="INFO",
+                    site_url=al.product.url if al.product else "",
+                    product_title=(f"{al.product.brand} — {al.product.title}"[:120] if al.product else ""),
+                    details=f"{st_lbl} alert #{al.id}",
+                    credits_used=0,
+                )
                 t_msg, kb = _render_single_alert_manager(al)
                 await _edit_card(q.message, t_msg, kb)
+
+        elif action == "al_pause":
+            aid = int(parts[1])
+            al = db.query(Alert).filter(Alert.id == aid, Alert.chat_id == chat_id).first()
+            if al:
+                al.is_active = False
+                db.commit()
+                p_title = f"{al.product.brand} — {al.product.title}"[:120] if al.product else f"Alert #{aid}"
+                add_activity_log(
+                    db,
+                    event_type="ALERT_SAVE",
+                    status="INFO",
+                    site_url=al.product.url if al.product else "",
+                    product_title=p_title,
+                    details="⏸️ Alert Paused — Auto-check band (0 credits use honge)",
+                    credits_used=0,
+                )
+                kb = InlineKeyboardMarkup(
+                    [
+                        [styled_btn("▶️ Resume Alert", callback_data=f"al_resume:{al.id}", style="success"),
+                         styled_btn("⚙️ Edit Alert", callback_data=f"al_mg:{al.id}", style="primary")],
+                        [styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
+                    ]
+                )
+                await q.message.reply_text(
+                    f"<b>⏸️ Alert Paused!</b>\n"
+                    f"<blockquote><b>📦 {html.escape(p_title[:75])}\n"
+                    f"💳 Ab ye product auto-check nahi hoga (0 credits kharch honge).\n"
+                    f"📋 Product tumhari Watchlist &amp; Alerts me safe hai — jab chahein Resume kar lein!</b></blockquote>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+            else:
+                await q.message.reply_text("<b>⚠️ Alert nahi mila ya delete ho chuka hai.</b>", parse_mode=ParseMode.HTML)
+
+        elif action == "al_resume":
+            aid = int(parts[1])
+            al = db.query(Alert).filter(Alert.id == aid, Alert.chat_id == chat_id).first()
+            if al:
+                al.is_active = True
+                db.commit()
+                p_title = f"{al.product.brand} — {al.product.title}"[:120] if al.product else f"Alert #{aid}"
+                add_activity_log(
+                    db,
+                    event_type="ALERT_SAVE",
+                    status="ALERT",
+                    site_url=al.product.url if al.product else "",
+                    product_title=p_title,
+                    details=f"▶️ Alert Resumed · Every {al.check_interval_min or 5}m",
+                    credits_used=0,
+                )
+                kb = InlineKeyboardMarkup(
+                    [
+                        [styled_btn("⏸️ Pause Alert", callback_data=f"al_pause:{al.id}", style="danger"),
+                         styled_btn("⚙️ Edit Alert", callback_data=f"al_mg:{al.id}", style="primary")],
+                        [styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
+                    ]
+                )
+                await _edit_card(
+                    q.message,
+                    f"<b>▶️ Alert Resumed!</b>\n"
+                    f"<blockquote><b>📦 {html.escape(p_title[:75])}\n"
+                    f"⏱️ Ab har {al.check_interval_min or 5} min me live check hota rahega!</b></blockquote>",
+                    kb,
+                )
+            else:
+                await q.message.reply_text("<b>⚠️ Alert nahi mila ya delete ho chuka hai.</b>", parse_mode=ParseMode.HTML)
 
         elif action == "untrack":
             pid = int(parts[1])
@@ -2012,6 +2113,9 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
         for prod in products:
             active_alerts = db.query(Alert).filter(Alert.product_id == prod.id, Alert.is_active == True).all()
             if not force_all:
+                # Zero-credit saver: paused or alert-less products are NOT auto-checked
+                if not active_alerts:
+                    continue
                 intervals = [a.check_interval_min for a in active_alerts if a.check_interval_min and a.check_interval_min > 0]
                 due_min = min(intervals) if intervals else global_interval
                 if prod.last_checked_at:
@@ -2028,60 +2132,102 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
     sem = asyncio.Semaphore(3)
     checked = 0
 
+    trig_name = "CHECK_ALL" if force_all else "AUTO_CHECK"
+
     async def _check_one(pid: int, url: str):
         nonlocal checked
         async with sem:
             ldb = SessionLocal()
             try:
-                prod = await upsert_and_scrape_product(ldb, url, trigger="AUTO_CHECK")
+                prod = await upsert_and_scrape_product(ldb, url, trigger=trig_name)
                 checked += 1
                 MONITOR_STATS["total_ok"] += 1
 
                 sizes = json.loads(prod.sizes_json or "[]")
                 is_oos = is_product_out_of_stock(sizes)
-                in_stock_sizes = {s["size"] for s in sizes if s.get("in_stock")}
+                in_stock_raw = [str(s.get("size") or "").strip() for s in sizes if s.get("in_stock") and str(s.get("size") or "").strip()]
+                in_stock_norm = {x.upper().replace(":", "")[:12] for x in in_stock_raw}
+                avail_preview = ", ".join(in_stock_raw[:6]) if in_stock_raw else "None"
                 alerts = ldb.query(Alert).filter(Alert.product_id == prod.id, Alert.is_active == True).all()
 
+                verdicts: List[str] = []
                 for al in alerts:
-                    if al.last_triggered_at:
-                        last_dt = al.last_triggered_at.replace(tzinfo=timezone.utc) if al.last_triggered_at.tzinfo is None else al.last_triggered_at
-                        if (now - last_dt) < timedelta(hours=6):
-                            continue
+                    tgt_sz_raw = (al.target_size or "ALL").strip()
+                    tgt_sz_norm = tgt_sz_raw.upper().replace(":", "")[:12]
+
+                    # No 6h cooldown: notify on every matching check until user pauses alert
                     if is_oos:
+                        verdicts.append("⏭️ No Alert: Product completely Out of Stock")
                         continue
 
                     reason = ""
+                    skip_why = ""
                     if al.alert_type == "combo":
                         price_ok = (not al.target_price or al.target_price <= 0) or (prod.current_price <= al.target_price)
-                        size_ok = (not al.target_size) or (al.target_size == "ALL") or (al.target_size in in_stock_sizes)
+                        size_ok = (not tgt_sz_norm) or (tgt_sz_norm == "ALL") or (tgt_sz_norm in in_stock_norm)
                         if price_ok and size_ok:
-                            sz_txt = "In Stock" if (not al.target_size or al.target_size == "ALL") else f"Size {html.escape(al.target_size)} In Stock"
+                            sz_txt = "In Stock" if (not tgt_sz_norm or tgt_sz_norm == "ALL") else f"Size {html.escape(tgt_sz_raw)} In Stock"
                             p_txt = f"Now ₹{prod.current_price:,}" if (not al.target_price or al.target_price <= 0) else f"₹{prod.current_price:,} (≤ ₹{al.target_price:,})"
                             reason = f"<b>🔔 ALERT MATCHED! {p_txt} · {sz_txt}</b>"
-                    elif al.alert_type == "price" and al.target_price and prod.current_price <= al.target_price:
-                        reason = f"<b>📉 PRICE DROP ALERT! Now ₹{prod.current_price:,} (Target ≤ ₹{al.target_price:,})</b>"
-                    elif al.alert_type == "restock" and al.target_size and al.target_size in in_stock_sizes:
-                        reason = f"<b>👟 SIZE BACK IN STOCK! Size {html.escape(al.target_size)} available at ₹{prod.current_price:,}</b>"
+                        else:
+                            why_parts = []
+                            if not size_ok:
+                                why_parts.append(f"Size {tgt_sz_raw} OOS (In Stock: {avail_preview})")
+                            if not price_ok:
+                                why_parts.append(f"Price ₹{prod.current_price:,} > Target ₹{al.target_price:,}")
+                            skip_why = "⏭️ No Alert: " + " & ".join(why_parts)
+                    elif al.alert_type == "price":
+                        if al.target_price and prod.current_price <= al.target_price:
+                            reason = f"<b>📉 PRICE DROP ALERT! Now ₹{prod.current_price:,} (Target ≤ ₹{al.target_price:,})</b>"
+                        else:
+                            skip_why = f"⏭️ No Alert: Price ₹{prod.current_price:,} > Target ₹{al.target_price:,}"
+                    elif al.alert_type == "restock":
+                        if tgt_sz_norm and tgt_sz_norm in in_stock_norm:
+                            reason = f"<b>👟 SIZE BACK IN STOCK! Size {html.escape(tgt_sz_raw)} available at ₹{prod.current_price:,}</b>"
+                        else:
+                            skip_why = f"⏭️ No Alert: Size {tgt_sz_raw} OOS (In Stock: {avail_preview})"
 
                     if not reason:
+                        if skip_why:
+                            verdicts.append(skip_why)
                         continue
 
                     msg = f"{reason}\n\n" + format_product_card(prod, db=ldb, active_alert=al)
                     try:
-                        await context.bot.send_message(chat_id=al.chat_id, text=msg, parse_mode=ParseMode.HTML, reply_markup=product_keyboard(prod, active_alert=al))
+                        await context.bot.send_message(chat_id=al.chat_id, text=msg, parse_mode=ParseMode.HTML, reply_markup=alert_notification_keyboard(prod, al))
                         al.last_triggered_at = now
                         ldb.commit()
+                        verdicts.append(f"🔔 Alert Sent! (Size {tgt_sz_raw} · ₹{prod.current_price:,})")
                         add_activity_log(
                             ldb,
                             event_type="ALERT_HIT",
                             status="ALERT",
                             site_url=prod.url,
                             product_title=f"{prod.brand} — {prod.title}"[:120],
-                            details=f"🔔 Alert sent! Live ₹{prod.current_price:,} · Target {al.target_price or 'Any'} · Size {al.target_size or 'ALL'}",
+                            details=f"🔔 Alert sent! Live ₹{prod.current_price:,} · Target {al.target_price or 'Any'} · Size {tgt_sz_raw}",
                             credits_used=0,
                         )
                     except Exception as exc:
+                        verdicts.append(f"❌ Alert Send Failed: {str(exc)[:60]}")
                         logger.warning("Failed sending alert to %s: %s", al.chat_id, exc)
+
+                lmeta = getattr(prod, "_last_log_meta", None) or {}
+                base_det = lmeta.get("details") or f"Live ₹{prod.current_price:,}"
+                if verdicts:
+                    full_det = f"{base_det} | " + " ; ".join(verdicts[:2])
+                elif not alerts:
+                    full_det = f"{base_det} | ℹ️ No active alert"
+                else:
+                    full_det = base_det
+                add_activity_log(
+                    ldb,
+                    event_type=trig_name,
+                    status=lmeta.get("status", "OOS" if is_oos else "OK"),
+                    site_url=lmeta.get("visited_url", prod.url),
+                    product_title=f"{prod.brand} — {prod.title}"[:120],
+                    details=full_det,
+                    credits_used=int(lmeta.get("credits_used") or 0),
+                )
             except Exception as exc:
                 MONITOR_STATS["total_err"] += 1
                 MONITOR_STATS["last_error"] = str(exc)[:140]

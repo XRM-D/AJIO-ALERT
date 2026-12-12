@@ -903,6 +903,7 @@ async def _fetch_via_scraperapi(
                         parsed["credits_used"] = credits_spent
                         parsed["visited_url"] = params.get("url", api_url)
                         parsed["api_key_masked"] = mask_api_key(scraperapi_key)
+                        parsed["api_key_raw"] = scraperapi_key
                         parsed["fetch_method"] = label
                         return parsed, ""
             except Exception:
@@ -919,6 +920,7 @@ async def _fetch_via_scraperapi(
                     parsed["credits_used"] = credits_spent
                     parsed["visited_url"] = params.get("url", resolved_url)
                     parsed["api_key_masked"] = mask_api_key(scraperapi_key)
+                    parsed["api_key_raw"] = scraperapi_key
                     parsed["fetch_method"] = label
                     return parsed, ""
 
@@ -982,6 +984,15 @@ async def fetch_ajio_product(
         if res and res.get("current_price", 0) > 0:
             res["resolved_url"] = resolved_url
             res["duration_sec"] = round(time.time() - t0, 1)
+            raw_k = res.pop("api_key_raw", "")
+            if raw_k:
+                try:
+                    info = await asyncio.wait_for(check_scraperapi_key_detail(raw_k), timeout=4.5)
+                    if info.get("ok"):
+                        res["credits_remaining"] = info["remaining"]
+                        res["credits_limit"] = info["limit"]
+                except Exception:
+                    pass
             return res
         sapi_err = err
 
@@ -1038,7 +1049,7 @@ async def _playwright_readonly_screenshot(url: str, scraperapi_key: str) -> Tupl
                     await route.continue_()
 
             await page.route("**/*", _block_heavy)
-            await page.goto(url, wait_until="domcontentloaded", timeout=22000)
+            await page.goto(url, wait_until="domcontentloaded", timeout=38000)
             await page.wait_for_timeout(1800)
             png = await page.screenshot(type="png", full_page=False)
             await browser.close()
@@ -1063,7 +1074,7 @@ async def _scraperapi_screenshot(url: str, key: str) -> Tuple[Optional[bytes], s
                 "render": "true",
                 "screenshot": "true",
             },
-            timeout=25.0,
+            timeout=45.0,
         )
         if resp.status_code == 200 and resp.content[:8] == b"\x89PNG\r\n\x1a\n":
             return resp.content, ""
