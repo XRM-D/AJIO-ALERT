@@ -886,7 +886,7 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
             lp_st = "🟠 Out of Stock" if is_product_out_of_stock(lp_sizes) else f"🟢 ₹{latest_prod.final_payable:,}"
             latest_line = f"{html.escape(latest_prod.brand)} ({lp_st}) · {_time_ago(latest_prod.last_checked_at)}"
         else:
-            latest_line = "Abhi koi product check nahi hua"
+            latest_line = "No products checked yet"
 
         if filter_mode == "check":
             filtered = [r for r in all_rows if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "COLOR_SWITCH")]
@@ -932,7 +932,7 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
     finally:
         db.close()
 
-    body = "\n\n".join(entry_blocks) if entry_blocks else "<b>Koi log entry nahi mili. Koi product link bhejein ya Check All Live dabayein!</b>"
+    body = "\n\n".join(entry_blocks) if entry_blocks else "<b>No log entries yet. Paste an Ajio link or tap Check All Live.</b>"
 
     text = (
         f"<b>📜 BOT ACTIVITY LOGS  ·  {mode_label}</b>\n"
@@ -1014,7 +1014,7 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         al_line = (
             f"<b>✅ Alert Active: {_fmt_price_cond(active_alert.target_price)} · {html.escape(_fmt_size_cond(active_alert.target_size))} · Every {active_alert.check_interval_min or 5}m</b>"
             if active_alert
-            else "<b>🔔 Neeche 'Notify Back in Stock' dabakar alert lagayein — stock aate hi turant message milega!</b>"
+            else "<b>🔔 Tap Notify Back in Stock below for instant restock alerts.</b>"
         )
         colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
         col_name = getattr(p, "color", "") or ""
@@ -1394,7 +1394,7 @@ def _render_logs_rich_bundle(filter_mode: str = "all", page: int = 0) -> Tuple[s
 
     left_str = f"  |  Left: {latest_left}" if latest_left else ""
     if len(t_rows) == 1:
-        table_html = "<p><b>Koi log entry nahi mili. Koi Ajio link bhejein!</b></p>"
+        table_html = "<p><b>No log entries yet. Paste an Ajio link to start.</b></p>"
     else:
         table_html = f"<table>{''.join(t_rows)}</table>"
 
@@ -1439,7 +1439,7 @@ def _render_status_rich_bundle(chat_id: int) -> Tuple[str, str, InlineKeyboardMa
     uptime = _time_ago(MONITOR_STATS.get("started_at"))
     ok_cnt = MONITOR_STATS.get("total_ok", 0)
     err_cnt = MONITOR_STATS.get("total_err", 0)
-    tbl = f"<table>{''.join(t_rows)}</table>" if len(t_rows) > 1 else "<p><b>Koi product tracked nahi hai.</b></p>"
+    tbl = f"<table>{''.join(t_rows)}</table>" if len(t_rows) > 1 else "<p><b>No products tracked yet.</b></p>"
     rich_html = (
         f"<p><b>📡 LIVE MONITOR STATUS</b></p>"
         f"<p><b>🟢 Running: {uptime}  |  🔄 Last Check: {last_run}</b></p>"
@@ -1714,32 +1714,44 @@ def _fmt_size_cond(target_size: Optional[str]) -> str:
     return "Any Size (All)" if (not target_size or target_size == "ALL") else f"Size {target_size}"
 
 
-async def _prompt_alert_price_step(reply_fn, chat_id: int, p: Product, edit_aid: int = 0):
+async def _prompt_alert_price_step(reply_fn, chat_id: int, p: Product, edit_aid: int = 0, bot=None, msg=None):
     PENDING_INPUT[chat_id] = {"mode": "alert_price", "product_id": p.id, "edit_aid": edit_aid}
     p10 = max(1, int(round(p.current_price * 0.90)))
     p20 = max(1, int(round(p.current_price * 0.80)))
     prefix = f"al_ep:{edit_aid}" if edit_aid else f"al_p:{p.id}"
     kb = InlineKeyboardMarkup(
         [
-            [styled_btn("⚡ Any Price (Jab Stock Aaye)", callback_data=f"{prefix}:0", style="success")],
+            [styled_btn("⚡ Any Price (On Stock)", callback_data=f"{prefix}:0", style="success")],
             [styled_btn(f"📉 -10% (₹{p10:,})", callback_data=f"{prefix}:{p10}", style="primary"),
              styled_btn(f"📉 -20% (₹{p20:,})", callback_data=f"{prefix}:{p20}", style="primary")],
-            [styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")],
+            [styled_btn("🛒 Open on Ajio", url=p.url, style="primary"),
+             styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")],
         ]
     )
-    step_lbl = "Edit Target Price" if edit_aid else "Step 1/3 — Target Price chunein"
-    await reply_fn(
-        f"<b>🔔 {step_lbl}</b>\n"
-        f"<b>🛍️ {html.escape(p.brand)} — {html.escape(p.title[:45])}</b>\n"
-        f"<b>MRP: ₹{p.mrp:,} · Live: ₹{p.current_price:,}</b>\n\n"
-        f"<b>• Any Price = stock/size aate hi us time ke price par notify karega.</b>\n"
-        f"<b>• Ya apna Custom Price number sidha type kar dein (e.g. <code>450</code>):</b>",
-        parse_mode=ParseMode.HTML,
-        reply_markup=kb,
+    hdr = "EDIT TARGET PRICE" if edit_aid else "ALERT SETUP  ·  STEP 1/3"
+    pname = f"{p.brand} — {p.title[:36]}"
+    rich = (
+        f"<p><b>🔔 {hdr}</b></p>"
+        f"<table>"
+        f"<tr><th><b>Product</b></th><th><b>Live Price</b></th></tr>"
+        f"<tr><td><b>{html.escape(pname)}</b></td><td><b>₹{p.current_price:,} (MRP ₹{p.mrp:,})</b></td></tr>"
+        f"</table>"
+        f"<p><b>Pick a target or type custom price (e.g. 450).</b></p>"
     )
+    fb = (
+        f"<b>🔔 {hdr}</b>\n"
+        f"<b>{html.escape(pname)} · Live ₹{p.current_price:,}</b>\n"
+        f"<b>Pick a target or type custom price (e.g. <code>450</code>).</b>"
+    )
+    if bot is not None and msg is not None:
+        await _navigate_rich(bot, chat_id, msg, rich, fb, kb)
+    elif bot is not None:
+        await _send_rich_html(bot, chat_id, rich, fb, reply_markup=kb)
+    else:
+        await reply_fn(fb, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
-async def _prompt_alert_size_step(reply_fn, p: Product, target_price: int, edit_aid: int = 0):
+async def _prompt_alert_size_step(reply_fn, p: Product, target_price: int, edit_aid: int = 0, bot=None, chat_id: int = 0, msg=None):
     sizes = json.loads(p.sizes_json or "[]")
     prefix = f"al_es:{edit_aid}" if edit_aid else f"al_sz:{p.id}:{target_price}"
     rows = [
@@ -1760,20 +1772,33 @@ async def _prompt_alert_size_step(reply_fn, p: Product, target_price: int, edit_
         )
     for i in range(0, len(sz_btns), 3):
         rows.append(sz_btns[i : i + 3])
-    rows.append([styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")])
+    rows.append([styled_btn("🛒 Open on Ajio", url=p.url, style="primary"), styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")])
+    kb = InlineKeyboardMarkup(rows)
 
-    step_lbl = "Edit Target Size" if edit_aid else "Step 2/3 — Size chunein"
-    await reply_fn(
-        f"<b>🔔 {step_lbl}</b>\n"
-        f"<b>🛍️ {html.escape(p.brand)} — {html.escape(p.title[:45])}</b>\n"
-        f"<b>💰 Price: {_fmt_price_cond(target_price)}</b>\n\n"
-        f"<b>🟢 = In Stock · 🔴 = Out of Stock</b>",
-        parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup(rows),
+    hdr = "EDIT TARGET SIZE" if edit_aid else "ALERT SETUP  ·  STEP 2/3"
+    pname = f"{p.brand} — {p.title[:36]}"
+    rich = (
+        f"<p><b>🔔 {hdr}</b></p>"
+        f"<table>"
+        f"<tr><th><b>Product</b></th><th><b>Price Rule</b></th></tr>"
+        f"<tr><td><b>{html.escape(pname)}</b></td><td><b>{html.escape(_fmt_price_cond(target_price))}</b></td></tr>"
+        f"</table>"
+        f"<p><b>🟢 In Stock  ·  🔴 Out of Stock</b></p>"
     )
+    fb = (
+        f"<b>🔔 {hdr}</b>\n"
+        f"<b>{html.escape(pname)} · {_fmt_price_cond(target_price)}</b>\n"
+        f"<b>🟢 In Stock · 🔴 Out of Stock</b>"
+    )
+    if bot is not None and msg is not None:
+        await _navigate_rich(bot, chat_id, msg, rich, fb, kb)
+    elif bot is not None and chat_id:
+        await _send_rich_html(bot, chat_id, rich, fb, reply_markup=kb)
+    else:
+        await reply_fn(fb, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
-async def _prompt_alert_time_step(reply_fn, chat_id: int, p: Product, target_price: int, target_size: str, edit_aid: int = 0):
+async def _prompt_alert_time_step(reply_fn, chat_id: int, p: Product, target_price: int, target_size: str, edit_aid: int = 0, bot=None, msg=None):
     clean_sz = (target_size or "ALL").replace(":", "")[:12]
     PENDING_INPUT[chat_id] = {
         "mode": "alert_time",
@@ -1785,22 +1810,34 @@ async def _prompt_alert_time_step(reply_fn, chat_id: int, p: Product, target_pri
     prefix = f"al_et:{edit_aid}" if edit_aid else f"al_save:{p.id}:{target_price}:{clean_sz}"
     kb = InlineKeyboardMarkup(
         [
-            [styled_btn("⚡ Every 5 min", callback_data=f"{prefix}:5", style="success"),
-             styled_btn("⏱️ Every 15 min", callback_data=f"{prefix}:15", style="primary")],
-            [styled_btn("🕐 Every 30 min", callback_data=f"{prefix}:30", style="primary"),
-             styled_btn("🕐 Every 60 min", callback_data=f"{prefix}:60", style="primary")],
-            [styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")],
+            [styled_btn("⚡ 5 min", callback_data=f"{prefix}:5", style="success"),
+             styled_btn("⏱️ 15 min", callback_data=f"{prefix}:15", style="primary")],
+            [styled_btn("🕐 30 min", callback_data=f"{prefix}:30", style="primary"),
+             styled_btn("🕐 60 min", callback_data=f"{prefix}:60", style="primary")],
+            [styled_btn("🛒 Open on Ajio", url=p.url, style="primary"),
+             styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")],
         ]
     )
-    step_lbl = "Edit Check Timing" if edit_aid else "Step 3/3 — Check Timing chunein"
-    await reply_fn(
-        f"<b>⏱️ {step_lbl}</b>\n"
-        f"<b>🛍️ {html.escape(p.brand)} — {html.escape(p.title[:45])}</b>\n"
-        f"<b>💰 Price: {_fmt_price_cond(target_price)} · 👟 {_fmt_size_cond(clean_sz)}</b>\n\n"
-        f"<b>Button select karein ya Custom Minutes type karein (e.g. <code>2</code> ya <code>10</code>):</b>",
-        parse_mode=ParseMode.HTML,
-        reply_markup=kb,
+    hdr = "EDIT CHECK INTERVAL" if edit_aid else "ALERT SETUP  ·  STEP 3/3"
+    rich = (
+        f"<p><b>⏱️ {hdr}</b></p>"
+        f"<table>"
+        f"<tr><th><b>Price Rule</b></th><th><b>Size Rule</b></th></tr>"
+        f"<tr><td><b>{html.escape(_fmt_price_cond(target_price))}</b></td><td><b>{html.escape(_fmt_size_cond(clean_sz))}</b></td></tr>"
+        f"</table>"
+        f"<p><b>Select interval or type custom minutes (e.g. 10).</b></p>"
     )
+    fb = (
+        f"<b>⏱️ {hdr}</b>\n"
+        f"<b>{_fmt_price_cond(target_price)} · {_fmt_size_cond(clean_sz)}</b>\n"
+        f"<b>Select interval or type custom minutes (e.g. <code>10</code>).</b>"
+    )
+    if bot is not None and msg is not None:
+        await _navigate_rich(bot, chat_id, msg, rich, fb, kb)
+    elif bot is not None:
+        await _send_rich_html(bot, chat_id, rich, fb, reply_markup=kb)
+    else:
+        await reply_fn(fb, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 def alert_notification_keyboard(p: Product, al: Alert, coupon_code: str = "") -> InlineKeyboardMarkup:
@@ -1844,7 +1881,8 @@ def _render_single_alert_manager_bundle(a: Alert) -> Tuple[str, str, InlineKeybo
         [
             [styled_btn("💰 Edit Price", callback_data=f"al_mg_p:{a.id}", style="primary"),
              styled_btn("👟 Edit Size", callback_data=f"al_mg_s:{a.id}", style="primary")],
-            [styled_btn("⏱️ Edit Interval", callback_data=f"al_mg_t:{a.id}", style="primary")],
+            [styled_btn("⏱️ Edit Interval", callback_data=f"al_mg_t:{a.id}", style="primary")]
+            + ([styled_btn("🛒 Open on Ajio", url=p.url, style="success")] if (p and p.url) else []),
             [styled_btn("⏸ Pause" if a.is_active else "▶ Resume", callback_data=f"al_tog:{a.id}", style="danger" if a.is_active else "success"),
              styled_btn("🗑️ Delete", callback_data=f"del_al:{a.id}", style="danger")],
             [styled_btn("← Alerts", callback_data="menu:alerts", style="primary"),
@@ -1892,7 +1930,7 @@ async def cmd_setkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not args:
         PENDING_INPUT[chat_id] = {"mode": "scraperapi_add"}
         await update.message.reply_text(
-            f"<b>🚀 Apna ScraperAPI Key paste karein (multiple keys new line mein bhej sakte hain — max {MAX_API_KEYS}):</b>",
+            f"<b>🚀 Paste your ScraperAPI key(s) (one per line · max {MAX_API_KEYS}):</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
         )
@@ -1922,7 +1960,7 @@ async def cmd_credits(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _is_admin(update.effective_chat.id):
         await update.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
         return
-    wait = await update.message.reply_text("<b>🧪 Saari API keys ke live credits check ho rahe hain...</b>", parse_mode=ParseMode.HTML)
+    wait = await update.message.reply_text("<b>🧪 Checking live credits across all API keys...</b>", parse_mode=ParseMode.HTML)
     db = SessionLocal()
     try:
         text, kb = await _render_api_manager(db)
@@ -1962,7 +2000,7 @@ async def cmd_setfees(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         d_fee, free_min, p_fee = int(args[0]), int(args[1]), int(args[2])
     except ValueError:
-        await update.message.reply_text("<b>❌ Numbers daalein, e.g. <code>/setfees 49 799 23</code></b>", parse_mode=ParseMode.HTML)
+        await update.message.reply_text("<b>❌ Enter 3 numbers, e.g. <code>/setfees 49 799 23</code></b>", parse_mode=ParseMode.HTML)
         return
     db = SessionLocal()
     try:
@@ -2051,7 +2089,7 @@ async def _send_alerts(chat_id: int, reply_fn, bot=None):
             rule = f"{_fmt_price_cond(a.target_price)} · {_fmt_size_cond(a.target_size)} · {mins}m"
             lines.append(f"<b>{dot} {html.escape(pname)}\n   {html.escape(rule)}</b>")
             t_rows.append(
-                f"<tr><td><b>{idx}</b></td><td><b>{html.escape(p.brand if p else f'#{a.product_id}')}</b></td><td><b>{html.escape(rule)}</b></td><td><b>{dot}</b></td></tr>"
+                f"<tr><td><b>{idx}</b></td><td><b>{html.escape((f'{p.brand} · {p.title[:22]}' + (f' [{p.color}]' if getattr(p, 'color', '') else '')) if p else f'#{a.product_id}')}</b></td><td><b>{html.escape(rule)}</b></td><td><b>{dot}</b></td></tr>"
             )
             buttons.append([styled_btn(f"⚙️ {idx}. {pname[:24]} ({mins}m)", callback_data=f"al_mg:{a.id}", style="primary")])
         buttons.append([styled_btn("🏠 Home", callback_data="menu:home", style="primary")])
@@ -2071,7 +2109,7 @@ async def _send_csv_export(chat_id: int, bot):
     try:
         watches = db.query(UserWatch).filter(UserWatch.chat_id == chat_id).all()
         if not watches:
-            await bot.send_message(chat_id, "<b>Export ke liye koi product tracked nahi hai.</b>", parse_mode=ParseMode.HTML)
+            await bot.send_message(chat_id, "<b>No tracked products to export.</b>", parse_mode=ParseMode.HTML)
             return
         buf = io.StringIO()
         writer = csv.writer(buf)
@@ -2103,7 +2141,7 @@ async def _send_latex_export(chat_id: int, bot):
     try:
         watches = db.query(UserWatch).filter(UserWatch.chat_id == chat_id).all()
         if not watches:
-            await bot.send_message(chat_id, "<b>LaTeX report ke liye koi product tracked nahi hai.</b>", parse_mode=ParseMode.HTML)
+            await bot.send_message(chat_id, "<b>No tracked products to export.</b>", parse_mode=ParseMode.HTML)
             return
         rows = []
         for w in watches:
@@ -2156,7 +2194,7 @@ async def cmd_export_latex(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_checknow(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    wait = await update.message.reply_text("<b>⏳ Live Ajio price, stock, size &amp; coupon check chal raha hai...</b>", parse_mode=ParseMode.HTML)
+    wait = await update.message.reply_text("<b>⏳ Checking all tracked Ajio products live...</b>", parse_mode=ParseMode.HTML)
     count = await run_scheduled_checks(context, force_all=True)
     await _edit_card(wait, f"<b>✅ Check complete! {count} product(s) updated live.</b>", InlineKeyboardMarkup([[styled_btn("📡 View Status", callback_data="menu:status", style="primary")]]))
 
@@ -2166,7 +2204,7 @@ async def cmd_debug_last(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
         return
     if not LAST_RAW_DEBUG:
-        await update.message.reply_text("<b>Abhi tak koi live fetch nahi hua. Pehle koi Ajio link bhejein.</b>", parse_mode=ParseMode.HTML)
+        await update.message.reply_text("<b>No live fetch yet. Paste an Ajio link first.</b>", parse_mode=ParseMode.HTML)
         return
     payload = json.dumps(LAST_RAW_DEBUG, indent=2, default=str)[:3500]
     await update.message.reply_text(
@@ -2222,8 +2260,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 rich_h, fb_h, kb = _render_proxy_manager_bundle(db, 0)
             finally:
                 db.close()
-            hdr_r = f"<p><b>✅ {added} proxy(s) add ho gayi! (Total: {total}) — Ab 🧪 Test All Live dabakar check karein.</b></p>"
-            hdr_f = f"<b>✅ {added} proxy(s) add ho gayi! (Total: {total}) — Ab 🧪 Test All Live dabakar check karein.</b>\n\n"
+            hdr_r = f"<p><b>✅ Added {added} proxy(s) (Total: {total}) · Tap Test All Live.</b></p>"
+            hdr_f = f"<b>✅ Added {added} proxy(s) (Total: {total}) · Tap Test All Live.</b>\n\n"
             await _send_rich_html(context.bot, chat_id, hdr_r + rich_h, hdr_f + fb_h, reply_markup=kb)
             return
 
@@ -2231,9 +2269,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             raw_keys = [k.strip() for k in re.split(r"[\s,;]+", text) if len(k.strip()) >= 12]
             if not raw_keys:
                 PENDING_INPUT[chat_id] = state_obj
-                await update.message.reply_text("<b>❌ Valid ScraperAPI key paste karein (ya /cancel karein).</b>", parse_mode=ParseMode.HTML)
+                await update.message.reply_text("<b>❌ Paste a valid ScraperAPI key (or /cancel).</b>", parse_mode=ParseMode.HTML)
                 return
-            wait = await update.message.reply_text(f"<b>🧪 {len(raw_keys)} key(s) add aur verify ho rahi hain...</b>", parse_mode=ParseMode.HTML)
+            wait = await update.message.reply_text(f"<b>🧪 Adding &amp; verifying {len(raw_keys)} key(s)...</b>", parse_mode=ParseMode.HTML)
             db = SessionLocal()
             try:
                 _, added_cnt = _add_scraperapi_keys(db, raw_keys)
@@ -2246,7 +2284,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if mode == "fees":
             nums = re.findall(r"\d+", text)
             if len(nums) != 3:
-                await update.message.reply_text("<b>❌ 3 numbers bhejein: <code>delivery_fee free_min platform_fee</code> (e.g. <code>49 799 23</code>)</b>", parse_mode=ParseMode.HTML)
+                await update.message.reply_text("<b>❌ Send 3 numbers: <code>delivery free_min platform</code> (e.g. <code>49 799 23</code>)</b>", parse_mode=ParseMode.HTML)
                 return
             db = SessionLocal()
             try:
@@ -2265,7 +2303,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             digits = re.sub(r"[^\d]", "", text)
             if not digits:
                 PENDING_INPUT[chat_id] = state_obj
-                await update.message.reply_text("<b>❌ Valid minutes type karein (1–1440), e.g. <code>10</code>:</b>", parse_mode=ParseMode.HTML)
+                await update.message.reply_text("<b>❌ Enter valid minutes (1–1440), e.g. <code>10</code>:</b>", parse_mode=ParseMode.HTML)
                 return
             mins = max(1, min(1440, int(digits)))
             db = SessionLocal()
@@ -2284,7 +2322,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             digits = re.sub(r"[^\d]", "", text)
             if not digits:
                 PENDING_INPUT[chat_id] = state_obj
-                await update.message.reply_text("<b>❌ Valid price number type karein (e.g. <code>450</code>) ya /cancel karein.</b>", parse_mode=ParseMode.HTML)
+                await update.message.reply_text("<b>❌ Enter a valid price (e.g. <code>450</code>) or /cancel.</b>", parse_mode=ParseMode.HTML)
                 return
             target = int(digits)
             pid = state_obj["product_id"]
@@ -2311,7 +2349,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             digits = re.sub(r"[^\d]", "", text)
             if not digits:
                 PENDING_INPUT[chat_id] = state_obj
-                await update.message.reply_text("<b>❌ Valid minutes type karein (1–1440), e.g. <code>5</code> ya <code>10</code>:</b>", parse_mode=ParseMode.HTML)
+                await update.message.reply_text("<b>❌ Enter valid minutes (1–1440), e.g. <code>5</code> or <code>10</code>:</b>", parse_mode=ParseMode.HTML)
                 return
             mins = max(1, min(1440, int(digits)))
             edit_aid = state_obj.get("edit_aid", 0)
@@ -2353,7 +2391,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     urls = extract_all_ajio_urls(text)
     if not urls:
         await update.message.reply_text(
-            "<b>Koi bhi Ajio App ya Web link paste karein (ya /start dabakar menu kholein):</b>",
+            "<b>Paste any Ajio link to track, or send /start for menu.</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=main_menu_keyboard(),
         )
@@ -2361,7 +2399,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     urls = urls[:25]
     status_msg = await update.message.reply_text(
-        f"<b>🔎 {len(urls)} Ajio link(s) mile! Live stock, price, sizes &amp; coupons fetch ho rahe hain...</b>",
+        f"<b>⚡ Scraping {len(urls)} Ajio link(s) live...</b>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -2450,7 +2488,7 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
                 )
             )
 
-    body = "\n".join(lines[:6]) if lines else "<b>• Is product par koi active coupon nahi hai.</b>"
+    body = "\n".join(lines[:6]) if lines else "<b>• No active coupons for this product.</b>"
     note = f"\n<b>⚠️ {html.escape(bill['coupon_note'])}</b>" if bill["coupon_note"] else ""
     deliv_s = "FREE" if bill["delivery_fee"] == 0 else f"₹{bill['delivery_fee']}"
     plat_s = f" · Platform ₹{bill['platform_fee']}" if bill["platform_fee"] > 0 else ""
@@ -2527,7 +2565,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif sub == "api_add":
                 PENDING_INPUT[chat_id] = {"mode": "scraperapi_add"}
                 await q.message.reply_text(
-                    f"<b>🚀 Apna ScraperAPI Key paste karein (multiple keys new line mein bhej sakte hain — max {MAX_API_KEYS}):</b>",
+                    f"<b>🚀 Paste your ScraperAPI key(s) (one per line · max {MAX_API_KEYS}):</b>",
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
                 )
@@ -2551,15 +2589,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif sub == "px_add":
                 PENDING_INPUT[chat_id] = {"mode": "proxy_add"}
                 await q.message.reply_text(
-                    f"<b>🌐 Apni proxies paste karein (ek saath {MAX_PROXIES} tak, new line me):\n"
-                    "Format: <code>ip:port:user:pass</code> ya <code>http://user:pass@ip:port</code></b>",
+                    f"<b>🌐 Paste proxies (one per line · max {MAX_PROXIES}):\n"
+                    "Format: <code>ip:port:user:pass</code> or <code>http://user:pass@ip:port</code></b>",
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
                 )
             elif sub == "px_test":
                 pxs = _get_proxies(db)
                 if not pxs:
-                    await q.message.reply_text("<b>🌐 Pehle koi proxy add karein!</b>", parse_mode=ParseMode.HTML)
+                    await q.message.reply_text("<b>🌐 Add proxies first.</b>", parse_mode=ParseMode.HTML)
                 else:
                     _px_frames = [
                         f"<b>🧪 ▰▱▱▱▱ Testing {len(pxs)} proxies on Ajio...</b>",
@@ -2595,8 +2633,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 removed_n = len(pxs) - len(kept)
                 _save_proxies(db, kept)
                 rich_h, fb_h, kb = _render_proxy_manager_bundle(db, 0)
-                hdr_r = f"<p><b>🧹 {removed_n} dead/blocked proxy(s) hata di gayi!</b></p>"
-                hdr_f = f"<b>🧹 {removed_n} dead/blocked proxy(s) hata di gayi!</b>\n\n"
+                hdr_r = f"<p><b>🧹 Removed {removed_n} dead proxy(s).</b></p>"
+                hdr_f = f"<b>🧹 Removed {removed_n} dead proxy(s).</b>\n\n"
                 await _edit_rich_html(q.message, hdr_r + rich_h, hdr_f + fb_h, kb)
             elif sub == "px_clear":
                 cnt = _clear_proxies(db)
@@ -2607,7 +2645,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await _send_ui_text(context.bot, chat_id, text, reply_markup=kb)
             elif sub == "cookie_add":
                 await q.message.reply_text(
-                    "<b>🍪 Apni Ajio <code>.json</code> cookie file yahin chat mein attach/send karein — wo automatically DB mein permanently save ho jayegi!</b>",
+                    "<b>🍪 Send your Ajio <code>.json</code> cookie file in chat to save permanently.</b>",
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup([[styled_btn("⬅️ Cookies Manager", callback_data="cfg:cookie_menu", style="primary")]]),
                 )
@@ -2629,7 +2667,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif sub == "fees":
                 PENDING_INPUT[chat_id] = {"mode": "fees"}
                 await q.message.reply_text(
-                    "<b>🚚 3 numbers bhejein: <code>delivery_fee free_min platform_fee</code>\nExample: <code>49 799 23</code></b>",
+                    "<b>🚚 Send 3 numbers: <code>delivery free_min platform</code>\nExample: <code>49 799 23</code></b>",
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
                 )
@@ -2706,7 +2744,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if parts[1] == "custom":
                 PENDING_INPUT[chat_id] = {"mode": "custom_speed"}
                 await q.message.reply_text(
-                    "<b>⏱️ Apna custom check interval minutes mein type karein (e.g. <code>2</code>, <code>10</code>, <code>45</code>):</b>",
+                    "<b>⏱️ Enter custom interval in minutes (e.g. <code>2</code>, <code>10</code>, <code>45</code>):</b>",
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
                 )
@@ -2721,7 +2759,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 sel = SELECTED_COUPON.get((chat_id, p.id), "")
                 await _send_product_card(context.bot, chat_id, p, db, selected_coupon=sel)
             else:
-                await q.message.reply_text("<b>⚠️ Product not found in database. Link dobara bhejein.</b>", parse_mode=ParseMode.HTML)
+                await q.message.reply_text("<b>⚠️ Product not found. Paste the link again.</b>", parse_mode=ParseMode.HTML)
 
         elif action == "refresh":
             p = db.query(Product).filter(Product.id == int(parts[1])).first()
@@ -2780,7 +2818,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     c_name = str(target_c.get("color") or target_c.get("sku") or "Colour")
                     c_url = str(target_c.get("url") or f"https://www.ajio.com/p/{target_c.get('sku', '')}")
                     wait = await q.message.reply_text(
-                        f"<b>🎨 {html.escape(c_name)} colour live scrape ho raha hai...</b>",
+                        f"<b>🎨 Scraping {html.escape(c_name)} live...</b>",
                         parse_mode=ParseMode.HTML,
                     )
                     try:
@@ -2795,10 +2833,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if p:
                 colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
                 if not colors:
-                    await q.message.reply_text("<b>🎨 Koi dusra colour available nahi hai.</b>", parse_mode=ParseMode.HTML)
+                    await q.message.reply_text("<b>🎨 No other colours available.</b>", parse_mode=ParseMode.HTML)
                 else:
                     wait = await q.message.reply_text(
-                        f"<b>⚡ {len(colors)} colours live scrape &amp; track ho rahe hain (fast concurrent mode)...</b>",
+                        f"<b>⚡ Scraping {len(colors)} colours live...</b>",
                         parse_mode=ParseMode.HTML,
                     )
                     sem = asyncio.Semaphore(3)
@@ -2846,20 +2884,20 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pid = int(parts[1])
             p = db.query(Product).filter(Product.id == pid).first()
             if p:
-                await _prompt_alert_price_step(q.message.reply_text, chat_id, p)
+                await _prompt_alert_price_step(q.message.reply_text, chat_id, p, bot=context.bot, msg=q.message)
 
         elif action == "al_p":
             pid, target = int(parts[1]), int(parts[2])
             PENDING_INPUT.pop(chat_id, None)
             p = db.query(Product).filter(Product.id == pid).first()
             if p:
-                await _prompt_alert_size_step(lambda t, **kw: _edit_card(q.message, t, kw.get("reply_markup")), p, target)
+                await _prompt_alert_size_step(q.message.reply_text, p, target, bot=context.bot, chat_id=chat_id, msg=q.message)
 
         elif action == "al_sz":
             pid, target, sz = int(parts[1]), int(parts[2]), parts[3]
             p = db.query(Product).filter(Product.id == pid).first()
             if p:
-                await _prompt_alert_time_step(lambda t, **kw: _edit_card(q.message, t, kw.get("reply_markup")), chat_id, p, target, sz)
+                await _prompt_alert_time_step(q.message.reply_text, chat_id, p, target, sz, bot=context.bot, msg=q.message)
 
         elif action == "al_save":
             pid, target, sz, mins = int(parts[1]), int(parts[2]), parts[3], max(1, int(parts[4]))
@@ -2887,8 +2925,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     credits_used=0,
                 )
                 db.refresh(al)
-                t_msg, kb = _render_single_alert_manager(al)
-                await _edit_card(q.message, "<b>✅ Alert Saved!</b>\n\n" + t_msg, kb)
+                rich_h, fb_h, kb = _render_single_alert_manager_bundle(al)
+                await _navigate_rich(context.bot, chat_id, q.message, "<p><b>✅ Alert Saved!</b></p>" + rich_h, "<b>✅ Alert Saved!</b>\n\n" + fb_h, kb)
 
         # --- MANAGE EXISTING ALERTS ---
         elif action == "al_mg":
@@ -2898,7 +2936,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 rich_h, fb_h, kb = _render_single_alert_manager_bundle(al)
                 await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
             else:
-                await q.message.reply_text("<b>⚠️ Alert delete ho chuka hai ya nahi mila.</b>", parse_mode=ParseMode.HTML)
+                await q.message.reply_text("<b>⚠️ Alert not found or already deleted.</b>", parse_mode=ParseMode.HTML)
 
         elif action == "al_mg_p":
             aid = int(parts[1])
@@ -2996,13 +3034,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await q.message.reply_text(
                     f"<b>⏸️ Alert Paused!</b>\n"
                     f"<blockquote><b>📦 {html.escape(p_title[:75])}\n"
-                    f"💳 Ab ye product auto-check nahi hoga (0 credits kharch honge).\n"
+                    f"💳 Auto-check paused (0 credits used).\n"
                     f"📋 Product tumhari Watchlist &amp; Alerts me safe hai — jab chahein Resume kar lein!</b></blockquote>",
                     parse_mode=ParseMode.HTML,
                     reply_markup=kb,
                 )
             else:
-                await q.message.reply_text("<b>⚠️ Alert nahi mila ya delete ho chuka hai.</b>", parse_mode=ParseMode.HTML)
+                await q.message.reply_text("<b>⚠️ Alert not found or already deleted.</b>", parse_mode=ParseMode.HTML)
 
         elif action == "al_resume":
             aid = int(parts[1])
@@ -3031,18 +3069,18 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     q.message,
                     f"<b>▶️ Alert Resumed!</b>\n"
                     f"<blockquote><b>📦 {html.escape(p_title[:75])}\n"
-                    f"⏱️ Ab har {al.check_interval_min or 5} min me live check hota rahega!</b></blockquote>",
+                    f"⏱️ Live checks resumed every {al.check_interval_min or 5} min.</b></blockquote>",
                     kb,
                 )
             else:
-                await q.message.reply_text("<b>⚠️ Alert nahi mila ya delete ho chuka hai.</b>", parse_mode=ParseMode.HTML)
+                await q.message.reply_text("<b>⚠️ Alert not found or already deleted.</b>", parse_mode=ParseMode.HTML)
 
         elif action == "untrack":
             pid = int(parts[1])
             db.query(UserWatch).filter(UserWatch.chat_id == chat_id, UserWatch.product_id == pid).delete()
             db.query(Alert).filter(Alert.chat_id == chat_id, Alert.product_id == pid).delete()
             db.commit()
-            await q.message.reply_text("<b>🗑️ Product aur uske alerts remove kar diye gaye hain.</b>", parse_mode=ParseMode.HTML)
+            await q.message.reply_text("<b>🗑️ Product and its alerts removed.</b>", parse_mode=ParseMode.HTML)
 
         elif action == "del_al":
             aid = int(parts[1])
