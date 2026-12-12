@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: ajiopulse-telegram-bot
+    runtime: docker
+    plan: free
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ADMIN_TELEGRAM_ID
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: AJIO_COOKIES_JSON
+        sync: false
+      - key: CHECK_INTERVAL_MINUTES
+        value: "60"
+      - key: RETENTION_DAYS
+        value: "730"
+      - key: AJIO_DELIVERY_FEE
+        value: "99"
+      - key: AJIO_FREE_DELIVERY_MIN
+        value: "799"
+      - key: AJIO_PLATFORM_FEE
+        value: "19"

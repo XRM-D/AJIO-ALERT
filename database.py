@@ -1,0 +1,132 @@
+import os
+from datetime import datetime, timezone
+from sqlalchemy import (
+    create_engine,
+    Column,
+    Integer,
+    BigInteger,
+    String,
+    Boolean,
+    DateTime,
+    Text,
+    ForeignKey,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import declarative_base, sessionmaker, relationship
+
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./ajiopulse_bot.db")
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+
+connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+class Product(Base):
+    __tablename__ = "products"
+
+    id = Column(Integer, primary_key=True, index=True)
+    sku = Column(String(128), unique=True, index=True, nullable=False)
+    url = Column(Text, nullable=False)
+    brand = Column(String(200), default="Ajio")
+    title = Column(String(500), nullable=False)
+    image_url = Column(Text, default="")
+    mrp = Column(Integer, default=0)
+    current_price = Column(Integer, default=0)
+    all_time_low = Column(Integer, default=0)
+    all_time_high = Column(Integer, default=0)
+    avg_price = Column(Integer, default=0)
+    discount_pct = Column(Integer, default=0)
+    coupons_json = Column(Text, default="[]")
+    sizes_json = Column(Text, default="[]")
+    delivery_fee = Column(Integer, default=0)
+    platform_fee = Column(Integer, default=19)
+    final_payable = Column(Integer, default=0)
+    best_coupon_code = Column(String(100), default="")
+    best_coupon_savings = Column(Integer, default=0)
+    pre_sale_hike = Column(Boolean, default=False)
+    last_checked_at = Column(DateTime(timezone=True), default=utcnow)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+    snapshots = relationship("PriceSnapshot", back_populates="product", cascade="all, delete-orphan")
+    watchers = relationship("UserWatch", back_populates="product", cascade="all, delete-orphan")
+    alerts = relationship("Alert", back_populates="product", cascade="all, delete-orphan")
+
+
+class UserWatch(Base):
+    __tablename__ = "user_watches"
+    __table_args__ = (UniqueConstraint("chat_id", "product_id", name="uq_chat_product"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    chat_id = Column(BigInteger, index=True, nullable=False)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+    product = relationship("Product", back_populates="watchers")
+
+
+class PriceSnapshot(Base):
+    __tablename__ = "price_snapshots"
+
+    id = Column(Integer, primary_key=True, index=True)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), index=True, nullable=False)
+    selling_price = Column(Integer, nullable=False)
+    mrp = Column(Integer, default=0)
+    final_payable = Column(Integer, default=0)
+    best_coupon_code = Column(String(100), default="")
+    in_stock_sizes = Column(Text, default="[]")
+    recorded_at = Column(DateTime(timezone=True), default=utcnow, index=True)
+
+    product = relationship("Product", back_populates="snapshots")
+
+
+class Alert(Base):
+    __tablename__ = "alerts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    chat_id = Column(BigInteger, index=True, nullable=False)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), index=True, nullable=False)
+    alert_type = Column(String(32), nullable=False)  # 'price', 'restock', 'coupon'
+    target_price = Column(Integer, nullable=True)
+    target_size = Column(String(64), nullable=True)
+    is_active = Column(Boolean, default=True)
+    last_triggered_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+    product = relationship("Product", back_populates="alerts")
+
+
+class BotSetting(Base):
+    __tablename__ = "bot_settings"
+
+    key = Column(String(100), primary_key=True)
+    value = Column(Text, nullable=False)
+
+
+def init_db():
+    Base.metadata.create_all(bind=engine)
+
+
+def get_setting_int(db, key: str, default: int) -> int:
+    row = db.query(BotSetting).filter(BotSetting.key == key).first()
+    if row:
+        try:
+            return int(row.value)
+        except Exception:
+            pass
+    return default
+
+
+def set_setting(db, key: str, value: str) -> None:
+    row = db.query(BotSetting).filter(BotSetting.key == key).first()
+    if row:
+        row.value = str(value)
+    else:
+        db.add(BotSetting(key=key, value=str(value)))
+    db.commit()
