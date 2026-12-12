@@ -45,7 +45,6 @@ from scraper import (
     DEFAULT_FREE_DELIVERY_MIN,
     DEFAULT_PLATFORM_FEE,
     LAST_RAW_DEBUG,
-    LAST_SHOT_META,
     _get_http_client,
     _upgrade_ajio_image_hd,
     add_cookie_profile,
@@ -54,11 +53,13 @@ from scraper import (
     clear_cookies,
     extract_ajio_sku,
     extract_all_ajio_urls,
-    fetch_ajio_page_screenshot,
     fetch_ajio_product,
     is_product_out_of_stock,
     load_cookie_pool,
     mask_api_key,
+    mask_proxy_label,
+    parse_proxy_lines,
+    test_all_proxies_ajio,
     remove_cookie_profile,
     set_active_cookie_profile,
 )
@@ -71,6 +72,8 @@ ADMIN_TELEGRAM_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0") or "0")
 DEFAULT_CHECK_INTERVAL_MINUTES = int(os.getenv("CHECK_INTERVAL_MINUTES", "5"))
 RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "730"))
 MAX_API_KEYS = 25
+MAX_PROXIES = 100
+LAST_PROXY_RESULTS: Dict[str, Dict[str, Any]] = {}
 IST = timezone(timedelta(hours=5, minutes=30))
 
 # Interactive chat input states & runtime monitor telemetry
@@ -178,6 +181,68 @@ def _clear_scraperapi_keys(db) -> None:
     _save_scraperapi_keys(db, [])
 
 
+
+
+def _get_proxies(db) -> List[str]:
+    raw = get_setting_str(db, "ajio_proxies_json", "")
+    proxies: List[str] = []
+    if raw:
+        try:
+            arr = json.loads(raw)
+            if isinstance(arr, list):
+                proxies = [str(x).strip() for x in arr if str(x).strip()]
+        except Exception:
+            pass
+    env_p = os.getenv("PROXY_URL", "").strip()
+    if env_p:
+        for p in parse_proxy_lines(env_p):
+            if p not in proxies:
+                proxies.append(p)
+    return proxies[:MAX_PROXIES]
+
+
+def _save_proxies(db, proxies: List[str]) -> List[str]:
+    clean: List[str] = []
+    seen = set()
+    for p in proxies:
+        for u in parse_proxy_lines(p):
+            if u not in seen:
+                seen.add(u)
+                clean.append(u)
+    clean = clean[:MAX_PROXIES]
+    set_setting(db, "ajio_proxies_json", json.dumps(clean))
+    return clean
+
+
+def _add_proxies(db, raw_text: str) -> Tuple[int, int]:
+    existing = _get_proxies(db)
+    new_list = parse_proxy_lines(raw_text)
+    added = 0
+    for p in new_list:
+        if p not in existing and len(existing) < MAX_PROXIES:
+            existing.append(p)
+            added += 1
+    saved = _save_proxies(db, existing)
+    return added, len(saved)
+
+
+def _remove_proxy(db, idx: int) -> Optional[str]:
+    proxies = _get_proxies(db)
+    if 0 <= idx < len(proxies):
+        removed = proxies.pop(idx)
+        _save_proxies(db, proxies)
+        LAST_PROXY_RESULTS.pop(removed, None)
+        return removed
+    return None
+
+
+def _clear_proxies(db) -> int:
+    cnt = len(_get_proxies(db))
+    set_setting(db, "ajio_proxies_json", "[]")
+    LAST_PROXY_RESULTS.clear()
+    return cnt
+
+
 def _get_fee_config(db):
     return (
         get_setting_int(db, "delivery_fee", DEFAULT_DELIVERY_FEE),
@@ -240,19 +305,11 @@ def start_monitor_ticker(app: Application) -> None:
     logger.info("Started smart 1-min per-alert monitor ticker.")
 
 
-async def _prewarm_screenshot_bg(url: str, sapi_keys: List[str]) -> None:
-    try:
-        if sapi_keys:
-            await fetch_ajio_page_screenshot(url, scraperapi_keys=sapi_keys)
-    except Exception:
-        pass
-
-
 # ==================== CORE SCRAPE & FORMATTERS ====================
 async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None, trigger: str = "TRACK") -> Product:
     sapi_keys = _get_scraperapi_keys(db)
     try:
-        scraped = await fetch_ajio_product(url, scraperapi_keys=sapi_keys)
+        scraped = await fetch_ajio_product(url, scraperapi_keys=sapi_keys, proxies=_get_proxies(db))
     except Exception as exc:
         add_activity_log(
             db,
@@ -417,7 +474,7 @@ def main_menu_text(chat_id: int) -> str:
         "<b>⚡ AJIOPULSE PRO  ·  LIVE AJIO TRACKER</b>\n"
         f"<blockquote><b>"
         f"📦 Tracked: {watch_count}   |   🔔 Alerts: {alert_count}\n"
-        f"🚀 ScraperAPI Pool: {sapi_badge}\n"
+        f"🚀 ScraperAPI Pool: {sapi_badge}   |   🌐 Proxies: {len(px_list)}\n"
         f"🍪 Ajio Cookies: {cookie_badge}\n"
         f"⏱️ Default Speed: Every {interval}m\n"
         f"🧾 Charges: Delivery FREE (coupon / ≥₹{free_min}) · Platform ₹{p_fee}"
@@ -435,7 +492,7 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
              styled_btn("📡 Live Status", callback_data="menu:status", style="primary")],
             [styled_btn("📜 Bot Logs", callback_data="menu:logs", style="success"),
              styled_btn("⏱️ Speed", callback_data="menu:speed", style="primary")],
-            [styled_btn("⚙️ Settings (APIs & Cookies)", callback_data="menu:settings", style="primary")],
+            [styled_btn("⚙️ Settings (APIs, Proxies & Cookies)", callback_data="menu:settings", style="primary")],
             [styled_btn("📊 Export CSV", callback_data="menu:csv", style="primary"),
              styled_btn("📄 Export LaTeX", callback_data="menu:latex", style="primary")],
         ]
@@ -446,6 +503,7 @@ def settings_menu_text() -> str:
     db = SessionLocal()
     try:
         sapi_keys = _get_scraperapi_keys(db)
+        px_list = _get_proxies(db)
         d_fee, free_min, p_fee = _get_fee_config(db)
         interval = _get_interval_minutes(db)
     finally:
@@ -460,6 +518,7 @@ def settings_menu_text() -> str:
         "<b>⚙️ SETTINGS &amp; CONFIGURATION</b>\n"
         f"<blockquote><b>"
         f"🚀 ScraperAPI Pool: {len(sapi_keys)} / {MAX_API_KEYS} key(s) (Auto-Rotate)\n"
+        f"🌐 Proxy Pool: {len(px_list)} / {MAX_PROXIES} proxy(s) (Tried First · 0 Credit)\n"
         f"🍪 Ajio Cookies: {len(profs)} account(s) · Active: <code>{html.escape(active_ck)}</code>\n"
         f"⏱️ Default Speed: Every {interval} min\n"
         f"🧾 Fees: Delivery ₹{d_fee} (FREE with coupon / ≥₹{free_min}) | Platform ₹{p_fee}"
@@ -471,6 +530,7 @@ def settings_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [styled_btn("🚀 Manage API Keys & Credits", callback_data="cfg:api_menu", style="success")],
+            [styled_btn("🌐 Manage Proxies (Add / Test / Remove)", callback_data="cfg:px_menu", style="primary")],
             [styled_btn("🍪 Manage Ajio Cookies", callback_data="cfg:cookie_menu", style="primary")],
             [styled_btn("🚚 Set Fees", callback_data="cfg:fees", style="primary"),
              styled_btn("⏱️ Check Speed", callback_data="menu:speed", style="primary")],
@@ -520,6 +580,92 @@ async def _render_api_manager(db) -> Tuple[str, InlineKeyboardMarkup]:
         styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary"),
     ])
     return text, InlineKeyboardMarkup(rows)
+
+
+
+
+def _render_proxy_manager_bundle(db, page: int = 0) -> Tuple[str, str, InlineKeyboardMarkup]:
+    """Renders 🌐 Proxy Pool Manager with Native Rich Table + Test/Add/Remove controls (ALL BOLD)."""
+    proxies = _get_proxies(db)
+    per_page = 10
+    total_pages = max(1, (len(proxies) + per_page - 1) // per_page)
+    page = max(0, min(int(page or 0), total_pages - 1))
+
+    work_cnt = sum(1 for p in proxies if LAST_PROXY_RESULTS.get(p, {}).get("ok") is True)
+    dead_cnt = sum(1 for p in proxies if p in LAST_PROXY_RESULTS and not LAST_PROXY_RESULTS[p].get("ok"))
+
+    rows = [
+        [styled_btn("➕ Add Proxies", callback_data="cfg:px_add", style="success"),
+         styled_btn("🧪 Test All Live", callback_data="cfg:px_test", style="primary")],
+    ]
+
+    if not proxies:
+        fb = (
+            f"<b>🌐 PROXY POOL MANAGER (0 / {MAX_PROXIES})</b>\n"
+            "<blockquote><b>Koi proxy add nahi hai.\n➕ Add Proxies dabakar <code>ip:port:user:pass</code> ya <code>http://user:pass@ip:port</code> paste karein (ek saath 50+ proxies add kar sakte hain).</b></blockquote>"
+        )
+        rich = (
+            f"<p><b>🌐 PROXY POOL MANAGER (0 / {MAX_PROXIES})</b></p>"
+            "<p><b>Koi proxy add nahi hai. ➕ Add Proxies dabakar proxies paste karein — working proxies 0 ScraperAPI credits me Ajio check karengi!</b></p>"
+        )
+    else:
+        chunk = proxies[page * per_page : (page + 1) * per_page]
+        start_i = page * per_page
+        t_rows = ["<tr><th><b>#</b></th><th><b>Proxy IP</b></th><th><b>Status</b></th></tr>"]
+        fb_lines = []
+        del_btns = []
+        for offset, px in enumerate(chunk):
+            idx = start_i + offset
+            lbl = mask_proxy_label(px)
+            res = LAST_PROXY_RESULTS.get(px)
+            if res is None:
+                st = "⚪ Untested"
+            elif res.get("ok"):
+                st = f"🟢 {res.get('status', 'Working')}"
+            else:
+                st = f"🔴 {res.get('status', 'Failed')}"
+            t_rows.append(
+                f"<tr><td><b>{idx + 1}</b></td><td><b>{html.escape(lbl)}</b></td><td><b>{html.escape(st)}</b></td></tr>"
+            )
+            fb_lines.append(f"<b>#{idx + 1} <code>{html.escape(lbl)}</code> — {html.escape(st)}</b>")
+            del_btns.append(styled_btn(f"🗑️ Del #{idx + 1}", callback_data=f"cfg:px_del:{idx}", style="danger"))
+
+        for i in range(0, len(del_btns), 3):
+            rows.append(del_btns[i : i + 3])
+
+        nav = []
+        if page > 0:
+            nav.append(styled_btn("◀️ Prev", callback_data=f"cfg:px_pg:{page - 1}", style="primary"))
+        if total_pages > 1:
+            nav.append(styled_btn(f"📄 {page + 1}/{total_pages}", callback_data="logs:noop", style="primary"))
+        if page + 1 < total_pages:
+            nav.append(styled_btn("Next ▶️", callback_data=f"cfg:px_pg:{page + 1}", style="primary"))
+        if nav:
+            rows.append(nav)
+
+        ctrl_row = []
+        if dead_cnt > 0:
+            ctrl_row.append(styled_btn(f"🧹 Remove Dead ({dead_cnt})", callback_data="cfg:px_prune", style="danger"))
+        ctrl_row.append(styled_btn("🧹 Clear ALL", callback_data="cfg:px_clear", style="danger"))
+        rows.append(ctrl_row)
+
+        summary = f"🟢 Working: {work_cnt}  |  🔴 Dead/Blocked: {dead_cnt}  |  Total: {len(proxies)}"
+        rich = (
+            f"<p><b>🌐 PROXY POOL MANAGER ({len(proxies)} / {MAX_PROXIES})</b></p>"
+            f"<p><b>{summary}</b></p>"
+            f"<table>{''.join(t_rows)}</table>"
+        )
+        fb = (
+            f"<b>🌐 PROXY POOL MANAGER ({len(proxies)} / {MAX_PROXIES})</b>\n"
+            f"<b>{summary}</b>\n\n"
+            f"<blockquote>" + "\n".join(fb_lines) + "</blockquote>"
+        )
+
+    rows.append([
+        styled_btn("⬅️ Settings", callback_data="menu:settings", style="primary"),
+        styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary"),
+    ])
+    return rich, fb, InlineKeyboardMarkup(rows)
 
 
 def _render_cookie_manager() -> Tuple[str, InlineKeyboardMarkup]:
@@ -677,7 +823,7 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
             latest_line = "Abhi koi product check nahi hua"
 
         if filter_mode == "check":
-            filtered = [r for r in all_rows if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "COLOR_SWITCH", "SCREENSHOT")]
+            filtered = [r for r in all_rows if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "COLOR_SWITCH")]
             mode_label = "🔄 Checks &amp; Visits"
         elif filter_mode == "alert":
             filtered = [r for r in all_rows if r.event_type in ("ALERT_HIT", "ALERT_SAVE") or r.status == "ALERT"]
@@ -898,8 +1044,7 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None) -> Inline
         if col_row:
             rows.append(col_row)
         rows.extend([
-            [styled_btn("📸 Web Screenshot", callback_data=f"shot:{p.id}", style="primary"),
-             styled_btn("🔄 Refresh Live", callback_data=f"refresh:{p.id}", style="primary")],
+            [styled_btn("🔄 Refresh Live", callback_data=f"refresh:{p.id}", style="primary")],
             [styled_btn("🛒 View on Ajio", url=p.url, style="primary")],
             [styled_btn("🗑️ Untrack", callback_data=f"untrack:{p.id}", style="danger"),
              styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
@@ -913,9 +1058,8 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None) -> Inline
     )
     rows = [
         [styled_btn("🎟️ Change Coupon", callback_data=f"bill:{p.id}", style="primary"),
-         styled_btn("📸 Web Screenshot", callback_data=f"shot:{p.id}", style="primary")],
-        [al_btn,
          styled_btn("🔄 Refresh Live", callback_data=f"refresh:{p.id}", style="primary")],
+        [al_btn],
     ]
     if col_row:
         rows.append(col_row)
@@ -1082,7 +1226,7 @@ def _render_logs_rich_bundle(filter_mode: str = "all", page: int = 0) -> Tuple[s
             latest_line = "No product checked yet"
 
         if filter_mode == "check":
-            filtered = [r for r in all_rows if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "COLOR_SWITCH", "SCREENSHOT")]
+            filtered = [r for r in all_rows if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "COLOR_SWITCH")]
             mode_label = "🔄 Checks"
         elif filter_mode == "alert":
             filtered = [r for r in all_rows if r.event_type in ("ALERT_HIT", "ALERT_SAVE") or r.status == "ALERT"]
@@ -1462,8 +1606,8 @@ def alert_notification_keyboard(p: Product, al: Alert) -> InlineKeyboardMarkup:
             [styled_btn("🛒 Buy on Ajio Now", url=p.url, style="success")],
             [styled_btn("⏸️ Pause Alert (Save Credits)", callback_data=f"al_pause:{al.id}", style="danger"),
              styled_btn("⚙️ Edit Alert", callback_data=f"al_mg:{al.id}", style="primary")],
-            [styled_btn("📸 Web Screenshot", callback_data=f"shot:{p.id}", style="primary"),
-             styled_btn("📜 Bot Logs", callback_data="menu:logs", style="primary")],
+            [styled_btn("📜 Bot Logs", callback_data="menu:logs", style="primary"),
+             styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
         ]
     )
 
@@ -1544,6 +1688,18 @@ async def cmd_setkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
     finally:
         db.close()
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def cmd_proxies(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update.effective_chat.id):
+        await update.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+        return
+    db = SessionLocal()
+    try:
+        rich_h, fb_h, kb = _render_proxy_manager_bundle(db, 0)
+    finally:
+        db.close()
+    await _send_rich_html(context.bot, update.effective_chat.id, rich_h, fb_h, reply_markup=kb)
 
 
 async def cmd_credits(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1832,6 +1988,18 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         state_obj = PENDING_INPUT.pop(chat_id)
         mode = state_obj.get("mode")
 
+        if mode == "proxy_add":
+            db = SessionLocal()
+            try:
+                added, total = _add_proxies(db, text)
+                rich_h, fb_h, kb = _render_proxy_manager_bundle(db, 0)
+            finally:
+                db.close()
+            hdr_r = f"<p><b>✅ {added} proxy(s) add ho gayi! (Total: {total}) — Ab 🧪 Test All Live dabakar check karein.</b></p>"
+            hdr_f = f"<b>✅ {added} proxy(s) add ho gayi! (Total: {total}) — Ab 🧪 Test All Live dabakar check karein.</b>\n\n"
+            await _send_rich_html(context.bot, chat_id, hdr_r + rich_h, hdr_f + fb_h, reply_markup=kb)
+            return
+
         if mode == "scraperapi_add":
             raw_keys = [k.strip() for k in re.split(r"[\s,;]+", text) if len(k.strip()) >= 12]
             if not raw_keys:
@@ -1996,7 +2164,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             p = success[0]
             sel = SELECTED_COUPON.get((chat_id, p.id), "")
             await _send_product_card(context.bot, chat_id, p, db, selected_coupon=sel, delete_msg=status_msg)
-            asyncio.create_task(_prewarm_screenshot_bg(p.url, sapi_keys))
             return
 
         lines = [f"<b>✅ Track Complete ({len(success)}/{len(urls)} added):</b>\n"]
@@ -2132,6 +2299,59 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 _clear_scraperapi_keys(db)
                 text, kb = await _render_api_manager(db)
                 await _edit_card(q.message, "<b>🧹 All API Keys removed!</b>\n\n" + text, kb)
+            elif sub == "px_menu":
+                rich_h, fb_h, kb = _render_proxy_manager_bundle(db, 0)
+                await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
+            elif sub == "px_pg":
+                pg = int(parts[2]) if len(parts) > 2 else 0
+                rich_h, fb_h, kb = _render_proxy_manager_bundle(db, pg)
+                await _edit_rich_html(q.message, rich_h, fb_h, kb)
+            elif sub == "px_add":
+                PENDING_INPUT[chat_id] = {"mode": "proxy_add"}
+                await q.message.reply_text(
+                    f"<b>🌐 Apni proxies paste karein (ek saath {MAX_PROXIES} tak, new line me):\n"
+                    "Format: <code>ip:port:user:pass</code> ya <code>http://user:pass@ip:port</code></b>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
+                )
+            elif sub == "px_test":
+                pxs = _get_proxies(db)
+                if not pxs:
+                    await q.message.reply_text("<b>🌐 Pehle koi proxy add karein!</b>", parse_mode=ParseMode.HTML)
+                else:
+                    wait = await q.message.reply_text(
+                        f"<b>🧪 {len(pxs)} proxy(s) Ajio live API pe test ho rahi hain (5–15 sec)...</b>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    results = await test_all_proxies_ajio(pxs, concurrency=10)
+                    for r in results:
+                        LAST_PROXY_RESULTS[r["proxy"]] = r
+                    work = sum(1 for r in results if r["ok"])
+                    rich_h, fb_h, kb = _render_proxy_manager_bundle(db, 0)
+                    hdr_r = f"<p><b>🧪 Proxy Test Complete! Working: {work} / {len(results)}</b></p>"
+                    hdr_f = f"<b>🧪 Proxy Test Complete! Working: {work} / {len(results)}</b>\n\n"
+                    await _edit_rich_html(wait, hdr_r + rich_h, hdr_f + fb_h, kb)
+            elif sub == "px_del":
+                idx = int(parts[2])
+                rem = _remove_proxy(db, idx)
+                rich_h, fb_h, kb = _render_proxy_manager_bundle(db, 0)
+                lbl = mask_proxy_label(rem) if rem else ""
+                hdr_r = f"<p><b>🗑️ Removed Proxy: {html.escape(lbl)}</b></p>" if lbl else ""
+                hdr_f = f"<b>🗑️ Removed Proxy: <code>{html.escape(lbl)}</code></b>\n\n" if lbl else ""
+                await _edit_rich_html(q.message, hdr_r + rich_h, hdr_f + fb_h, kb)
+            elif sub == "px_prune":
+                pxs = _get_proxies(db)
+                kept = [p for p in pxs if LAST_PROXY_RESULTS.get(p, {}).get("ok") is True or p not in LAST_PROXY_RESULTS]
+                removed_n = len(pxs) - len(kept)
+                _save_proxies(db, kept)
+                rich_h, fb_h, kb = _render_proxy_manager_bundle(db, 0)
+                hdr_r = f"<p><b>🧹 {removed_n} dead/blocked proxy(s) hata di gayi!</b></p>"
+                hdr_f = f"<b>🧹 {removed_n} dead/blocked proxy(s) hata di gayi!</b>\n\n"
+                await _edit_rich_html(q.message, hdr_r + rich_h, hdr_f + fb_h, kb)
+            elif sub == "px_clear":
+                cnt = _clear_proxies(db)
+                rich_h, fb_h, kb = _render_proxy_manager_bundle(db, 0)
+                await _edit_rich_html(q.message, f"<p><b>🧹 All {cnt} proxies removed!</b></p>" + rich_h, f"<b>🧹 All {cnt} proxies removed!</b>\n\n" + fb_h, kb)
             elif sub == "cookie_menu":
                 text, kb = _render_cookie_manager()
                 await q.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -2341,45 +2561,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         f"<blockquote>" + "\n".join(results_lines) + "</blockquote>",
                         InlineKeyboardMarkup(btn_rows[:16]),
                     )
-
-        elif action == "shot":
-            pid = int(parts[1])
-            p = db.query(Product).filter(Product.id == pid).first()
-            if p:
-                wait = await q.message.reply_text("<b>📸 Live Ajio web screenshot fetch ho raha hai (fast mode)...</b>", parse_mode=ParseMode.HTML)
-                sapi_keys = _get_scraperapi_keys(db)
-                png, err = await fetch_ajio_page_screenshot(p.url, scraperapi_keys=sapi_keys)
-                if png:
-                    meta = dict(LAST_SHOT_META)
-                    add_activity_log(
-                        db,
-                        event_type="SCREENSHOT",
-                        status="OK",
-                        site_url=p.url,
-                        product_title=f"{p.brand} — {p.title}"[:120],
-                        details=f"📸 {meta.get('source', 'Capture')} ({meta.get('duration_sec', 0)}s)",
-                        credits_used=int(meta.get("credits_used") or 0),
-                    )
-                    await q.message.reply_photo(
-                        photo=io.BytesIO(png),
-                        caption=f"<b>📸 Live Ajio Web Screenshot — {html.escape(p.brand)}</b>",
-                        parse_mode=ParseMode.HTML,
-                    )
-                    try:
-                        await wait.delete()
-                    except Exception:
-                        pass
-                else:
-                    add_activity_log(
-                        db,
-                        event_type="SCREENSHOT",
-                        status="ERR",
-                        site_url=p.url,
-                        product_title=f"{p.brand} — {p.title}"[:120],
-                        details=f"Screenshot failed: {err[:140]}",
-                        credits_used=0,
-                    )
-                    await _edit_card(wait, f"<b>❌ Screenshot error: {html.escape(err)}</b>")
 
         # --- 3-STEP NEW ALERT WIZARD ---
         elif action == "al_start":
@@ -2752,6 +2933,7 @@ async def post_init(app: Application) -> None:
             BotCommand("settings", "Settings (API Keys, Cookies, Fees)"),
             BotCommand("setkey", "Add ScraperAPI Key(s) to Pool"),
             BotCommand("credits", "Check Credits of All API Keys"),
+            BotCommand("proxies", "Manage & Test Proxy Pool"),
             BotCommand("setinterval", "Set Default Auto-Check Speed"),
             BotCommand("setfees", "Set Delivery & Platform Fees"),
             BotCommand("export_csv", "Export Watchlist as CSV"),
@@ -2790,6 +2972,7 @@ def main():
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CommandHandler("setkey", cmd_setkey))
     app.add_handler(CommandHandler("credits", cmd_credits))
+    app.add_handler(CommandHandler("proxies", cmd_proxies))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("list", cmd_list))
     app.add_handler(CommandHandler("alerts", cmd_alerts))

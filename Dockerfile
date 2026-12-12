@@ -1,4 +1,7 @@
-FROM mcr.microsoft.com/playwright/python:v1.49.0-noble
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
@@ -7,9 +10,5 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-ENV PYTHONUNBUFFERED=1
-ENV PORT=10000
-
 EXPOSE 10000
-
 CMD ["python", "bot.py"]

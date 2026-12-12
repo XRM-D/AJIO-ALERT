@@ -22,7 +22,6 @@ AJIO_URL_REGEX = re.compile(
 
 # Stores last raw Ajio API response keys for /debug_last
 LAST_RAW_DEBUG: Dict[str, Any] = {}
-LAST_SHOT_META: Dict[str, Any] = {}
 _KEY_LAST_REMAINING: Dict[str, int] = {}  # Tracks real ScraperAPI credit delta (0-cost /account)
 
 
@@ -37,8 +36,6 @@ def _estimate_sapi_credits(params: Dict[str, Any]) -> int:
         return 5
     return 1
 _KEY_RR_IDX = 0
-_SCREENSHOT_CACHE: Dict[str, Tuple[float, bytes]] = {}
-_SCREENSHOT_TTL_SEC = 600
 
 
 def is_product_out_of_stock(sizes: List[Dict[str, Any]]) -> bool:
@@ -1053,7 +1050,7 @@ async def _fetch_via_ajio_api(
     if cookie_header:
         headers["Cookie"] = cookie_header
 
-    client_kwargs: Dict[str, Any] = {"timeout": 20.0, "follow_redirects": True}
+    client_kwargs: Dict[str, Any] = {"timeout": 9.0 if proxy_url else 15.0, "follow_redirects": True}
     if proxy_url:
         client_kwargs["proxy"] = proxy_url
 
@@ -1073,6 +1070,7 @@ async def fetch_ajio_product(
     scraperapi_key: str = "",
     proxy_url: str = "",
     scraperapi_keys: Optional[List[str]] = None,
+    proxies: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     t0 = time.time()
     key_list = _rotate_keys(list(scraperapi_keys or []) + ([scraperapi_key] if scraperapi_key else []))
@@ -1086,6 +1084,19 @@ async def fetch_ajio_product(
         )
 
     cookies = load_saved_cookies()
+
+    # 1) Try saved Proxy Pool first (0 ScraperAPI credits!)
+    proxy_pool = _rotate_proxies(list(proxies or []) + ([eff_proxy] if eff_proxy else []))
+    for px in proxy_pool[:3]:
+        res = await _fetch_via_ajio_api(sku, cookies, proxy_url=px)
+        if res and res.get("current_price", 0) > 0:
+            res["resolved_url"] = resolved_url
+            res["credits_used"] = 0
+            res["visited_url"] = f"https://www.ajio.com/api/p/{sku}"
+            res["api_key_masked"] = f"Proxy {mask_proxy_label(px)}"
+            res["fetch_method"] = "proxy_pool"
+            res["duration_sec"] = round(time.time() - t0, 1)
+            return res
 
     sapi_err = ""
     for key in key_list:
@@ -1136,128 +1147,108 @@ async def fetch_ajio_product(
     )
 
 
-async def _playwright_readonly_screenshot(url: str, scraperapi_key: str) -> Tuple[Optional[bytes], str]:
-    """Fast read-only Playwright screenshot via ScraperAPI Indian proxy with resource blocking."""
+_PROXY_RR_IDX = 0
+
+
+def normalize_proxy_url(raw: str) -> str:
+    """Normalizes ip:port:user:pass, ip:port, or http://user:pass@ip:port into standard proxy URL."""
+    s = (raw or "").strip()
+    if not s or s.startswith("#"):
+        return ""
+    if "://" in s:
+        return s
+    parts = s.split(":")
+    if len(parts) == 4:
+        ip, port, user, pwd = (p.strip() for p in parts)
+        if ip and port.isdigit():
+            return f"http://{user}:{pwd}@{ip}:{port}"
+    elif len(parts) == 2:
+        ip, port = (p.strip() for p in parts)
+        if ip and port.isdigit():
+            return f"http://{ip}:{port}"
+    return ""
+
+
+def parse_proxy_lines(raw_text: str) -> List[str]:
+    out: List[str] = []
+    seen = set()
+    for line in re.split(r"[\r\n,;]+", raw_text or ""):
+        u = normalize_proxy_url(line)
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def mask_proxy_label(proxy_url: str) -> str:
+    """Returns compact IP:PORT display label without exposing credentials."""
     try:
-        from playwright.async_api import async_playwright
-    except Exception as exc:
-        return None, f"Playwright unavailable: {exc}"
+        p = urlparse(proxy_url)
+        if p.hostname and p.port:
+            return f"{p.hostname}:{p.port}"
+        if p.hostname:
+            return p.hostname
+    except Exception:
+        pass
+    return proxy_url[:24]
 
+
+def _rotate_proxies(proxies: List[str]) -> List[str]:
+    global _PROXY_RR_IDX
+    clean = [normalize_proxy_url(p) for p in proxies]
+    clean = [p for p in clean if p]
+    if not clean:
+        return []
+    start = _PROXY_RR_IDX % len(clean)
+    _PROXY_RR_IDX = (start + 1) % len(clean)
+    return clean[start:] + clean[:start]
+
+
+async def test_single_proxy_ajio(proxy_url: str, test_sku: str = "443099865_blackcharcoal") -> Dict[str, Any]:
+    """Tests whether a proxy can fetch live Ajio product JSON without Akamai block."""
+    purl = normalize_proxy_url(proxy_url)
+    lbl = mask_proxy_label(purl)
+    if not purl:
+        return {"proxy": proxy_url, "label": lbl, "ok": False, "status": "Invalid", "ms": 0}
+    t0 = time.time()
+    url = f"https://www.ajio.com/api/p/{test_sku}"
+    headers = {
+        "User-Agent": DESKTOP_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-IN,en;q=0.9",
+        "Referer": "https://www.ajio.com/",
+    }
     try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(
-                headless=True,
-                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-            )
-            ctx_kwargs: Dict[str, Any] = {
-                "viewport": {"width": 412, "height": 915},
-                "ignore_https_errors": True,
-                "user_agent": DESKTOP_UA,
-                "locale": "en-IN",
-            }
-            if scraperapi_key:
-                ctx_kwargs["proxy"] = {
-                    "server": "http://proxy-server.scraperapi.com:8001",
-                    "username": "scraperapi.country_code=in",
-                    "password": scraperapi_key,
-                }
-            ctx = await browser.new_context(**ctx_kwargs)
-            page = await ctx.new_page()
-
-            async def _block_heavy(route):
-                if route.request.resource_type in ("media", "font", "websocket"):
-                    await route.abort()
-                elif any(ad in route.request.url.lower() for ad in ("google-analytics", "doubleclick", "facebook", "hotjar", "clarity", "gtm.js")):
-                    await route.abort()
-                else:
-                    await route.continue_()
-
-            await page.route("**/*", _block_heavy)
-            await page.goto(url, wait_until="domcontentloaded", timeout=38000)
-            await page.wait_for_timeout(1800)
-            png = await page.screenshot(type="png", full_page=False)
-            await browser.close()
-            if png and png[:8] == b"\x89PNG\r\n\x1a\n":
-                return png, ""
-            return None, "Empty screenshot"
-    except Exception as exc:
-        return None, str(exc)[:140]
-
-
-async def _scraperapi_screenshot(url: str, key: str) -> Tuple[Optional[bytes], str]:
-    try:
-        client = _get_http_client()
-        resp = await client.get(
-            "https://api.scraperapi.com",
-            params={
-                "api_key": key,
-                "url": url,
-                "country_code": "in",
-                "device_type": "mobile",
-                "premium": "true",
-                "render": "true",
-                "screenshot": "true",
-            },
-            timeout=45.0,
-        )
-        if resp.status_code == 200 and resp.content[:8] == b"\x89PNG\r\n\x1a\n":
-            return resp.content, ""
-        return None, f"ScraperAPI HTTP {resp.status_code}"
-    except Exception as exc:
-        return None, str(exc)[:120]
-
-
-async def fetch_ajio_page_screenshot(
-    url: str,
-    scraperapi_key: str = "",
-    scraperapi_keys: Optional[List[str]] = None,
-    force_refresh: bool = False,
-) -> Tuple[Optional[bytes], str]:
-    """Fast read-only PNG screenshot: 10-min instant cache + parallel race (Playwright proxy vs ScraperAPI)."""
-    now = time.time()
-    if not force_refresh and url in _SCREENSHOT_CACHE:
-        ts, cached_png = _SCREENSHOT_CACHE[url]
-        if (now - ts) < _SCREENSHOT_TTL_SEC:
-            LAST_SHOT_META.clear()
-            LAST_SHOT_META.update({"source": "Cache Hit", "credits_used": 0, "duration_sec": 0.1, "visited_url": url})
-            return cached_png, ""
-
-    key_list = _rotate_keys(list(scraperapi_keys or []) + ([scraperapi_key] if scraperapi_key else []))
-    if not key_list:
-        return None, "ScraperAPI Key set nahi hai."
-
-    key = key_list[0]
-    t_pw = asyncio.create_task(_playwright_readonly_screenshot(url, key))
-    t_api = asyncio.create_task(_scraperapi_screenshot(url, key))
-    tasks = {t_pw, t_api}
-    errors = []
-
-    try:
-        while tasks:
-            done, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for t in done:
+        async with httpx.AsyncClient(proxy=purl, timeout=9.0, follow_redirects=True) as client:
+            resp = await client.get(url, headers=headers)
+            ms = int((time.time() - t0) * 1000)
+            if resp.status_code == 200:
+                txt = resp.text or ""
+                if "access denied" in txt[:600].lower() or "errors.edgesuite.net" in txt[:600].lower():
+                    return {"proxy": purl, "label": lbl, "ok": False, "status": "Blocked (Akamai)", "ms": ms}
                 try:
-                    png, err = t.result()
-                except Exception as exc:
-                    png, err = None, str(exc)[:100]
-                if png:
-                    src_name = "Playwright Proxy" if t is t_pw else "ScraperAPI Render"
-                    cr_used = 1 if t is t_pw else 25
-                    LAST_SHOT_META.clear()
-                    LAST_SHOT_META.update({
-                        "source": src_name,
-                        "credits_used": cr_used,
-                        "duration_sec": round(time.time() - now, 1),
-                        "visited_url": url,
-                    })
-                    for rem in tasks:
-                        rem.cancel()
-                    _SCREENSHOT_CACHE[url] = (time.time(), png)
-                    return png, ""
-                if err:
-                    errors.append(err)
-    finally:
-        for rem in tasks:
-            rem.cancel()
+                    d = resp.json()
+                    if isinstance(d, dict) and (_parse_int(d.get("price")) > 0 or d.get("name")):
+                        return {"proxy": purl, "label": lbl, "ok": True, "status": f"Working ({ms/1000:.1f}s)", "ms": ms}
+                except Exception:
+                    pass
+                return {"proxy": purl, "label": lbl, "ok": False, "status": "Bad JSON", "ms": ms}
+            if resp.status_code in (403, 429):
+                return {"proxy": purl, "label": lbl, "ok": False, "status": f"Blocked ({resp.status_code})", "ms": ms}
+            if resp.status_code == 407:
+                return {"proxy": purl, "label": lbl, "ok": False, "status": "Auth Failed (407)", "ms": ms}
+            return {"proxy": purl, "label": lbl, "ok": False, "status": f"HTTP {resp.status_code}", "ms": ms}
+    except httpx.TimeoutException:
+        return {"proxy": purl, "label": lbl, "ok": False, "status": "Timeout", "ms": int((time.time() - t0) * 1000)}
+    except Exception as exc:
+        return {"proxy": purl, "label": lbl, "ok": False, "status": f"Dead ({type(exc).__name__})", "ms": int((time.time() - t0) * 1000)}
 
-    return None, " | ".join(errors) or "Screenshot failed"
+
+async def test_all_proxies_ajio(proxies: List[str], concurrency: int = 10) -> List[Dict[str, Any]]:
+    sem = asyncio.Semaphore(max(1, concurrency))
+
+    async def _run(p: str):
+        async with sem:
+            return await test_single_proxy_ajio(p)
+
+    return list(await asyncio.gather(*(_run(p) for p in proxies)))
