@@ -112,6 +112,20 @@ class BotSetting(Base):
     value = Column(Text, nullable=False)
 
 
+
+class ActivityLog(Base):
+    __tablename__ = "activity_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    event_type = Column(String(32), index=True, nullable=False)  # TRACK, AUTO_CHECK, REFRESH, SCREENSHOT, ALERT_HIT, ALERT_SAVE, BOOT, ERROR
+    status = Column(String(16), index=True, default="OK")        # OK, OOS, ALERT, ERR, INFO
+    site_url = Column(Text, default="")
+    product_title = Column(String(250), default="")
+    details = Column(Text, default="")
+    credits_used = Column(Integer, default=0)
+    created_at = Column(DateTime(timezone=True), default=utcnow, index=True)
+
+
 def _auto_migrate_columns():
     """Safely adds new columns on existing SQLite/Postgres databases without losing data."""
     try:
@@ -154,3 +168,57 @@ def set_setting(db, key: str, value: str) -> None:
     else:
         db.add(BotSetting(key=key, value=str(value).strip()))
     db.commit()
+
+
+def add_activity_log(
+    db,
+    event_type: str,
+    status: str = "OK",
+    site_url: str = "",
+    product_title: str = "",
+    details: str = "",
+    credits_used: int = 0,
+    max_rows: int = 300,
+) -> None:
+    """Persists a bot activity log entry (auto-pruned to latest max_rows)."""
+    own_session = db is None
+    sess = SessionLocal() if own_session else db
+    try:
+        sess.add(
+            ActivityLog(
+                event_type=(event_type or "INFO")[:32],
+                status=(status or "OK")[:16],
+                site_url=(site_url or "")[:400],
+                product_title=(product_title or "")[:240],
+                details=(details or "")[:400],
+                credits_used=max(0, int(credits_used or 0)),
+                created_at=utcnow(),
+            )
+        )
+        sess.commit()
+        # Lightweight prune to keep DB fast
+        total = sess.query(ActivityLog).count()
+        if total > max_rows:
+            cutoff_row = (
+                sess.query(ActivityLog.id)
+                .order_by(ActivityLog.id.desc())
+                .offset(max_rows)
+                .first()
+            )
+            if cutoff_row:
+                sess.query(ActivityLog).filter(ActivityLog.id <= cutoff_row[0]).delete()
+                sess.commit()
+    except Exception:
+        try:
+            sess.rollback()
+        except Exception:
+            pass
+    finally:
+        if own_session:
+            sess.close()
+
+
+def clear_activity_logs(db) -> int:
+    count = db.query(ActivityLog).delete()
+    db.commit()
+    return count

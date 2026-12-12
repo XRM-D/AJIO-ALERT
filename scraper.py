@@ -22,6 +22,19 @@ AJIO_URL_REGEX = re.compile(
 
 # Stores last raw Ajio API response keys for /debug_last
 LAST_RAW_DEBUG: Dict[str, Any] = {}
+LAST_SHOT_META: Dict[str, Any] = {}
+
+
+def _estimate_sapi_credits(params: Dict[str, Any]) -> int:
+    is_prem = str(params.get("premium", "")).lower() == "true"
+    is_rend = str(params.get("render", "")).lower() == "true"
+    if is_prem and is_rend:
+        return 25
+    if is_prem:
+        return 10
+    if is_rend:
+        return 5
+    return 1
 _KEY_RR_IDX = 0
 _SCREENSHOT_CACHE: Dict[str, Tuple[float, bytes]] = {}
 _SCREENSHOT_TTL_SEC = 600
@@ -856,6 +869,7 @@ async def _fetch_via_scraperapi(
     ])
 
     last_err = ""
+    credits_spent = 0
     client = _get_http_client()
     for label, params, send_hdrs in attempts:
         try:
@@ -869,6 +883,7 @@ async def _fetch_via_scraperapi(
             if resp.status_code != 200:
                 last_err = f"{label}: HTTP {resp.status_code}"
                 continue
+            credits_spent += _estimate_sapi_credits(params)
 
             text = resp.text or ""
             if "access denied" in text[:1000].lower() or "errors.edgesuite.net" in text[:1000].lower():
@@ -885,6 +900,10 @@ async def _fetch_via_scraperapi(
                     LAST_RAW_DEBUG["keys"] = list(data.keys())[:25]
                     parsed = _parse_ajio_pdp_dict(data, sku, label)
                     if parsed:
+                        parsed["credits_used"] = credits_spent
+                        parsed["visited_url"] = params.get("url", api_url)
+                        parsed["api_key_masked"] = mask_api_key(scraperapi_key)
+                        parsed["fetch_method"] = label
                         return parsed, ""
             except Exception:
                 pass
@@ -897,6 +916,10 @@ async def _fetch_via_scraperapi(
                 LAST_RAW_DEBUG["keys"] = list(pdp_dict.keys())[:25]
                 parsed = _parse_ajio_pdp_dict(pdp_dict, sku, label)
                 if parsed:
+                    parsed["credits_used"] = credits_spent
+                    parsed["visited_url"] = params.get("url", resolved_url)
+                    parsed["api_key_masked"] = mask_api_key(scraperapi_key)
+                    parsed["fetch_method"] = label
                     return parsed, ""
 
             last_err = f"{label}: parsed 0 price"
@@ -940,6 +963,7 @@ async def fetch_ajio_product(
     proxy_url: str = "",
     scraperapi_keys: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
+    t0 = time.time()
     key_list = _rotate_keys(list(scraperapi_keys or []) + ([scraperapi_key] if scraperapi_key else []))
     eff_proxy = (proxy_url or os.getenv("PROXY_URL", "")).strip()
 
@@ -957,12 +981,18 @@ async def fetch_ajio_product(
         res, err = await _fetch_via_scraperapi(sku, resolved_url, key, cookies)
         if res and res.get("current_price", 0) > 0:
             res["resolved_url"] = resolved_url
+            res["duration_sec"] = round(time.time() - t0, 1)
             return res
         sapi_err = err
 
     res = await _fetch_via_ajio_api(sku, cookies, proxy_url=eff_proxy)
     if res and res.get("current_price", 0) > 0:
         res["resolved_url"] = resolved_url
+        res["credits_used"] = 0
+        res["visited_url"] = f"https://www.ajio.com/api/p/{sku}"
+        res["api_key_masked"] = "Direct"
+        res["fetch_method"] = "ajio_direct_json"
+        res["duration_sec"] = round(time.time() - t0, 1)
         return res
 
     detail = f" ({sapi_err})" if sapi_err else ""
@@ -1053,6 +1083,8 @@ async def fetch_ajio_page_screenshot(
     if not force_refresh and url in _SCREENSHOT_CACHE:
         ts, cached_png = _SCREENSHOT_CACHE[url]
         if (now - ts) < _SCREENSHOT_TTL_SEC:
+            LAST_SHOT_META.clear()
+            LAST_SHOT_META.update({"source": "Cache Hit", "credits_used": 0, "duration_sec": 0.1, "visited_url": url})
             return cached_png, ""
 
     key_list = _rotate_keys(list(scraperapi_keys or []) + ([scraperapi_key] if scraperapi_key else []))
@@ -1074,6 +1106,15 @@ async def fetch_ajio_page_screenshot(
                 except Exception as exc:
                     png, err = None, str(exc)[:100]
                 if png:
+                    src_name = "Playwright Proxy" if t is t_pw else "ScraperAPI Render"
+                    cr_used = 1 if t is t_pw else 25
+                    LAST_SHOT_META.clear()
+                    LAST_SHOT_META.update({
+                        "source": src_name,
+                        "credits_used": cr_used,
+                        "duration_sec": round(time.time() - now, 1),
+                        "visited_url": url,
+                    })
                     for rem in tasks:
                         rem.cancel()
                     _SCREENSHOT_CACHE[url] = (time.time(), png)

@@ -27,7 +27,10 @@ from telegram.ext import (
 load_dotenv()
 
 from database import (
+    ActivityLog,
     Alert,
+    add_activity_log,
+    clear_activity_logs,
     PriceSnapshot,
     Product,
     SessionLocal,
@@ -42,6 +45,7 @@ from scraper import (
     DEFAULT_FREE_DELIVERY_MIN,
     DEFAULT_PLATFORM_FEE,
     LAST_RAW_DEBUG,
+    LAST_SHOT_META,
     _upgrade_ajio_image_hd,
     add_cookie_profile,
     calculate_final_bill,
@@ -244,9 +248,21 @@ async def _prewarm_screenshot_bg(url: str, sapi_keys: List[str]) -> None:
 
 
 # ==================== CORE SCRAPE & FORMATTERS ====================
-async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None) -> Product:
+async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None, trigger: str = "TRACK") -> Product:
     sapi_keys = _get_scraperapi_keys(db)
-    scraped = await fetch_ajio_product(url, scraperapi_keys=sapi_keys)
+    try:
+        scraped = await fetch_ajio_product(url, scraperapi_keys=sapi_keys)
+    except Exception as exc:
+        add_activity_log(
+            db,
+            event_type="ERROR",
+            status="ERR",
+            site_url=url,
+            product_title=extract_ajio_sku(url),
+            details=f"{trigger} failed: {str(exc)[:180]}",
+            credits_used=0,
+        )
+        raise
     final_url = scraped.get("resolved_url") or url
     sku = scraped.get("sku") or extract_ajio_sku(final_url)
     now = datetime.now(timezone.utc)
@@ -340,6 +356,27 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None)
 
     db.commit()
     db.refresh(prod)
+
+    is_oos = is_product_out_of_stock(sizes)
+    cr_used = int(scraped.get("credits_used") or 0)
+    visited = scraped.get("visited_url") or final_url
+    method = scraped.get("fetch_method") or scraped.get("source") or "scraperapi"
+    dur = scraped.get("duration_sec") or 0
+    key_m = scraped.get("api_key_masked") or ""
+    if is_oos:
+        det = f"🚫 OOS (0 sizes) · {method} ({dur}s)" + (f" · Key {key_m}" if key_m else "")
+    else:
+        cpn = f" · {bill['best_coupon_code']}" if bill.get("best_coupon_code") else ""
+        det = f"Live ₹{price:,} · Bill ₹{bill['final_payable']:,}{cpn} · {method} ({dur}s)" + (f" · Key {key_m}" if key_m else "")
+    add_activity_log(
+        db,
+        event_type=trigger,
+        status="OOS" if is_oos else "OK",
+        site_url=visited,
+        product_title=f"{prod.brand} — {prod.title}"[:120],
+        details=det,
+        credits_used=cr_used,
+    )
     return prod
 
 
@@ -379,8 +416,9 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
              styled_btn("🔔 Manage Alerts", callback_data="menu:alerts", style="primary")],
             [styled_btn("⚡ Check All Live", callback_data="menu:checknow", style="success"),
              styled_btn("📡 Live Status", callback_data="menu:status", style="primary")],
-            [styled_btn("⚙️ Settings (APIs & Cookies)", callback_data="menu:settings", style="success"),
+            [styled_btn("📜 Bot Logs", callback_data="menu:logs", style="success"),
              styled_btn("⏱️ Speed", callback_data="menu:speed", style="primary")],
+            [styled_btn("⚙️ Settings (APIs & Cookies)", callback_data="menu:settings", style="primary")],
             [styled_btn("📊 Export CSV", callback_data="menu:csv", style="primary"),
              styled_btn("📄 Export LaTeX", callback_data="menu:latex", style="primary")],
         ]
@@ -555,7 +593,152 @@ def _render_status_dashboard(chat_id: int) -> Tuple[str, InlineKeyboardMarkup]:
         [
             [styled_btn("⚡ Check All Live Now", callback_data="menu:checknow", style="success"),
              styled_btn("🔄 Refresh Status", callback_data="menu:status", style="primary")],
-            [styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
+            [styled_btn("📜 Bot Activity Logs", callback_data="menu:logs", style="success"),
+             styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
+        ]
+    )
+    return text, kb
+
+
+
+
+def _short_site_url(url: str) -> str:
+    if not url:
+        return "—"
+    u = re.sub(r"^https?://(www\.)?", "", url.strip())
+    return (u[:46] + "…") if len(u) > 47 else u
+
+
+def _fmt_ist_time(dt: Optional[datetime]) -> str:
+    if not dt:
+        return "—"
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    ist_dt = dt.astimezone(IST)
+    today_ist = datetime.now(IST).date()
+    if ist_dt.date() == today_ist:
+        return ist_dt.strftime("%I:%M:%S %p IST")
+    return ist_dt.strftime("%d %b %I:%M %p IST")
+
+
+def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
+    per_page = 6
+    page = max(0, int(page or 0))
+    db = SessionLocal()
+    try:
+        now_ist = datetime.now(IST)
+        start_today_utc = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        all_rows = db.query(ActivityLog).order_by(ActivityLog.id.desc()).all()
+
+        credits_today = 0
+        credits_total = 0
+        ok_cnt = 0
+        alert_cnt = 0
+        err_cnt = 0
+        for r in all_rows:
+            cr = int(r.credits_used or 0)
+            credits_total += cr
+            dt = r.created_at
+            if dt:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if dt >= start_today_utc:
+                    credits_today += cr
+            if r.status == "ERR":
+                err_cnt += 1
+            elif r.event_type in ("ALERT_HIT", "ALERT_SAVE") or r.status == "ALERT":
+                alert_cnt += 1
+            elif r.status in ("OK", "OOS"):
+                ok_cnt += 1
+
+        latest_prod = db.query(Product).order_by(Product.last_checked_at.desc()).first()
+        if latest_prod:
+            lp_sizes = json.loads(latest_prod.sizes_json or "[]")
+            lp_st = "🚫 OOS" if is_product_out_of_stock(lp_sizes) else f"🟢 ₹{latest_prod.final_payable:,}"
+            latest_line = f"{html.escape(latest_prod.brand)} ({lp_st}) · {_time_ago(latest_prod.last_checked_at)}"
+        else:
+            latest_line = "Abhi koi product check nahi hua"
+
+        if filter_mode == "check":
+            filtered = [r for r in all_rows if r.event_type in ("TRACK", "AUTO_CHECK", "REFRESH", "SCREENSHOT")]
+            mode_label = "🔄 Checks &amp; Visits"
+        elif filter_mode == "alert":
+            filtered = [r for r in all_rows if r.event_type in ("ALERT_HIT", "ALERT_SAVE") or r.status == "ALERT"]
+            mode_label = "🔔 Alerts"
+        elif filter_mode == "error":
+            filtered = [r for r in all_rows if r.status == "ERR" or r.event_type == "ERROR"]
+            mode_label = "❌ Errors"
+        else:
+            filter_mode = "all"
+            filtered = all_rows
+            mode_label = "📋 All Activity"
+
+        total_filtered = len(filtered)
+        total_pages = max(1, (total_filtered + per_page - 1) // per_page)
+        if page >= total_pages:
+            page = total_pages - 1
+        chunk = filtered[page * per_page : (page + 1) * per_page]
+
+        icon_map = {
+            "OK": "🟢",
+            "OOS": "🟠",
+            "ALERT": "🔔",
+            "ERR": "🔴",
+            "INFO": "🔵",
+        }
+
+        entry_blocks = []
+        for r in chunk:
+            ic = icon_map.get(r.status or "INFO", "🔵")
+            ts_str = _fmt_ist_time(r.created_at)
+            cr_str = f" · 💳 {r.credits_used} cr" if (r.credits_used or 0) > 0 else " · 💳 0 cr"
+            lines = [f"<b>{ic} {ts_str} · {html.escape(r.event_type)}{cr_str}</b>"]
+            if r.product_title:
+                lines.append(f"<b>📦 {html.escape(r.product_title[:65])}</b>")
+            if r.site_url:
+                lines.append(f"<b>🌐 <code>{html.escape(_short_site_url(r.site_url))}</code></b>")
+            if r.details:
+                lines.append(f"<b>↳ {html.escape(r.details[:120])}</b>")
+            entry_blocks.append("\n".join(lines))
+    finally:
+        db.close()
+
+    body = "\n\n".join(entry_blocks) if entry_blocks else "<b>Koi log entry nahi mili. Koi product link bhejein ya Check All Live dabayein!</b>"
+
+    text = (
+        f"<b>📜 BOT ACTIVITY LOGS  ·  {mode_label}</b>\n"
+        f"<blockquote><b>"
+        f"💳 Credits Today (IST): {credits_today} cr  |  Total: {credits_total} cr\n"
+        f"📦 Latest Check: {latest_line}\n"
+        f"📊 Logs: {len(all_rows)}  (✅ {ok_cnt} · 🔔 {alert_cnt} · ❌ {err_cnt})"
+        f"</b></blockquote>\n"
+        f"<blockquote>{body}</blockquote>"
+    )
+    if len(text) > 3950:
+        text = text[:3900] + "</b></blockquote>"
+
+    row_filters = [
+        styled_btn(("✓ All" if filter_mode == "all" else "📋 All"), callback_data="logs:all:0", style=("success" if filter_mode == "all" else "primary")),
+        styled_btn(("✓ Checks" if filter_mode == "check" else "🔄 Checks"), callback_data="logs:check:0", style=("success" if filter_mode == "check" else "primary")),
+        styled_btn(("✓ Alerts" if filter_mode == "alert" else "🔔 Alerts"), callback_data="logs:alert:0", style=("success" if filter_mode == "alert" else "primary")),
+        styled_btn(("✓ Errors" if filter_mode == "error" else "❌ Errors"), callback_data="logs:error:0", style=("success" if filter_mode == "error" else "primary")),
+    ]
+
+    nav_row = []
+    if page > 0:
+        nav_row.append(styled_btn("◀️ Prev", callback_data=f"logs:{filter_mode}:{page - 1}", style="primary"))
+    nav_row.append(styled_btn(f"📄 {page + 1}/{total_pages}", callback_data="logs:noop", style="primary"))
+    if page + 1 < total_pages:
+        nav_row.append(styled_btn("Next ▶️", callback_data=f"logs:{filter_mode}:{page + 1}", style="primary"))
+
+    kb = InlineKeyboardMarkup(
+        [
+            row_filters,
+            nav_row,
+            [styled_btn("🔄 Refresh Logs", callback_data=f"logs:{filter_mode}:{page}", style="success"),
+             styled_btn("🗑 Clear Logs", callback_data="logs:clear", style="danger")],
+            [styled_btn("📡 Live Status", callback_data="menu:status", style="primary"),
+             styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
         ]
     )
     return text, kb
@@ -896,6 +1079,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text, kb = _render_status_dashboard(update.effective_chat.id)
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def cmd_logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text, kb = _render_logs_viewer("all", 0)
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
@@ -1540,6 +1728,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif sub == "status":
                 text, kb = _render_status_dashboard(chat_id)
                 await q.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            elif sub == "logs":
+                text, kb = _render_logs_viewer("all", 0)
+                await q.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
             elif sub == "settings":
                 if not _is_admin(chat_id):
                     await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
@@ -1560,6 +1751,22 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif sub == "speed":
                 cur = _get_interval_minutes(db)
                 await q.message.reply_text(f"<b>⏱️ Default Auto-Check Speed\nCurrent: Every {cur} min</b>", parse_mode=ParseMode.HTML, reply_markup=speed_keyboard(cur))
+
+        elif action == "logs":
+            sub = parts[1] if len(parts) > 1 else "all"
+            if sub == "noop":
+                return
+            elif sub == "clear":
+                if not _is_admin(chat_id):
+                    await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+                    return
+                deleted = clear_activity_logs(db)
+                text, kb = _render_logs_viewer("all", 0)
+                await _edit_card(q.message, f"<b>🧹 {deleted} log(s) cleared!</b>\n\n" + text, kb)
+            else:
+                pg = int(parts[2]) if len(parts) > 2 else 0
+                text, kb = _render_logs_viewer(sub, pg)
+                await _edit_card(q.message, text, kb)
 
         elif action == "speed":
             if parts[1] == "custom":
@@ -1585,7 +1792,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif action == "refresh":
             p = db.query(Product).filter(Product.id == int(parts[1])).first()
             if p:
-                p = await upsert_and_scrape_product(db, p.url, chat_id=chat_id)
+                p = await upsert_and_scrape_product(db, p.url, chat_id=chat_id, trigger="REFRESH")
                 sel = SELECTED_COUPON.get((chat_id, p.id), "")
                 al = _get_user_alert(db, chat_id, p.id)
                 await _edit_card(q.message, format_product_card(p, db=db, selected_coupon=sel, active_alert=al), product_keyboard(p, active_alert=al))
@@ -1622,6 +1829,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 sapi_keys = _get_scraperapi_keys(db)
                 png, err = await fetch_ajio_page_screenshot(p.url, scraperapi_keys=sapi_keys)
                 if png:
+                    meta = dict(LAST_SHOT_META)
+                    add_activity_log(
+                        db,
+                        event_type="SCREENSHOT",
+                        status="OK",
+                        site_url=p.url,
+                        product_title=f"{p.brand} — {p.title}"[:120],
+                        details=f"📸 {meta.get('source', 'Capture')} ({meta.get('duration_sec', 0)}s)",
+                        credits_used=int(meta.get("credits_used") or 0),
+                    )
                     await q.message.reply_photo(
                         photo=io.BytesIO(png),
                         caption=f"<b>📸 Live Ajio Web Screenshot — {html.escape(p.brand)}</b>",
@@ -1632,6 +1849,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     except Exception:
                         pass
                 else:
+                    add_activity_log(
+                        db,
+                        event_type="SCREENSHOT",
+                        status="ERR",
+                        site_url=p.url,
+                        product_title=f"{p.brand} — {p.title}"[:120],
+                        details=f"Screenshot failed: {err[:140]}",
+                        credits_used=0,
+                    )
                     await _edit_card(wait, f"<b>❌ Screenshot error: {html.escape(err)}</b>")
 
         # --- 3-STEP NEW ALERT WIZARD ---
@@ -1670,6 +1896,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 db.add(al)
                 db.commit()
+                add_activity_log(
+                    db,
+                    event_type="ALERT_SAVE",
+                    status="ALERT",
+                    site_url=p.url,
+                    product_title=f"{p.brand} — {p.title}"[:120],
+                    details=f"Alert saved · Target {'Any' if target <= 0 else f'₹{target:,}'} · Size {sz} · Every {mins}m",
+                    credits_used=0,
+                )
                 db.refresh(al)
                 t_msg, kb = _render_single_alert_manager(al)
                 await _edit_card(q.message, "<b>✅ Alert Saved!</b>\n\n" + t_msg, kb)
@@ -1798,7 +2033,7 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
         async with sem:
             ldb = SessionLocal()
             try:
-                prod = await upsert_and_scrape_product(ldb, url)
+                prod = await upsert_and_scrape_product(ldb, url, trigger="AUTO_CHECK")
                 checked += 1
                 MONITOR_STATS["total_ok"] += 1
 
@@ -1836,6 +2071,15 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                         await context.bot.send_message(chat_id=al.chat_id, text=msg, parse_mode=ParseMode.HTML, reply_markup=product_keyboard(prod, active_alert=al))
                         al.last_triggered_at = now
                         ldb.commit()
+                        add_activity_log(
+                            ldb,
+                            event_type="ALERT_HIT",
+                            status="ALERT",
+                            site_url=prod.url,
+                            product_title=f"{prod.brand} — {prod.title}"[:120],
+                            details=f"🔔 Alert sent! Live ₹{prod.current_price:,} · Target {al.target_price or 'Any'} · Size {al.target_size or 'ALL'}",
+                            credits_used=0,
+                        )
                     except Exception as exc:
                         logger.warning("Failed sending alert to %s: %s", al.chat_id, exc)
             except Exception as exc:
@@ -1858,7 +2102,8 @@ async def post_init(app: Application) -> None:
             BotCommand("start", "Open AjioPulse Pro Dashboard"),
             BotCommand("list", "My Tracked Watchlist"),
             BotCommand("alerts", "Manage Alerts (Price, Size, Time)"),
-            BotCommand("status", "Live Monitor Health & Check Logs"),
+            BotCommand("status", "Live Monitor Health"),
+            BotCommand("logs", "Bot Activity, Sites & Credit Logs"),
             BotCommand("checknow", "Check All Tracked Products Live"),
             BotCommand("settings", "Settings (API Keys, Cookies, Fees)"),
             BotCommand("setkey", "Add ScraperAPI Key(s) to Pool"),
@@ -1879,6 +2124,8 @@ def main():
 
     init_db()
     _migrate_legacy_platform_fee()
+    db_mode = "PostgreSQL" if os.getenv("DATABASE_URL", "").startswith(("postgres://", "postgresql://")) else "SQLite"
+    add_activity_log(None, event_type="BOOT", status="INFO", details=f"Bot started ({db_mode} DB) · Smart 1-min ticker active", credits_used=0)
     start_health_server()
 
     async def _on_error(update_obj, ctx):
@@ -1895,6 +2142,7 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("logs", cmd_logs))
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CommandHandler("setkey", cmd_setkey))
     app.add_handler(CommandHandler("credits", cmd_credits))
