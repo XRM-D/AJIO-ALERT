@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ParseMode
+from telegram.constants import ChatAction, ParseMode
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -506,11 +506,7 @@ def main_menu_rich_bundle(chat_id: int) -> Tuple[str, str, InlineKeyboardMarkup]
         f"<tr><td><b>Ajio Cookies</b></td><td><b>{ck_badge}</b></td></tr>"
         f"<tr><td><b>Auto-Check Speed</b></td><td><b>Every {interval} min</b></td></tr>"
         f"</table>"
-        f"<details><summary><b>💡 Quick Start · How to Track</b></summary>"
-        f"<p><b>• Paste any Ajio App or Web link directly in chat (up to 25 links at once).</b></p>"
-        f"<p><b>• Tap 🔔 Set Alert on any product for instant price-drop or restock pings.</b></p>"
-        f"<p><b>• Add working proxies in Settings for 0-credit scraping.</b></p>"
-        f"</details>"
+        f"<p><b>👇 Paste any Ajio link in chat to track live (up to 25 links).</b></p>"
     )
 
     fb = (
@@ -534,15 +530,13 @@ def main_menu_text(chat_id: int) -> str:
 def main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [styled_btn("📋 Watchlist", callback_data="menu:list"),
-             styled_btn("🔔 Alerts", callback_data="menu:alerts")],
-            [styled_btn("⚡ Check All Live", callback_data="menu:checknow", style="primary")],
-            [styled_btn("📡 Live Status", callback_data="menu:status"),
-             styled_btn("📜 Bot Logs", callback_data="menu:logs")],
-            [styled_btn("⏱️ Speed", callback_data="menu:speed"),
-             styled_btn("⚙️ Settings", callback_data="menu:settings")],
-            [styled_btn("📊 Export CSV", callback_data="menu:csv"),
-             styled_btn("📄 Export LaTeX", callback_data="menu:latex")],
+            [styled_btn("📋 Watchlist", callback_data="menu:list", style="primary"),
+             styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
+            [styled_btn("⚡ Check All Live", callback_data="menu:checknow", style="success")],
+            [styled_btn("📡 Live Status", callback_data="menu:status", style="primary"),
+             styled_btn("📜 Bot Logs", callback_data="menu:logs", style="success")],
+            [styled_btn("⏱️ Speed", callback_data="menu:speed", style="primary"),
+             styled_btn("⚙️ Settings", callback_data="menu:settings", style="primary")],
         ]
     )
 
@@ -574,7 +568,6 @@ def settings_menu_rich_bundle() -> Tuple[str, str, InlineKeyboardMarkup]:
         f"<tr><td><b>Proxy Pool</b></td><td><b>{html.escape(px_val)}</b></td></tr>"
         f"<tr><td><b>Ajio Cookies</b></td><td><b>{html.escape(ck_val)}</b></td></tr>"
         f"<tr><td><b>Auto-Check Speed</b></td><td><b>Every {interval} min</b></td></tr>"
-        f"<tr><td><b>Checkout Fees</b></td><td><b>Delivery ₹{d_fee} (FREE ≥₹{free_min}) · Platform ₹{p_fee}</b></td></tr>"
         "</table>"
     )
     fb = (
@@ -583,8 +576,7 @@ def settings_menu_rich_bundle() -> Tuple[str, str, InlineKeyboardMarkup]:
         f"ScraperAPI: {html.escape(sapi_val)}\n"
         f"Proxy Pool: {html.escape(px_val)}\n"
         f"Cookies: {html.escape(ck_val)}\n"
-        f"Speed: Every {interval} min\n"
-        f"Fees: Delivery ₹{d_fee} (FREE ≥₹{free_min}) · Platform ₹{p_fee}"
+        f"Speed: Every {interval} min"
         f"</b></blockquote>"
     )
     return rich, fb, settings_menu_keyboard()
@@ -598,12 +590,11 @@ def settings_menu_text() -> str:
 def settings_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [styled_btn("🚀 API Keys & Credits", callback_data="cfg:api_menu", style="primary")],
-            [styled_btn("🌐 Proxy Pool", callback_data="cfg:px_menu"),
-             styled_btn("🍪 Ajio Cookies", callback_data="cfg:cookie_menu")],
-            [styled_btn("🚚 Checkout Fees", callback_data="cfg:fees"),
-             styled_btn("⏱️ Check Speed", callback_data="menu:speed")],
-            [styled_btn("⌂ Home", callback_data="menu:home")],
+            [styled_btn("🚀 API Keys & Credits", callback_data="cfg:api_menu", style="success")],
+            [styled_btn("🌐 Proxy Pool", callback_data="cfg:px_menu", style="primary"),
+             styled_btn("🍪 Ajio Cookies", callback_data="cfg:cookie_menu", style="primary")],
+            [styled_btn("⏱️ Check Speed", callback_data="menu:speed", style="primary")],
+            [styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ]
     )
 
@@ -612,7 +603,7 @@ async def _render_api_manager_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup
     keys = _get_scraperapi_keys(db)
     rows = [
         [styled_btn("＋ Add API Key(s)", callback_data="cfg:api_add", style="success"),
-         styled_btn("↻ Refresh", callback_data="cfg:api_menu")],
+         styled_btn("↻ Refresh", callback_data="cfg:api_menu", style="primary")],
     ]
     if not keys:
         rich = (
@@ -656,8 +647,8 @@ async def _render_api_manager_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup
             f"<blockquote>" + "\n".join(fb_lines) + "</blockquote>"
         )
     rows.append([
-        styled_btn("← Settings", callback_data="menu:settings"),
-        styled_btn("⌂ Home", callback_data="menu:home"),
+        styled_btn("← Settings", callback_data="menu:settings", style="primary"),
+        styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
     ])
     return rich, fb, InlineKeyboardMarkup(rows)
 
@@ -712,7 +703,7 @@ def _render_proxy_manager_bundle(db, page: int = 0) -> Tuple[str, str, InlineKey
                 f"<tr><td><b>{idx + 1}</b></td><td><b>{html.escape(lbl)}</b></td><td><b>{html.escape(st)}</b></td></tr>"
             )
             fb_lines.append(f"<b>#{idx + 1} <code>{html.escape(lbl)}</code> — {html.escape(st)}</b>")
-            del_btns.append(styled_btn(f"🗑️ #{idx + 1}", callback_data=f"cfg:px_del:{idx}"))
+            del_btns.append(styled_btn(f"🗑️ #{idx + 1}", callback_data=f"cfg:px_del:{idx}", style="danger"))
 
         for i in range(0, len(del_btns), 5):
             rows.append(del_btns[i : i + 5])
@@ -720,10 +711,10 @@ def _render_proxy_manager_bundle(db, page: int = 0) -> Tuple[str, str, InlineKey
         if total_pages > 1:
             nav = []
             if page > 0:
-                nav.append(styled_btn("◀ Prev", callback_data=f"cfg:px_pg:{page - 1}"))
-            nav.append(styled_btn(f"{page + 1} / {total_pages}", callback_data="logs:noop"))
+                nav.append(styled_btn("◀ Prev", callback_data=f"cfg:px_pg:{page - 1}", style="primary"))
+            nav.append(styled_btn(f"{page + 1} / {total_pages}", callback_data="logs:noop", style="primary"))
             if page + 1 < total_pages:
-                nav.append(styled_btn("Next ▶", callback_data=f"cfg:px_pg:{page + 1}"))
+                nav.append(styled_btn("Next ▶", callback_data=f"cfg:px_pg:{page + 1}", style="primary"))
             rows.append(nav)
 
         ctrl_row = []
@@ -746,8 +737,8 @@ def _render_proxy_manager_bundle(db, page: int = 0) -> Tuple[str, str, InlineKey
         )
 
     rows.append([
-        styled_btn("← Settings", callback_data="menu:settings"),
-        styled_btn("⌂ Home", callback_data="menu:home"),
+        styled_btn("← Settings", callback_data="menu:settings", style="primary"),
+        styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
     ])
     return rich, fb, InlineKeyboardMarkup(rows)
 
@@ -776,7 +767,7 @@ def _render_cookie_manager() -> Tuple[str, InlineKeyboardMarkup]:
                 styled_btn(
                     f"{'✓ Active' if is_act else 'Use'} #{idx + 1}",
                     callback_data=f"cfg:ck_use:{idx}",
-                    style="success" if is_act else None,
+                    style="success" if is_act else "primary",
                 ),
                 styled_btn(f"🗑️ #{idx + 1}", callback_data=f"cfg:ck_del:{idx}", style="danger"),
             ])
@@ -787,8 +778,8 @@ def _render_cookie_manager() -> Tuple[str, InlineKeyboardMarkup]:
             "<b>Send a .json file in chat anytime to save permanently in DB.</b>"
         )
     rows.append([
-        styled_btn("← Settings", callback_data="menu:settings"),
-        styled_btn("⌂ Home", callback_data="menu:home"),
+        styled_btn("← Settings", callback_data="menu:settings", style="primary"),
+        styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
     ])
     return text, InlineKeyboardMarkup(rows)
 
@@ -831,10 +822,10 @@ def _render_status_dashboard(chat_id: int) -> Tuple[str, InlineKeyboardMarkup]:
     )
     kb = InlineKeyboardMarkup(
         [
-            [styled_btn("⚡ Check All Live", callback_data="menu:checknow", style="primary"),
-             styled_btn("↻ Refresh", callback_data="menu:status")],
-            [styled_btn("📜 Bot Logs", callback_data="menu:logs"),
-             styled_btn("⌂ Home", callback_data="menu:home")],
+            [styled_btn("⚡ Check All Live", callback_data="menu:checknow", style="success"),
+             styled_btn("↻ Refresh", callback_data="menu:status", style="primary")],
+            [styled_btn("📜 Bot Logs", callback_data="menu:logs", style="success"),
+             styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ]
     )
     return text, kb
@@ -956,18 +947,18 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
         text = text[:3900] + "</b></blockquote>"
 
     row_filters = [
-        styled_btn(("✓ All" if filter_mode == "all" else "All"), callback_data="logs:all:0", style=("success" if filter_mode == "all" else None)),
-        styled_btn(("✓ Checks" if filter_mode == "check" else "Checks"), callback_data="logs:check:0", style=("success" if filter_mode == "check" else None)),
-        styled_btn(("✓ Alerts" if filter_mode == "alert" else "Alerts"), callback_data="logs:alert:0", style=("success" if filter_mode == "alert" else None)),
-        styled_btn(("✓ Errors" if filter_mode == "error" else "Errors"), callback_data="logs:error:0", style=("success" if filter_mode == "error" else None)),
+        styled_btn(("✓ All" if filter_mode == "all" else "All"), callback_data="logs:all:0", style=("success" if filter_mode == "all" else "primary")),
+        styled_btn(("✓ Checks" if filter_mode == "check" else "Checks"), callback_data="logs:check:0", style=("success" if filter_mode == "check" else "primary")),
+        styled_btn(("✓ Alerts" if filter_mode == "alert" else "Alerts"), callback_data="logs:alert:0", style=("success" if filter_mode == "alert" else "primary")),
+        styled_btn(("✓ Errors" if filter_mode == "error" else "Errors"), callback_data="logs:error:0", style=("success" if filter_mode == "error" else "primary")),
     ]
 
     nav_row = []
     if page > 0:
-        nav_row.append(styled_btn("◀ Prev", callback_data=f"logs:{filter_mode}:{page - 1}"))
-    nav_row.append(styled_btn(f"{page + 1} / {total_pages}", callback_data="logs:noop"))
+        nav_row.append(styled_btn("◀ Prev", callback_data=f"logs:{filter_mode}:{page - 1}", style="primary"))
+    nav_row.append(styled_btn(f"{page + 1} / {total_pages}", callback_data="logs:noop", style="primary"))
     if page + 1 < total_pages:
-        nav_row.append(styled_btn("Next ▶", callback_data=f"logs:{filter_mode}:{page + 1}"))
+        nav_row.append(styled_btn("Next ▶", callback_data=f"logs:{filter_mode}:{page + 1}", style="primary"))
 
     # Build compact 1-tap clipboard snapshot (strictly <= 250 chars for Telegram CopyTextButton limit)
     _cp_lines = [f"AjioPulse Logs | Today: {credits_today}cr"]
@@ -983,10 +974,10 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
             row_filters,
             nav_row,
             [styled_btn("↻ Refresh", callback_data=f"logs:{filter_mode}:{page}", style="primary"),
-             styled_btn("📋 Copy Logs", copy_text=_copy_payload),
+             styled_btn("📋 Copy", copy_text=_copy_payload, style="success"),
              styled_btn("🗑️ Clear", callback_data="logs:clear", style="danger")],
-            [styled_btn("📡 Live Status", callback_data="menu:status"),
-             styled_btn("⌂ Home", callback_data="menu:home")],
+            [styled_btn("📡 Live Status", callback_data="menu:status", style="primary"),
+             styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ]
     )
     return text, kb
@@ -1118,7 +1109,7 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
     sizes = json.loads(p.sizes_json or "[]")
     colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
     is_oos = is_product_out_of_stock(sizes)
-    col_row = [styled_btn(f"🎨 Colours ({len(colors)}) · Switch / Track All", callback_data=f"colors:{p.id}")] if len(colors) > 1 else []
+    col_row = [styled_btn(f"🎨 Colours ({len(colors)}) · Switch / Track All", callback_data=f"colors:{p.id}", style="primary")] if len(colors) > 1 else []
     if is_oos:
         al_btn = (
             styled_btn(f"✅ Alert Active ({active_alert.check_interval_min or 5}m) · Edit", callback_data=f"al_mg:{active_alert.id}", style="success")
@@ -1130,30 +1121,30 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
             rows.append(col_row)
         rows.extend([
             [styled_btn("↻ Refresh Live", callback_data=f"refresh:{p.id}", style="primary"),
-             styled_btn("🛒 View on Ajio", url=p.url)],
+             styled_btn("🛒 View on Ajio", url=p.url, style="primary")],
             [styled_btn("🗑️ Untrack", callback_data=f"untrack:{p.id}", style="danger"),
-             styled_btn("⌂ Home", callback_data="menu:home")],
+             styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ])
         return InlineKeyboardMarkup(rows)
 
     al_btn = (
-        styled_btn(f"✅ Alert Active ({active_alert.check_interval_min or 5}m) · Edit", callback_data=f"al_mg:{active_alert.id}")
+        styled_btn(f"✅ Alert Active ({active_alert.check_interval_min or 5}m) · Edit", callback_data=f"al_mg:{active_alert.id}", style="success")
         if active_alert
         else styled_btn("🔔 Set Alert", callback_data=f"al_start:{p.id}", style="primary")
     )
     rows = [
         [styled_btn("🛒 Buy on Ajio", url=p.url, style="success")],
     ]
-    rows.append([styled_btn("🎟️ Change Coupon", callback_data=f"bill:{p.id}")])
+    rows.append([styled_btn("🎟️ Change Coupon", callback_data=f"bill:{p.id}", style="primary")])
     rows.append([
         al_btn,
-        styled_btn("↻ Refresh", callback_data=f"refresh:{p.id}"),
+        styled_btn("↻ Refresh", callback_data=f"refresh:{p.id}", style="primary"),
     ])
     if col_row:
         rows.append(col_row)
     rows.append([
         styled_btn("🗑️ Untrack", callback_data=f"untrack:{p.id}", style="danger"),
-        styled_btn("⌂ Home", callback_data="menu:home"),
+        styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
     ])
     return InlineKeyboardMarkup(rows)
 
@@ -1164,7 +1155,7 @@ def _render_color_picker(p: Product) -> Tuple[str, InlineKeyboardMarkup]:
     if not colors:
         return (
             "<b>🎨 No other colours available for this product.</b>",
-            InlineKeyboardMarkup([[styled_btn("← Back to Product", callback_data=f"back_p:{p.id}")]]),
+            InlineKeyboardMarkup([[styled_btn("← Back to Product", callback_data=f"back_p:{p.id}", style="primary")]]),
         )
     rows = []
     btns = []
@@ -1173,15 +1164,15 @@ def _render_color_picker(p: Product) -> Tuple[str, InlineKeyboardMarkup]:
         is_sel = (str(c.get("sku") or "").lower() == (p.sku or "").lower())
         lbl = f"✓ {cname}" if is_sel else cname
         btns.append(
-            styled_btn(lbl, callback_data=f"pick_col:{p.id}:{idx}", style=("success" if is_sel else None))
+            styled_btn(lbl, callback_data=f"pick_col:{p.id}:{idx}", style=("success" if is_sel else "primary"))
         )
     for i in range(0, len(btns), 2):
         rows.append(btns[i : i + 2])
     if len(colors) > 1:
         rows.append([styled_btn(f"⚡ Track All {len(colors)} Colours", callback_data=f"track_all_col:{p.id}", style="primary")])
     rows.append([
-        styled_btn("← Product", callback_data=f"back_p:{p.id}"),
-        styled_btn("⌂ Home", callback_data="menu:home"),
+        styled_btn("← Product", callback_data=f"back_p:{p.id}", style="primary"),
+        styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
     ])
     text = (
         f"<b>🎨 COLOURS  ·  {len(colors)} AVAILABLE</b>\n"
@@ -1504,20 +1495,84 @@ def _track_ui_msg(chat_id: int, msg_id: Optional[int]) -> None:
 
 
 async def _cleanup_ui_msgs(bot, chat_id: int, keep_msg_id: Optional[int] = None) -> None:
-    """Deletes previous bot UI messages so the chat stays spotless like a native app (never deletes alert notifications)."""
+    """Concurrently deletes previous bot UI messages (zero sequential lag, never deletes alert notifications)."""
     ids = list(LAST_UI_MSGS.get(chat_id) or [])
     if not ids:
         return
-    remaining = []
-    for mid in ids:
-        if keep_msg_id and mid == keep_msg_id:
-            remaining.append(mid)
-            continue
+    to_delete = [mid for mid in ids if not (keep_msg_id and mid == keep_msg_id)]
+    LAST_UI_MSGS[chat_id] = [keep_msg_id] if (keep_msg_id and keep_msg_id in ids) else []
+    if not to_delete:
+        return
+
+    async def _del_one(mid: int):
         try:
             await bot.delete_message(chat_id=chat_id, message_id=mid)
         except Exception:
             pass
-    LAST_UI_MSGS[chat_id] = remaining
+
+    await asyncio.gather(*(_del_one(m) for m in to_delete), return_exceptions=True)
+
+
+def _cleanup_ui_bg(bot, chat_id: int, keep_msg_id: Optional[int] = None) -> None:
+    """Fire-and-forget background cleanup so the user sees the new screen instantly."""
+    try:
+        asyncio.create_task(_cleanup_ui_msgs(bot, chat_id, keep_msg_id=keep_msg_id))
+    except Exception:
+        pass
+
+
+async def _navigate_rich(
+    bot,
+    chat_id: int,
+    msg,
+    rich_html: str,
+    fallback_html: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> None:
+    """Instant in-place screen navigation (~3x faster than delete+send) with background cleanup of stale photos/cards."""
+    if msg is not None and not getattr(msg, "photo", None):
+        _track_ui_msg(chat_id, msg.message_id)
+        _cleanup_ui_bg(bot, chat_id, keep_msg_id=msg.message_id)
+        await _edit_rich_html(msg, rich_html, fallback_html, reply_markup)
+        return
+    await _send_rich_html(bot, chat_id, rich_html, fallback_html, reply_markup=reply_markup)
+
+
+async def _run_with_spinner(bot, chat_id: int, msg, frames: List[str], coro):
+    """Runs an async coroutine while showing Telegram Typing indicator + smooth animated progress bar frames."""
+    stop_evt = asyncio.Event()
+
+    async def _animate():
+        try:
+            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        except Exception:
+            pass
+        idx = 1
+        while not stop_evt.is_set():
+            try:
+                await asyncio.wait_for(stop_evt.wait(), timeout=0.65)
+                break
+            except asyncio.TimeoutError:
+                pass
+            if stop_evt.is_set() or msg is None:
+                break
+            frame_txt = frames[idx % len(frames)]
+            idx += 1
+            try:
+                await msg.edit_text(frame_txt, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+
+    anim_task = asyncio.create_task(_animate())
+    try:
+        return await coro
+    finally:
+        stop_evt.set()
+        anim_task.cancel()
+        try:
+            await anim_task
+        except BaseException:
+            pass
 
 
 async def _send_ui_text(
@@ -1528,7 +1583,7 @@ async def _send_ui_text(
     clean_prev: bool = True,
 ) -> Optional[int]:
     if clean_prev:
-        await _cleanup_ui_msgs(bot, chat_id)
+        _cleanup_ui_bg(bot, chat_id)
     msg = await bot.send_message(
         chat_id=chat_id,
         text=text,
@@ -1550,7 +1605,7 @@ async def _send_rich_html(
 ) -> Optional[int]:
     """Sends a native Telegram Bot API 10.1+ Rich Message (real bordered <table>) with automatic HTML fallback."""
     if clean_prev:
-        await _cleanup_ui_msgs(bot, chat_id)
+        _cleanup_ui_bg(bot, chat_id)
     if TELEGRAM_BOT_TOKEN and rich_html:
         try:
             payload: Dict[str, Any] = {
@@ -1563,7 +1618,7 @@ async def _send_rich_html(
             resp = await client.post(
                 f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendRichMessage",
                 json=payload,
-                timeout=12.0,
+                timeout=4.5,
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -1606,7 +1661,7 @@ async def _edit_rich_html(
             resp = await client.post(
                 f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText",
                 json=payload,
-                timeout=12.0,
+                timeout=4.5,
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -1639,14 +1694,14 @@ async def _edit_card(msg, text: str, reply_markup: Optional[InlineKeyboardMarkup
 
 def speed_keyboard(current_min: int) -> InlineKeyboardMarkup:
     opts = [(5, "5 min"), (15, "15 min"), (30, "30 min"), (60, "60 min")]
-    row1 = [styled_btn(f"{'✓ ' if m == current_min else ''}{lbl}", callback_data=f"speed:{m}", style="success" if m == current_min else None) for m, lbl in opts[:2]]
-    row2 = [styled_btn(f"{'✓ ' if m == current_min else ''}{lbl}", callback_data=f"speed:{m}", style="success" if m == current_min else None) for m, lbl in opts[2:]]
+    row1 = [styled_btn(f"{'✓ ' if m == current_min else ''}{lbl}", callback_data=f"speed:{m}", style="success" if m == current_min else "primary") for m, lbl in opts[:2]]
+    row2 = [styled_btn(f"{'✓ ' if m == current_min else ''}{lbl}", callback_data=f"speed:{m}", style="success" if m == current_min else "primary") for m, lbl in opts[2:]]
     return InlineKeyboardMarkup([
         row1,
         row2,
         [styled_btn("✏️ Custom Interval", callback_data="speed:custom", style="primary")],
-        [styled_btn("← Settings", callback_data="menu:settings"),
-         styled_btn("⌂ Home", callback_data="menu:home")],
+        [styled_btn("← Settings", callback_data="menu:settings", style="primary"),
+         styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
     ])
 
 
@@ -1754,9 +1809,9 @@ def alert_notification_keyboard(p: Product, al: Alert, coupon_code: str = "") ->
     ]
     rows.extend([
         [styled_btn("⏸ Pause Alert", callback_data=f"al_pause:{al.id}", style="danger"),
-         styled_btn("⚙️ Edit Alert", callback_data=f"al_mg:{al.id}")],
-        [styled_btn("📜 Logs", callback_data="menu:logs"),
-         styled_btn("⌂ Home", callback_data="menu:home")],
+         styled_btn("⚙️ Edit Alert", callback_data=f"al_mg:{al.id}", style="primary")],
+        [styled_btn("📜 Logs", callback_data="menu:logs", style="primary"),
+         styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
     ])
     return InlineKeyboardMarkup(rows)
 
@@ -1787,13 +1842,13 @@ def _render_single_alert_manager_bundle(a: Alert) -> Tuple[str, str, InlineKeybo
     )
     kb = InlineKeyboardMarkup(
         [
-            [styled_btn("💰 Edit Price", callback_data=f"al_mg_p:{a.id}"),
-             styled_btn("👟 Edit Size", callback_data=f"al_mg_s:{a.id}")],
-            [styled_btn("⏱️ Edit Interval", callback_data=f"al_mg_t:{a.id}")],
+            [styled_btn("💰 Edit Price", callback_data=f"al_mg_p:{a.id}", style="primary"),
+             styled_btn("👟 Edit Size", callback_data=f"al_mg_s:{a.id}", style="primary")],
+            [styled_btn("⏱️ Edit Interval", callback_data=f"al_mg_t:{a.id}", style="primary")],
             [styled_btn("⏸ Pause" if a.is_active else "▶ Resume", callback_data=f"al_tog:{a.id}", style="danger" if a.is_active else "success"),
              styled_btn("🗑️ Delete", callback_data=f"del_al:{a.id}", style="danger")],
-            [styled_btn("← Alerts", callback_data="menu:alerts"),
-             styled_btn("⌂ Home", callback_data="menu:home")],
+            [styled_btn("← Alerts", callback_data="menu:alerts", style="primary"),
+             styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ]
     )
     return rich, fb, kb
@@ -1930,7 +1985,7 @@ async def _send_watchlist(chat_id: int, reply_fn, bot=None):
             await reply_fn(
                 "<b>No products tracked yet. Paste any Ajio link in chat to start tracking.</b>",
                 parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[styled_btn("⌂ Home", callback_data="menu:home")]]),
+                reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Home", callback_data="menu:home", style="primary")]]),
             )
             return
         buttons = []
@@ -1958,10 +2013,10 @@ async def _send_watchlist(chat_id: int, reply_fn, bot=None):
             t_rows.append(
                 f"<tr><td><b>{idx}</b></td><td><b>{html.escape(p.brand + col_s)}</b></td><td><b>{p_cell}</b></td><td><b>{al_cell}</b></td></tr>"
             )
-            buttons.append([styled_btn(btn_lbl, callback_data=f"open:{p.id}")])
+            buttons.append([styled_btn(btn_lbl, callback_data=f"open:{p.id}", style="primary")])
         buttons.append([
             styled_btn("⚡ Check All Live", callback_data="menu:checknow", style="primary"),
-            styled_btn("⌂ Home", callback_data="menu:home"),
+            styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
         ])
         kb = InlineKeyboardMarkup(buttons[:16])
         fb_html = "\n".join(lines)
@@ -1982,7 +2037,7 @@ async def _send_alerts(chat_id: int, reply_fn, bot=None):
             await reply_fn(
                 "<b>No alerts set yet. Open any product and tap 🔔 Set Alert.</b>",
                 parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[styled_btn("⌂ Home", callback_data="menu:home")]]),
+                reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Home", callback_data="menu:home", style="primary")]]),
             )
             return
         buttons = []
@@ -1998,8 +2053,8 @@ async def _send_alerts(chat_id: int, reply_fn, bot=None):
             t_rows.append(
                 f"<tr><td><b>{idx}</b></td><td><b>{html.escape(p.brand if p else f'#{a.product_id}')}</b></td><td><b>{html.escape(rule)}</b></td><td><b>{dot}</b></td></tr>"
             )
-            buttons.append([styled_btn(f"⚙️ {idx}. {pname[:24]} ({mins}m)", callback_data=f"al_mg:{a.id}")])
-        buttons.append([styled_btn("⌂ Home", callback_data="menu:home")])
+            buttons.append([styled_btn(f"⚙️ {idx}. {pname[:24]} ({mins}m)", callback_data=f"al_mg:{a.id}", style="primary")])
+        buttons.append([styled_btn("🏠 Home", callback_data="menu:home", style="primary")])
         kb = InlineKeyboardMarkup(buttons[:16])
         fb_html = "\n".join(lines)
         rich_html = f"<p><b>🔔 ALERTS CENTER  ·  {len(alerts)} ALERT(S)</b></p><table>{''.join(t_rows)}</table>"
@@ -2382,7 +2437,7 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
                 styled_btn(
                     f"{'✓ ' if is_active else ''}{code} · ₹{fp:,}",
                     callback_data=f"apply_c:{p.id}:{code[:20]}",
-                    style="success" if is_active else None,
+                    style="success" if is_active else "primary",
                 )
             )
         elif not ev["eligible"]:
@@ -2391,6 +2446,7 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
                 styled_btn(
                     f"🔒 {code} (Min ₹{ev['min_purchase']:,})",
                     callback_data=f"apply_c:{p.id}:{code[:20]}",
+                    style="danger",
                 )
             )
 
@@ -2416,11 +2472,11 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
         styled_btn(
             f"{'✓ ' if no_c_active else ''}No Coupon · ₹{no_c_bill['final_payable']:,}",
             callback_data=f"apply_c:{p.id}:__NONE__",
-            style="success" if no_c_active else None,
+            style="success" if no_c_active else "primary",
         )
     ])
     rows.append([
-        styled_btn("← Product", callback_data=f"back_p:{p.id}"),
+        styled_btn("← Product", callback_data=f"back_p:{p.id}", style="primary"),
         styled_btn("🛒 Buy on Ajio", url=p.url, style="success"),
     ])
     return msg, InlineKeyboardMarkup(rows)
@@ -2450,10 +2506,23 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
 
             if sub == "api_menu":
-                await _cleanup_ui_msgs(context.bot, chat_id)
-                wait = await context.bot.send_message(chat_id, "<b>🧪 Checking live credits across all API keys...</b>", parse_mode=ParseMode.HTML)
-                _track_ui_msg(chat_id, wait.message_id)
-                rich_h, fb_h, kb = await _render_api_manager_bundle(db)
+                frames = [
+                    "<b>🚀 ▰▱▱▱▱ Connecting to ScraperAPI...</b>",
+                    "<b>🚀 ▰▰▰▱▱ Checking live key balances...</b>",
+                    "<b>🚀 ▰▰▰▰▱ Building Credit Pool table...</b>",
+                ]
+                if not getattr(q.message, "photo", None):
+                    wait = q.message
+                    try:
+                        await wait.edit_text(frames[0], parse_mode=ParseMode.HTML)
+                    except Exception:
+                        pass
+                    _cleanup_ui_bg(context.bot, chat_id, keep_msg_id=wait.message_id)
+                else:
+                    _cleanup_ui_bg(context.bot, chat_id)
+                    wait = await context.bot.send_message(chat_id, frames[0], parse_mode=ParseMode.HTML)
+                    _track_ui_msg(chat_id, wait.message_id)
+                rich_h, fb_h, kb = await _run_with_spinner(context.bot, chat_id, wait, frames, _render_api_manager_bundle(db))
                 await _edit_rich_html(wait, rich_h, fb_h, kb)
             elif sub == "api_add":
                 PENDING_INPUT[chat_id] = {"mode": "scraperapi_add"}
@@ -2474,7 +2543,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await _edit_card(q.message, "<b>🧹 All API Keys removed!</b>\n\n" + text, kb)
             elif sub == "px_menu":
                 rich_h, fb_h, kb = _render_proxy_manager_bundle(db, 0)
-                await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
+                await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
             elif sub == "px_pg":
                 pg = int(parts[2]) if len(parts) > 2 else 0
                 rich_h, fb_h, kb = _render_proxy_manager_bundle(db, pg)
@@ -2492,11 +2561,19 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if not pxs:
                     await q.message.reply_text("<b>🌐 Pehle koi proxy add karein!</b>", parse_mode=ParseMode.HTML)
                 else:
-                    wait = await q.message.reply_text(
-                        f"<b>🧪 {len(pxs)} proxy(s) Ajio live API pe test ho rahi hain (5–15 sec)...</b>",
-                        parse_mode=ParseMode.HTML,
-                    )
-                    results = await test_all_proxies_ajio(pxs, concurrency=10)
+                    _px_frames = [
+                        f"<b>🧪 ▰▱▱▱▱ Testing {len(pxs)} proxies on Ajio...</b>",
+                        f"<b>🧪 ▰▰▱▱▱ Checking response speed &amp; blocks...</b>",
+                        f"<b>🧪 ▰▰▰▱▱ Filtering working IPs...</b>",
+                        f"<b>🧪 ▰▰▰▰▱ Compiling Proxy Health report...</b>",
+                    ]
+                    wait = q.message if not getattr(q.message, "photo", None) else await q.message.reply_text(_px_frames[0], parse_mode=ParseMode.HTML)
+                    if wait is q.message:
+                        try:
+                            await wait.edit_text(_px_frames[0], parse_mode=ParseMode.HTML)
+                        except Exception:
+                            pass
+                    results = await _run_with_spinner(context.bot, chat_id, wait, _px_frames, test_all_proxies_ajio(pxs, concurrency=10))
                     for r in results:
                         LAST_PROXY_RESULTS[r["proxy"]] = r
                     work = sum(1 for r in results if r["ok"])
@@ -2561,19 +2638,19 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sub = parts[1] if len(parts) > 1 else "home"
             if sub == "home":
                 rich_h, fb_h, kb = main_menu_rich_bundle(chat_id)
-                await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
+                await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
             elif sub == "status":
                 rich_h, fb_h, kb = _render_status_rich_bundle(chat_id)
-                await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
+                await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
             elif sub == "logs":
                 rich_h, fb_h, kb = _render_logs_rich_bundle("all", 0)
-                await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
+                await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
             elif sub == "settings":
                 if not _is_admin(chat_id):
                     await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
                     return
                 rich_h, fb_h, kb = settings_menu_rich_bundle()
-                await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
+                await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
             elif sub == "list":
                 await _send_watchlist(chat_id, q.message.reply_text, bot=context.bot)
             elif sub == "alerts":
@@ -2583,9 +2660,28 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif sub == "latex":
                 await _send_latex_export(chat_id, context.bot)
             elif sub == "checknow":
-                wait = await q.message.reply_text("<b>⏳ Checking all tracked Ajio products live...</b>", parse_mode=ParseMode.HTML)
-                cnt = await run_scheduled_checks(context, force_all=True)
-                await _edit_card(wait, f"<b>✅ Done! {cnt} product(s) refreshed live.</b>", InlineKeyboardMarkup([[styled_btn("📡 View Status", callback_data="menu:status", style="primary")]]))
+                _ck_frames = [
+                    "<b>⚡ ▰▱▱▱▱ Connecting to Ajio live...</b>",
+                    "<b>⚡ ▰▰▱▱▱ Scraping prices &amp; sizes...</b>",
+                    "<b>⚡ ▰▰▰▱▱ Checking coupons &amp; alerts...</b>",
+                    "<b>⚡ ▰▰▰▰▱ Finalizing results...</b>",
+                ]
+                wait = q.message if not getattr(q.message, "photo", None) else await q.message.reply_text(_ck_frames[0], parse_mode=ParseMode.HTML)
+                if wait is q.message:
+                    try:
+                        await wait.edit_text(_ck_frames[0], parse_mode=ParseMode.HTML)
+                    except Exception:
+                        pass
+                cnt = await _run_with_spinner(context.bot, chat_id, wait, _ck_frames, run_scheduled_checks(context, force_all=True))
+                await _edit_card(
+                    wait,
+                    f"<b>✅ Done! {cnt} product(s) refreshed live.</b>",
+                    InlineKeyboardMarkup([
+                        [styled_btn("📡 Live Status", callback_data="menu:status", style="primary"),
+                         styled_btn("📜 Bot Logs", callback_data="menu:logs", style="success")],
+                        [styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
+                    ]),
+                )
             elif sub == "speed":
                 cur = _get_interval_minutes(db)
                 await _send_ui_text(context.bot, chat_id, f"<b>⏱️ Default Auto-Check Speed\nCurrent: Every {cur} min</b>", reply_markup=speed_keyboard(cur))
@@ -2630,7 +2726,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif action == "refresh":
             p = db.query(Product).filter(Product.id == int(parts[1])).first()
             if p:
-                p = await upsert_and_scrape_product(db, p.url, chat_id=chat_id, trigger="REFRESH")
+                _rf_frames = [
+                    "<b>↻ ▰▱▱▱▱ Refreshing live from Ajio...</b>",
+                    "<b>↻ ▰▰▰▱▱ Checking latest price &amp; stock...</b>",
+                    "<b>↻ ▰▰▰▰▱ Updating Order Bill...</b>",
+                ]
+                p = await _run_with_spinner(context.bot, chat_id, q.message if not getattr(q.message, "photo", None) else None, _rf_frames, upsert_and_scrape_product(db, p.url, chat_id=chat_id, trigger="REFRESH"))
                 sel = SELECTED_COUPON.get((chat_id, p.id), "")
                 al = _get_user_alert(db, chat_id, p.id)
                 _rc = json.loads(p.coupons_json or "[]")
@@ -2795,7 +2896,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             al = db.query(Alert).filter(Alert.id == aid, Alert.chat_id == chat_id).first()
             if al:
                 rich_h, fb_h, kb = _render_single_alert_manager_bundle(al)
-                await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
+                await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
             else:
                 await q.message.reply_text("<b>⚠️ Alert delete ho chuka hai ya nahi mila.</b>", parse_mode=ParseMode.HTML)
 
@@ -3118,8 +3219,6 @@ async def post_init(app: Application) -> None:
             BotCommand("proxies", "Manage & Test Proxy Pool"),
             BotCommand("setinterval", "Set Default Auto-Check Speed"),
             BotCommand("setfees", "Set Delivery & Platform Fees"),
-            BotCommand("export_csv", "Export Watchlist as CSV"),
-            BotCommand("export_latex", "Export Watchlist as LaTeX"),
             BotCommand("debug_last", "Inspect Last Live Fetch Debug"),
         ]
     )
