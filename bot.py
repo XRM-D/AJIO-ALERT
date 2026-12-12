@@ -356,6 +356,7 @@ def format_product_card(p: Product) -> str:
 
     deliv_txt = f"<b>{html.escape(bill['delivery_reason'])}</b> ✅" if "FREE" in bill["delivery_reason"] else html.escape(bill["delivery_reason"])
     hike_line = "\n⚠️ <b>PRE-SALE PRICE HIKE DETECTED!</b>" if p.pre_sale_hike else ""
+    plat_line = f"🧾 <b>Platform Fee:</b> ₹{bill['platform_fee']}\n" if bill["platform_fee"] > 0 else ""
     checked_ist = datetime.now(IST).strftime("%I:%M %p IST")
 
     return (
@@ -366,7 +367,7 @@ def format_product_card(p: Product) -> str:
         f"📊 <b>Low:</b> ₹{p.all_time_low:,}  ·  <b>High:</b> ₹{p.all_time_high:,}  ·  <b>Avg:</b> ₹{p.avg_price:,}\n"
         f"{coupon_line}\n"
         f"🚚 <b>Delivery:</b> {deliv_txt}\n"
-        (f"🧾 <b>Platform Fee:</b> ₹{bill['platform_fee']}\n" if bill['platform_fee'] > 0 else "")
+        f"{plat_line}"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"💳 <b>FINAL PAYABLE: ₹{bill['final_payable']:,}</b>"
         f"{all_user_line}"
@@ -796,6 +797,97 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(buttons[:14]))
 
 
+
+def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
+    coupons = json.loads(p.coupons_json or "[]")
+    delivery_cfg, free_min_cfg, platform_cfg = _get_fee_config(db)
+    eff_deliv = p.delivery_fee if p.delivery_fee else delivery_cfg
+    eff_plat = p.platform_fee if p.platform_fee else platform_cfg
+    bill = calculate_final_bill(
+        p.current_price, coupons, eff_deliv, free_min_cfg, eff_plat, selected_coupon=selected_coupon
+    )
+    evs = bill["evaluated_coupons"]
+    active_code = bill["best_coupon_code"].upper()
+
+    elig_lines, locked_lines = [], []
+    coupon_btns = []
+    for ev in sorted(evs, key=lambda x: (not x["eligible"], x["is_free_deliv"], -x["savings"])):
+        code = ev["code"]
+        esc_code = html.escape(code)
+        desc = html.escape(ev["description"][:85])
+        if ev["is_free_deliv"] and ev["eligible"]:
+            elig_lines.append(f"• <code>{esc_code}</code> — <b>FREE Delivery</b> <i>({desc})</i>")
+        elif ev["eligible"] and ev["savings"] > 0:
+            fp = max(0, p.current_price - ev["savings"]) + bill["delivery_fee"] + bill["platform_fee"]
+            badge = "✨ New Acc" if ev["is_new_user"] else "👤 All Users"
+            is_active = (code.upper() == active_code)
+            mark = "✅ " if is_active else "• "
+            elig_lines.append(f"{mark}<code>{esc_code}</code> ({badge}) → <b>-₹{ev['savings']:,}</b> · Final <b>₹{fp:,}</b>\n  <i>{desc}</i>")
+            coupon_btns.append(
+                styled_btn(
+                    f"{'✅ ' if is_active else '🎟️ '}{code} (-₹{ev['savings']:,})",
+                    callback_data=f"apply_c:{p.id}:{code[:24]}",
+                    style="success" if is_active else "primary",
+                )
+            )
+        elif not ev["eligible"]:
+            locked_lines.append(f"• <code>{esc_code}</code> — 🔒 Min ₹{ev['min_purchase']:,} <i>({desc})</i>")
+            coupon_btns.append(
+                styled_btn(
+                    f"🔒 {code} (Min ₹{ev['min_purchase']:,})",
+                    callback_data=f"apply_c:{p.id}:{code[:24]}",
+                    style="danger",
+                )
+            )
+        else:
+            elig_lines.append(f"• <code>{esc_code}</code> — <i>{desc}</i>")
+
+    coupon_sections = ""
+    if elig_lines:
+        coupon_sections += f"\n<blockquote><b>✅ AVAILABLE COUPONS ({len(elig_lines)})</b>\n" + "\n".join(elig_lines[:6]) + "</blockquote>"
+    if locked_lines:
+        coupon_sections += f"\n<blockquote expandable><b>🔒 NEED HIGHER CART ({len(locked_lines)})</b>\n" + "\n".join(locked_lines[:6]) + "</blockquote>"
+    if not coupon_sections:
+        coupon_sections = "\n<blockquote><b>🎟️ COUPONS:</b> Is product par koi active coupon nahi hai.</blockquote>"
+
+    deliv_note = f"₹0 ({html.escape(bill['delivery_reason'])} ✅)" if "FREE" in bill["delivery_reason"] else html.escape(bill["delivery_reason"])
+    plat_bill_line = f"• Platform Fee: <b>+ ₹{bill['platform_fee']}</b>\n" if bill["platform_fee"] > 0 else ""
+    note_line = f"\n⚠️ <i>{html.escape(bill['coupon_note'])}</i>" if bill["coupon_note"] else ""
+    applied_lbl = f"<code>{html.escape(bill['best_coupon_code'])}</code>" if bill["best_coupon_code"] else "None"
+
+    msg = (
+        f"🧾 <b>FINAL CHECKOUT BILL</b>\n"
+        f"<b>{html.escape(p.brand)} — {html.escape(p.title)}</b>\n"
+        f"<blockquote>"
+        f"• MRP: <s>₹{p.mrp:,}</s>\n"
+        f"• Ajio Price: <b>₹{bill['selling_price']:,}</b>\n"
+        f"• Applied Coupon ({applied_lbl}): <b>- ₹{bill['best_coupon_savings']:,}</b>\n"
+        f"• Delivery: <b>{deliv_note}</b>\n"
+        f"{plat_bill_line}"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"💳 <b>FINAL PAYABLE: ₹{bill['final_payable']:,}</b>"
+        f"{note_line}"
+        f"</blockquote>"
+        f"{coupon_sections}\n"
+        f"<i>👇 Neeche kisi bhi coupon par tap karke switch karein:</i>"
+    )
+
+    rows = []
+    for i in range(0, len(coupon_btns[:8]), 2):
+        rows.append(coupon_btns[i : i + 2])
+    if coupons:
+        no_c_active = (selected_coupon == "__NONE__")
+        rows.append([
+            styled_btn(
+                f"{'✅ ' if no_c_active else '🚫 '}Without Coupon (₹{p.current_price:,})",
+                callback_data=f"apply_c:{p.id}:__NONE__",
+                style="success" if no_c_active else "primary",
+            )
+        ])
+    rows.append([styled_btn("🛒 Buy on Ajio", url=p.url, style="success")])
+    return msg, InlineKeyboardMarkup(rows)
+
+
 # ==================== CALLBACK HANDLER ====================
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -892,57 +984,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             p = db.query(Product).filter(Product.id == int(parts[1])).first()
             if not p:
                 return
-            coupons = json.loads(p.coupons_json or "[]")
-            delivery_cfg, free_min_cfg, platform_cfg = _get_fee_config(db)
-            bill = calculate_final_bill(p.current_price, coupons, delivery_cfg, free_min_cfg, platform_cfg)
-            evs = bill["evaluated_coupons"]
-
-            elig_lines, locked_lines = [], []
-            for ev in sorted(evs, key=lambda x: (not x["eligible"], x["is_free_deliv"], -x["savings"])):
-                code = html.escape(ev["code"])
-                desc = html.escape(ev["description"][:85])
-                if ev["is_free_deliv"] and ev["eligible"]:
-                    elig_lines.append(f"• <code>{code}</code> — <b>FREE Delivery</b> <i>({desc})</i>")
-                elif ev["eligible"] and ev["savings"] > 0:
-                    fp = max(0, p.current_price - ev["savings"]) + bill["delivery_fee"] + bill["platform_fee"]
-                    badge = "✨ New Acc" if ev["is_new_user"] else "👤 All Users"
-                    elig_lines.append(f"• <code>{code}</code> ({badge}) → <b>-₹{ev['savings']:,}</b> · Final <b>₹{fp:,}</b>\n  <i>{desc}</i>")
-                elif not ev["eligible"]:
-                    locked_lines.append(f"• <code>{code}</code> — 🔒 Min ₹{ev['min_purchase']:,} <i>({desc})</i>")
-                else:
-                    elig_lines.append(f"• <code>{code}</code> — <i>{desc}</i>")
-
-            coupon_sections = ""
-            if elig_lines:
-                coupon_sections += f"\n<blockquote><b>✅ APPLICABLE COUPONS ({len(elig_lines)})</b>\n" + "\n".join(elig_lines[:6]) + "</blockquote>"
-            if locked_lines:
-                coupon_sections += f"\n<blockquote expandable><b>🔒 NEED HIGHER CART ({len(locked_lines)})</b>\n" + "\n".join(locked_lines[:6]) + "</blockquote>"
-            if not coupon_sections:
-                coupon_sections = "\n<blockquote><b>🎟️ COUPONS:</b> No active coupon listed on Ajio</blockquote>"
-
-            deliv_note = f"₹0 ({html.escape(bill['delivery_reason'])} ✅)" if "FREE" in bill["delivery_reason"] else html.escape(bill["delivery_reason"])
-            all_u = (
-                f"\n👤 <b>All-User Final:</b> ₹{bill['best_all_user_payable']:,} (via <code>{html.escape(bill['best_all_user_code'])}</code>)"
-                if bill["best_is_new_user"] and bill["best_all_user_code"]
-                else ""
-            )
-            msg = (
-                f"🧾 <b>FINAL CHECKOUT BILL</b>\n"
-                f"<b>{html.escape(p.brand)} — {html.escape(p.title)}</b>\n"
-                f"<blockquote>"
-                f"• MRP: <s>₹{p.mrp:,}</s>\n"
-                f"• Ajio Price: <b>₹{bill['selling_price']:,}</b>\n"
-                f"• Best Coupon (<code>{html.escape(bill['best_coupon_code'] or 'None')}</code>): <b>- ₹{bill['best_coupon_savings']:,}</b>\n"
-                f"• Delivery: <b>{deliv_note}</b>\n"
-                (f"• Platform Fee: <b>+ ₹{bill['platform_fee']}</b>\n" if bill['platform_fee'] > 0 else "")
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"💳 <b>FINAL PAYABLE: ₹{bill['final_payable']:,}</b>"
-                f"{all_u}"
-                f"</blockquote>"
-                f"{coupon_sections}"
-            )
-            kb = InlineKeyboardMarkup([[styled_btn("🛒 Buy on Ajio", url=p.url, style="success")]])
+            msg, kb = _render_bill_card_and_kb(p, db, selected_coupon="")
             await q.message.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+        elif action == "apply_c":
+            pid = int(parts[1])
+            code = parts[2] if len(parts) > 2 else ""
+            p = db.query(Product).filter(Product.id == pid).first()
+            if not p:
+                return
+            msg, kb = _render_bill_card_and_kb(p, db, selected_coupon=code)
+            try:
+                await q.message.edit_text(msg, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception as edit_exc:
+                if "not modified" not in str(edit_exc).lower():
+                    raise
 
         elif action == "graph":
             pid, days = int(parts[1]), int(parts[2])

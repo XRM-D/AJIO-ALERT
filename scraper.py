@@ -293,6 +293,7 @@ def calculate_final_bill(
     delivery_fee_cfg: int = DEFAULT_DELIVERY_FEE,
     free_delivery_min: int = DEFAULT_FREE_DELIVERY_MIN,
     platform_fee_cfg: int = DEFAULT_PLATFORM_FEE,
+    selected_coupon: str = "",
 ) -> Dict[str, Any]:
     """
     Calculates exact Ajio final checkout bill using live scraped coupons:
@@ -316,9 +317,27 @@ def calculate_final_bill(
     discount_coupons = [ev for ev in evaluated if not ev["is_free_deliv"] and ev["eligible"] and ev["savings"] > 0]
     discount_coupons.sort(key=lambda x: x["savings"], reverse=True)
 
-    best_ev = discount_coupons[0] if discount_coupons else None
     all_user_evs = [ev for ev in discount_coupons if not ev["is_new_user"]]
     best_all_user_ev = all_user_evs[0] if all_user_evs else None
+
+    coupon_note = ""
+    sel = (selected_coupon or "").strip()
+    if sel == "__NONE__":
+        best_ev = None
+        coupon_note = "Bina coupon ke base price dikhaya ja raha hai."
+    elif sel:
+        matched = next((ev for ev in evaluated if ev["code"].upper() == sel.upper()), None)
+        if matched and matched["eligible"] and not matched["is_free_deliv"]:
+            best_ev = matched
+        elif matched and not matched["eligible"]:
+            need = max(0, matched["min_purchase"] - selling_price)
+            best_ev = discount_coupons[0] if discount_coupons else None
+            fb = f" → Auto-switched to {best_ev['code']}" if best_ev else ""
+            coupon_note = f"🔒 {matched['code']} nahi laga (Min ₹{matched['min_purchase']:,} chahiye, ₹{need:,} aur add karein){fb}"
+        else:
+            best_ev = discount_coupons[0] if discount_coupons else None
+    else:
+        best_ev = discount_coupons[0] if discount_coupons else None
 
     best_code = best_ev["code"] if best_ev else ""
     best_savings = best_ev["savings"] if best_ev else 0
@@ -364,6 +383,7 @@ def calculate_final_bill(
         "free_delivery_min": free_deliv_threshold,
         "platform_fee": platform_fee,
         "final_payable": final_payable,
+        "coupon_note": coupon_note,
         "evaluated_coupons": evaluated,
     }
 
@@ -565,11 +585,14 @@ async def _fetch_via_scraperapi(
     if cookie_header:
         base_headers["Cookie"] = cookie_header
 
-    attempts = [
+    attempts = []
+    if cookie_header:
+        attempts.append(("scraperapi_in_account_json", {"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "desktop", "keep_headers": "true"}, True))
+    attempts.extend([
         ("scraperapi_in_json", {"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "desktop"}, False),
-        ("scraperapi_in_premium_json", {"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "desktop", "premium": "true", "keep_headers": "true"}, True),
+        ("scraperapi_in_premium_json", {"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "desktop", "premium": "true", "keep_headers": "true"}, bool(cookie_header)),
         ("scraperapi_in_premium_html", {"api_key": scraperapi_key, "url": resolved_url, "country_code": "in", "device_type": "desktop", "premium": "true"}, False),
-    ]
+    ])
 
     last_err = ""
     async with httpx.AsyncClient(timeout=65.0, follow_redirects=True) as client:
