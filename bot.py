@@ -6,10 +6,11 @@ import io
 import json
 import logging
 import os
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Dict, Optional
+from typing import Dict, Optional, Set
 
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -25,6 +26,7 @@ from telegram.ext import (
 
 load_dotenv()
 
+from ajio_auth import ACTIVE_SESSIONS, AjioLoginSession
 from chart_gen import generate_price_chart_png
 from database import (
     Alert,
@@ -41,6 +43,7 @@ from scraper import (
     DEFAULT_FREE_DELIVERY_MIN,
     DEFAULT_PLATFORM_FEE,
     calculate_final_bill,
+    clear_cookies,
     extract_ajio_sku,
     extract_all_ajio_urls,
     fetch_ajio_product,
@@ -54,12 +57,12 @@ logger = logging.getLogger("ajiopulse-bot")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_TELEGRAM_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0") or "0")
 DEFAULT_CHECK_INTERVAL_MINUTES = int(os.getenv("CHECK_INTERVAL_MINUTES", "5"))
-RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "730"))  # 2 Years
+RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "730"))
 
-# Pending custom price-alert input state: {chat_id: product_id}
+# Interactive chat states
 PENDING_PRICE_INPUT: Dict[int, int] = {}
+PENDING_LOGIN_PHONE: Set[int] = set()
 
-# Detect whether installed python-telegram-bot natively exposes `style` (v22.6+ / Bot API 9.4+)
 _BTN_HAS_NATIVE_STYLE = "style" in inspect.signature(InlineKeyboardButton.__init__).parameters
 
 
@@ -69,13 +72,6 @@ def styled_btn(
     url: Optional[str] = None,
     style: Optional[str] = None,
 ) -> InlineKeyboardButton:
-    """
-    Creates a Telegram Bot API 9.4+ colored InlineKeyboardButton:
-      - style="primary" -> Blue
-      - style="success" -> Green
-      - style="danger"  -> Red
-    Works on both PTB v22.6+ (native `style` arg) and older PTB versions (`api_kwargs`).
-    """
     kwargs = {"text": text}
     if callback_data is not None:
         kwargs["callback_data"] = callback_data
@@ -89,7 +85,11 @@ def styled_btn(
     return InlineKeyboardButton(**kwargs)
 
 
-# ==================== HEALTH SERVER (FOR RENDER FREE TIER NON-SLEEP) ====================
+def _is_admin(chat_id: int) -> bool:
+    return ADMIN_TELEGRAM_ID == 0 or chat_id == ADMIN_TELEGRAM_ID
+
+
+# ==================== HEALTH SERVER (RENDER FREE TIER NON-SLEEP) ====================
 class _HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -109,7 +109,6 @@ def start_health_server():
     logger.info("Health server listening on port %s", port)
 
 
-# ==================== DYNAMIC SCHEDULER HELPER ====================
 def reschedule_monitor_job(app: Application, minutes: int) -> None:
     if not app.job_queue:
         return
@@ -139,8 +138,9 @@ def _get_interval_minutes(db) -> int:
 
 # ==================== CORE SCRAPE & FORMATTERS ====================
 async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None) -> Product:
-    sku = extract_ajio_sku(url)
     scraped = await fetch_ajio_product(url)
+    final_url = scraped.get("resolved_url") or url
+    sku = scraped.get("sku") or extract_ajio_sku(final_url)
     now = datetime.now(timezone.utc)
 
     delivery_cfg, free_min_cfg, platform_cfg = _get_fee_config(db)
@@ -161,7 +161,7 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None)
     if not prod:
         prod = Product(
             sku=sku,
-            url=url,
+            url=final_url,
             brand=scraped.get("brand", "Ajio"),
             title=scraped.get("title", f"Ajio {sku}"),
             image_url=scraped.get("image_url", ""),
@@ -199,6 +199,7 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None)
     low_p = min(prices)
     high_p = max(prices)
 
+    prod.url = final_url
     prod.brand = scraped.get("brand") or prod.brand
     prod.title = scraped.get("title") or prod.title
     prod.image_url = scraped.get("image_url") or prod.image_url
@@ -243,7 +244,7 @@ def main_menu_text(chat_id: int) -> str:
         db.close()
 
     cookies_count = len(load_saved_cookies())
-    cookie_badge = f"🟢 Active ({cookies_count})" if cookies_count > 0 else "🔴 Not Uploaded"
+    cookie_badge = f"🟢 Logged In ({cookies_count} cookies)" if cookies_count > 0 else "🔴 Not Logged In"
 
     return (
         "🔥 <b>❰ AJIOPULSE PRO BOT ❱</b>\n"
@@ -251,14 +252,14 @@ def main_menu_text(chat_id: int) -> str:
         f"📦 <b>Tracked Products:</b> {watch_count}\n"
         f"🔔 <b>Active Alerts:</b> {alert_count}\n"
         f"⏱️ <b>Auto-Check Speed:</b> Every <b>{interval} min</b>\n"
-        f"🔐 <b>Ajio Login Session:</b> {cookie_badge}\n"
+        f"🔐 <b>Ajio Account:</b> {cookie_badge}\n"
         f"🚚 <b>Fee Rules:</b> Delivery ₹{d_fee} (Free ₹{free_min}+) | Platform ₹{p_fee}"
         f"</blockquote>\n"
         "<blockquote expandable>"
         "<b>💡 QUICK GUIDE</b>\n"
-        "• Paste 1 Ajio link ya ek saath <b>25 links bulk mein</b> bhejein!\n"
-        "• 2 Year (730D) tak price history &amp; PNG graph milega.\n"
-        "• Apna <code>ajio_cookies.json</code> file chat mein bhejein for live coupons.\n"
+        "• Pehle <b>🔐 Ajio Account Login (OTP)</b> dabakar apna mobile number + OTP se login karein.\n"
+        "• Phir koi bhi Ajio link (ya ek saath <b>25 links bulk mein</b>) paste kar dein!\n"
+        "• 2 Year (730D) price graph, coupons, delivery &amp; platform fee breakdown sab milega.\n"
         "• Fees change karein: <code>/setfees 99 799 19</code>"
         "</blockquote>"
     )
@@ -267,10 +268,11 @@ def main_menu_text(chat_id: int) -> str:
 def main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
+            [styled_btn("🔐 Ajio Account Login (OTP)", callback_data="menu:login", style="success")],
             [styled_btn("📋 My Watchlist", callback_data="menu:list", style="primary"),
              styled_btn("🔔 Active Alerts", callback_data="menu:alerts", style="primary")],
             [styled_btn("⚡ Check All Prices Now", callback_data="menu:checknow", style="success")],
-            [styled_btn("⏱️ Check Speed (2m / 5m / 15m)", callback_data="menu:speed", style="primary")],
+            [styled_btn("⏱️ Check Speed (1m–60m)", callback_data="menu:speed", style="primary")],
             [styled_btn("📊 Export CSV", callback_data="menu:csv", style="primary"),
              styled_btn("📄 Export LaTeX", callback_data="menu:latex", style="primary")],
         ]
@@ -350,11 +352,51 @@ def speed_keyboard(current_min: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([row1, row2, [styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")]])
 
 
-# ==================== COMMAND HANDLERS ====================
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# ==================== LOGIN COMMANDS ====================
+async def _prompt_ajio_login(chat_id: int, reply_fn):
+    if not _is_admin(chat_id):
+        await reply_fn("⛔ Sirf Admin apna Ajio account login kar sakta hai.")
+        return
+    old = ACTIVE_SESSIONS.pop(chat_id, None)
+    if old:
+        await old.close()
+    PENDING_LOGIN_PHONE.add(chat_id)
+    await reply_fn(
+        "🔐 <b>❰ AJIO ACCOUNT OTP LOGIN ❱</b>\n"
+        "<blockquote>Apna <b>10-digit Ajio mobile number</b> bhejein (e.g. <code>9876543210</code>).\n"
+        "Bot Ajio par OTP bhejega, phir aap OTP reply kar dena!</blockquote>\n"
+        "<i>(Cancel karne ke liye /cancel_login bhejein)</i>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel Login", callback_data="login:cancel", style="danger")]]),
+    )
+
+
+async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _prompt_ajio_login(update.effective_chat.id, update.message.reply_text)
+
+
+async def cmd_cancel_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    PENDING_LOGIN_PHONE.discard(chat_id)
+    sess = ACTIVE_SESSIONS.pop(chat_id, None)
+    if sess:
+        await sess.close()
+    await update.message.reply_text("❌ Ajio login cancelled.", reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")]]))
+
+
+async def cmd_logout_ajio(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not _is_admin(chat_id):
+        await update.message.reply_text("⛔ Admin only command.")
+        return
+    clear_cookies()
+    await update.message.reply_text("🔓 Saved Ajio cookies clear kar di gayi hain.", reply_markup=InlineKeyboardMarkup([[styled_btn("🔐 Login Again", callback_data="menu:login", style="success")]]))
+
+
+# ==================== STANDARD COMMANDS ====================
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        main_menu_text(chat_id),
+        main_menu_text(update.effective_chat.id),
         parse_mode=ParseMode.HTML,
         reply_markup=main_menu_keyboard(),
     )
@@ -363,10 +405,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_setinterval(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args or []
     if len(args) != 1 or not args[0].isdigit():
-        await update.message.reply_text(
-            "Usage: <code>/setinterval &lt;minutes&gt;</code> (1 se 1440 min tak, e.g. <code>/setinterval 5</code>)",
-            parse_mode=ParseMode.HTML,
-        )
+        await update.message.reply_text("Usage: <code>/setinterval &lt;minutes&gt;</code> (e.g. <code>/setinterval 5</code>)", parse_mode=ParseMode.HTML)
         return
     mins = max(1, min(1440, int(args[0])))
     db = SessionLocal()
@@ -375,22 +414,18 @@ async def cmd_setinterval(update: Update, context: ContextTypes.DEFAULT_TYPE):
     finally:
         db.close()
     reschedule_monitor_job(context.application, mins)
-    warn = "\n⚠️ Note: 5 min se kam interval par zyada products hone se Ajio temporary rate-limit kar sakta hai." if mins < 5 else ""
-    await update.message.reply_text(f"✅ Auto-check interval updated to every <b>{mins} minute(s)</b>!{warn}", parse_mode=ParseMode.HTML)
+    await update.message.reply_text(f"✅ Auto-check interval updated to every <b>{mins} minute(s)</b>!", parse_mode=ParseMode.HTML)
 
 
 async def cmd_setfees(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args or []
     if len(args) != 3:
-        await update.message.reply_text(
-            "Usage: <code>/setfees &lt;delivery_fee&gt; &lt;free_delivery_min&gt; &lt;platform_fee&gt;</code>\nExample: <code>/setfees 99 799 19</code>",
-            parse_mode=ParseMode.HTML,
-        )
+        await update.message.reply_text("Usage: <code>/setfees 99 799 19</code>", parse_mode=ParseMode.HTML)
         return
     try:
         d_fee, free_min, p_fee = int(args[0]), int(args[1]), int(args[2])
     except ValueError:
-        await update.message.reply_text("Teeno values numbers hone chahiye. Example: /setfees 99 799 19")
+        await update.message.reply_text("Teeno values numbers hone chahiye.")
         return
     db = SessionLocal()
     try:
@@ -407,10 +442,7 @@ async def _send_watchlist(chat_id: int, reply_fn):
     try:
         watches = db.query(UserWatch).filter(UserWatch.chat_id == chat_id).all()
         if not watches:
-            await reply_fn(
-                "Abhi koi product tracked nahi hai. Koi bhi Ajio link paste karein!",
-                reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")]]),
-            )
+            await reply_fn("Abhi koi product tracked nahi hai. Koi bhi Ajio link paste karein!", reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")]]))
             return
         buttons = []
         lines = ["<b>📋 ❰ YOUR TRACKED AJIO WATCHLIST ❱</b>\n"]
@@ -418,10 +450,7 @@ async def _send_watchlist(chat_id: int, reply_fn):
             p = w.product
             if not p:
                 continue
-            lines.append(
-                f"{idx}. <b>{html.escape(p.brand)}</b> — {html.escape(p.title[:40])}\n"
-                f"   Now: ₹{p.current_price:,} | Final Bill: <b>₹{p.final_payable:,}</b> | ATL: ₹{p.all_time_low:,}"
-            )
+            lines.append(f"{idx}. <b>{html.escape(p.brand)}</b> — {html.escape(p.title[:40])}\n   Now: ₹{p.current_price:,} | Final Bill: <b>₹{p.final_payable:,}</b> | ATL: ₹{p.all_time_low:,}")
             buttons.append([styled_btn(f"🔍 {p.brand} · ₹{p.current_price:,}", callback_data=f"open:{p.id}", style="primary")])
         buttons.append([styled_btn("🏠 Main Menu", callback_data="menu:home", style="success")])
         await reply_fn("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(buttons[:16]))
@@ -434,10 +463,7 @@ async def _send_alerts(chat_id: int, reply_fn):
     try:
         alerts = db.query(Alert).filter(Alert.chat_id == chat_id, Alert.is_active == True).all()
         if not alerts:
-            await reply_fn(
-                "Koi active alert nahi hai. Kisi product par 'Set Price Alert' dabakar banayein.",
-                reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")]]),
-            )
+            await reply_fn("Koi active alert nahi hai.", reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")]]))
             return
         buttons = []
         lines = ["<b>🔔 ❰ ACTIVE PRICE &amp; SIZE ALERTS ❱</b>\n"]
@@ -497,10 +523,7 @@ async def _send_latex_export(chat_id: int, bot):
                 continue
             sizes = [s["size"] for s in json.loads(p.sizes_json or "[]") if s.get("in_stock")]
             rows.append(
-                f"{_tex_escape(p.brand)} & {_tex_escape(p.title[:35])} & "
-                f"Rs.{p.current_price} & Rs.{p.all_time_low} & "
-                f"{_tex_escape(p.best_coupon_code or '-')} & Rs.{p.final_payable} & "
-                f"{_tex_escape(', '.join(sizes[:5]) or 'N/A')} \\\\"
+                f"{_tex_escape(p.brand)} & {_tex_escape(p.title[:35])} & Rs.{p.current_price} & Rs.{p.all_time_low} & {_tex_escape(p.best_coupon_code or '-')} & Rs.{p.final_payable} & {_tex_escape(', '.join(sizes[:5]) or 'N/A')} \\\\"
             )
         tex = (
             r"\documentclass[10pt,a4paper,landscape]{article}" "\n"
@@ -552,7 +575,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
     if not doc or not (doc.file_name or "").endswith(".json"):
         return
-    if ADMIN_TELEGRAM_ID and update.effective_chat.id != ADMIN_TELEGRAM_ID:
+    if not _is_admin(update.effective_chat.id):
         await update.message.reply_text("⛔ Sirf Admin apna ajio_cookies.json upload kar sakta hai.")
         return
     tg_file = await doc.get_file()
@@ -575,6 +598,48 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     text = (update.message.text or "").strip()
 
+    # 1) Interactive In-Bot Ajio Login Step 1: Mobile Number
+    if chat_id in PENDING_LOGIN_PHONE:
+        digits = re.sub(r"\D", "", text)
+        if len(digits) == 12 and digits.startswith("91"):
+            digits = digits[2:]
+        if len(digits) != 10:
+            await update.message.reply_text("❌ Valid 10-digit Indian mobile number bhejein (e.g. `9876543210`) ya /cancel_login karein.")
+            return
+
+        PENDING_LOGIN_PHONE.discard(chat_id)
+        wait_msg = await update.message.reply_text(f"⏳ Ajio open karke <b>+91 {digits}</b> par OTP bheja ja raha hai...", parse_mode=ParseMode.HTML)
+
+        session = AjioLoginSession(chat_id)
+        ACTIVE_SESSIONS[chat_id] = session
+        ok, msg, shot = await session.start_and_send_otp(digits)
+        if not ok:
+            ACTIVE_SESSIONS.pop(chat_id, None)
+        await wait_msg.edit_text(msg, parse_mode=ParseMode.HTML)
+        if shot:
+            await update.message.reply_photo(photo=io.BytesIO(shot), caption="📸 Ajio Live Screen")
+        return
+
+    # 2) Interactive In-Bot Ajio Login Step 2: OTP Verification
+    if chat_id in ACTIVE_SESSIONS and ACTIVE_SESSIONS[chat_id].step == "waiting_otp":
+        otp = re.sub(r"\D", "", text)
+        if not (4 <= len(otp) <= 8):
+            await update.message.reply_text("❌ Valid 4 ya 6 digit OTP bhejein (ya /cancel_login karein).")
+            return
+
+        wait_msg = await update.message.reply_text("⏳ OTP verify karke Ajio session cookies save ki ja rahi hain...")
+        session = ACTIVE_SESSIONS.pop(chat_id)
+        ok, msg, shot = await session.verify_otp_and_save(otp)
+        await wait_msg.edit_text(
+            msg,
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Main Menu", callback_data="menu:home", style="success")]]),
+        )
+        if shot:
+            await update.message.reply_photo(photo=io.BytesIO(shot), caption="📸 Post-Login Ajio Screen")
+        return
+
+    # 3) Custom Target Price Input
     if chat_id in PENDING_PRICE_INPUT and text.isdigit():
         pid = PENDING_PRICE_INPUT.pop(chat_id)
         target = int(text)
@@ -593,6 +658,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             db.close()
         return
 
+    # 4) Single or Bulk Ajio URL Tracking
     urls = extract_all_ajio_urls(text)
     if not urls:
         await update.message.reply_text(
@@ -632,8 +698,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append(f"• <b>{html.escape(p.brand)}</b> — {html.escape(p.title[:35])} | Bill: <b>₹{p.final_payable:,}</b>")
         buttons.append([styled_btn(f"🔍 Manage {p.brand} (₹{p.current_price:,})", callback_data=f"open:{p.id}", style="primary")])
     if failed:
-        lines.append(f"\n⚠️ <b>Failed ({len(failed)}):</b> {html.escape(failed[0][1][:140])}")
-    buttons.append([styled_btn("🏠 Main Menu", callback_data="menu:home", style="success")])
+        lines.append(f"\n⚠️ <b>Failed ({len(failed)}):</b> {html.escape(failed[0][1][:160])}")
+        buttons.append([styled_btn("🔐 Ajio Account Login (OTP)", callback_data="menu:login", style="success")])
+    buttons.append([styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")])
 
     await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(buttons[:14]))
 
@@ -648,10 +715,19 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     db = SessionLocal()
     try:
-        if action == "menu":
+        if action == "login" and parts[1] == "cancel":
+            PENDING_LOGIN_PHONE.discard(chat_id)
+            sess = ACTIVE_SESSIONS.pop(chat_id, None)
+            if sess:
+                await sess.close()
+            await q.message.reply_text("❌ Ajio login cancelled.", reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")]]))
+
+        elif action == "menu":
             sub = parts[1]
             if sub == "home":
                 await q.message.reply_text(main_menu_text(chat_id), parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard())
+            elif sub == "login":
+                await _prompt_ajio_login(chat_id, q.message.reply_text)
             elif sub == "list":
                 await _send_watchlist(chat_id, q.message.reply_text)
             elif sub == "alerts":
@@ -667,8 +743,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif sub == "speed":
                 cur = _get_interval_minutes(db)
                 await q.message.reply_text(
-                    f"⏱️ <b>Auto-Check Speed Control</b>\nCurrent interval: <b>Every {cur} minute(s)</b>\n"
-                    "<blockquote>Select how frequently the bot checks Ajio prices &amp; stock (or run <code>/setinterval 3</code>):</blockquote>",
+                    f"⏱️ <b>Auto-Check Speed Control</b>\nCurrent interval: <b>Every {cur} minute(s)</b>",
                     parse_mode=ParseMode.HTML,
                     reply_markup=speed_keyboard(cur),
                 )
@@ -677,9 +752,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             mins = max(1, int(parts[1]))
             set_setting(db, "check_interval_minutes", str(mins))
             reschedule_monitor_job(context.application, mins)
-            warn = "\n⚠️ <i>Tip: 5 min se kam speed par zyada links hone se Ajio rate-limit kar sakta hai.</i>" if mins < 5 else ""
             await q.message.edit_text(
-                f"✅ <b>Check Speed Updated: Every {mins} min!</b>{warn}",
+                f"✅ <b>Check Speed Updated: Every {mins} min!</b>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=speed_keyboard(mins),
             )
@@ -705,11 +779,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             coupons = json.loads(p.coupons_json or "[]")
             delivery_cfg, free_min_cfg, platform_cfg = _get_fee_config(db)
             bill = calculate_final_bill(p.current_price, coupons, delivery_cfg, free_min_cfg, platform_cfg)
-            c_list = "\n".join(
-                f"• <code>{html.escape(c['code'])}</code>: {html.escape(c['description'][:90])}"
-                for c in coupons[:5]
-            ) or "• Koi active coupon detect nahi hua."
-
+            c_list = "\n".join(f"• <code>{html.escape(c['code'])}</code>: {html.escape(c['description'][:90])}" for c in coupons[:5]) or "• Koi active coupon detect nahi hua."
             deliv_note = f"₹0 (FREE ≥ ₹{free_min_cfg})" if bill["delivery_fee"] == 0 else f"₹{bill['delivery_fee']} (Free on ₹{free_min_cfg}+)"
             msg = (
                 f"🧾 <b>❰ FINAL CHECKOUT BILL ❱</b>\n"
@@ -750,10 +820,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             p20 = max(1, int(round(p.current_price * 0.80)))
             kb = InlineKeyboardMarkup(
                 [
-                    [
-                        styled_btn(f"-10% (₹{p10:,})", callback_data=f"set_p:{pid}:{p10}", style="primary"),
-                        styled_btn(f"-20% (₹{p20:,})", callback_data=f"set_p:{pid}:{p20}", style="primary"),
-                    ],
+                    [styled_btn(f"-10% (₹{p10:,})", callback_data=f"set_p:{pid}:{p10}", style="primary"),
+                     styled_btn(f"-20% (₹{p20:,})", callback_data=f"set_p:{pid}:{p20}", style="primary")],
                     [styled_btn(f"🔥 All-Time Low (₹{p.all_time_low:,})", callback_data=f"set_p:{pid}:{p.all_time_low}", style="success")],
                 ]
             )
@@ -872,6 +940,9 @@ def main():
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("login", cmd_login))
+    app.add_handler(CommandHandler("cancel_login", cmd_cancel_login))
+    app.add_handler(CommandHandler("logout_ajio", cmd_logout_ajio))
     app.add_handler(CommandHandler("list", cmd_list))
     app.add_handler(CommandHandler("alerts", cmd_alerts))
     app.add_handler(CommandHandler("setfees", cmd_setfees))

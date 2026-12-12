@@ -1,32 +1,49 @@
 import json
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 import httpx
 
 COOKIES_FILE = os.getenv("AJIO_COOKIES_FILE", "ajio_cookies.json")
 QUICKCOMMERCE_API_KEY = os.getenv("QUICKCOMMERCE_API_KEY", "").strip()
 
-# Configurable Ajio checkout fee defaults (can also be updated live via /setfees in Telegram)
 DEFAULT_DELIVERY_FEE = int(os.getenv("AJIO_DELIVERY_FEE", "99"))
 DEFAULT_FREE_DELIVERY_MIN = int(os.getenv("AJIO_FREE_DELIVERY_MIN", "799"))
 DEFAULT_PLATFORM_FEE = int(os.getenv("AJIO_PLATFORM_FEE", "19"))
 
-AJIO_URL_REGEX = re.compile(r"https?://(?:www\.)?ajio\.com/[^\s<>\"']+", re.IGNORECASE)
+# Supports full ajio.com links AND mobile app share links (ajio.page.link, ajiio.in)
+AJIO_URL_REGEX = re.compile(
+    r"https?://(?:www\.)?(?:ajio\.com|ajio\.page\.link|ajiio\.in)/[^\s<>\"']+",
+    re.IGNORECASE,
+)
 
 
 def extract_all_ajio_urls(text: str) -> List[str]:
-    """Extracts unique Ajio product URLs from any single or bulk Telegram message."""
     raw = AJIO_URL_REGEX.findall(text or "")
     seen = set()
     cleaned = []
     for u in raw:
         u = u.rstrip(".,);!?")
-        if "/p/" in u or "ajio.com" in u.lower():
-            if u not in seen:
-                seen.add(u)
-                cleaned.append(u)
+        if u not in seen:
+            seen.add(u)
+            cleaned.append(u)
     return cleaned
+
+
+async def resolve_short_url(url: str) -> str:
+    """Expands mobile app short links (ajio.page.link / ajiio.in) to full ajio.com/p/... URL."""
+    if "/p/" in url and "ajio.com" in url.lower():
+        return url
+    try:
+        async with httpx.AsyncClient(
+            timeout=15.0,
+            follow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36"},
+        ) as client:
+            resp = await client.get(url)
+            return str(resp.url)
+    except Exception:
+        return url
 
 
 def extract_ajio_sku(url: str) -> str:
@@ -46,7 +63,6 @@ def load_saved_cookies() -> List[Dict[str, Any]]:
                 return data
         except Exception:
             pass
-
     if os.path.exists(COOKIES_FILE):
         try:
             with open(COOKIES_FILE, "r", encoding="utf-8") as f:
@@ -61,6 +77,14 @@ def load_saved_cookies() -> List[Dict[str, Any]]:
 def save_cookies(cookies: List[Dict[str, Any]]) -> None:
     with open(COOKIES_FILE, "w", encoding="utf-8") as f:
         json.dump(cookies, f, indent=2)
+
+
+def clear_cookies() -> None:
+    if os.path.exists(COOKIES_FILE):
+        try:
+            os.remove(COOKIES_FILE)
+        except Exception:
+            pass
 
 
 def _cookies_to_header(cookies: List[Dict[str, Any]]) -> str:
@@ -84,20 +108,17 @@ def _parse_int(val: Any) -> int:
 
 
 def _estimate_coupon_savings(selling_price: int, coupon: Dict[str, Any]) -> int:
-    """Computes coupon discount from Ajio's best_price or coupon description text."""
     bp = _parse_int(coupon.get("best_price"))
     if 0 < bp < selling_price:
         return selling_price - bp
 
     desc = str(coupon.get("description") or "")
-    # Check minimum cart requirement in description (e.g. "on Rs. 1499 and above")
     min_match = re.search(r"(?:min(?:imum)?|above|orders?\s+of)\s*(?:rs\.?|₹)?\s*([\d,]+)", desc, re.I)
     if min_match:
         min_cart = _parse_int(min_match.group(1))
         if min_cart > selling_price:
             return 0
 
-    # Check percentage off (e.g. "Extra 15% off upto Rs 500")
     pct_match = re.search(r"(\d{1,2})\s*%\s*off", desc, re.I)
     if pct_match:
         pct = int(pct_match.group(1))
@@ -109,7 +130,6 @@ def _estimate_coupon_savings(selling_price: int, coupon: Dict[str, Any]) -> int:
                 disc = min(disc, cap)
         return min(disc, selling_price)
 
-    # Check flat Rs off (e.g. "Flat Rs. 300 off")
     flat_match = re.search(r"(?:flat|save|get)\s*(?:rs\.?|₹)\s*([\d,]+)\s*off", desc, re.I)
     if flat_match:
         return min(_parse_int(flat_match.group(1)), selling_price)
@@ -124,14 +144,9 @@ def calculate_final_bill(
     free_delivery_min: int = DEFAULT_FREE_DELIVERY_MIN,
     platform_fee_cfg: int = DEFAULT_PLATFORM_FEE,
 ) -> Dict[str, Any]:
-    """
-    Calculates exact final checkout payable amount:
-      Final Payable = (Selling Price - Best Coupon Savings) + Delivery Fee + Platform/Convenience Fee
-    """
     best_code = ""
     best_savings = 0
     best_desc = ""
-
     for c in coupons or []:
         sav = _estimate_coupon_savings(selling_price, c)
         if sav > best_savings:
@@ -246,7 +261,6 @@ async def _fetch_via_ajio_api(sku: str, cookies: List[Dict[str, Any]]) -> Option
             mrp_obj = data.get("wasPriceData") or data.get("mrp") or {}
             selling_price = _parse_int(price_obj.get("value") if isinstance(price_obj, dict) else price_obj)
             mrp = _parse_int(mrp_obj.get("value") if isinstance(mrp_obj, dict) else mrp_obj) or selling_price
-
             images = data.get("images") or []
             img_url = images[0].get("url", "") if (isinstance(images, list) and images and isinstance(images[0], dict)) else ""
 
@@ -276,7 +290,12 @@ async def _fetch_via_playwright(url: str, sku: str, cookies: List[Dict[str, Any]
         async with async_playwright() as p:
             browser = await p.chromium.launch(
                 headless=True,
-                args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-blink-features=AutomationControlled"],
+                args=[
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-blink-features=AutomationControlled",
+                    "--disable-dev-shm-usage",
+                ],
             )
             context = await browser.new_context(
                 user_agent=(
@@ -285,7 +304,11 @@ async def _fetch_via_playwright(url: str, sku: str, cookies: List[Dict[str, Any]
                     "Chrome/131.0.0.0 Safari/537.36"
                 ),
                 locale="en-IN",
+                timezone_id="Asia/Kolkata",
                 viewport={"width": 1366, "height": 900},
+            )
+            await context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
             )
             if cookies:
                 safe = [
@@ -419,20 +442,21 @@ async def _fetch_via_managed_api(sku: str) -> Optional[Dict[str, Any]]:
 
 
 async def fetch_ajio_product(url: str) -> Dict[str, Any]:
-    sku = extract_ajio_sku(url)
+    resolved_url = await resolve_short_url(url)
+    sku = extract_ajio_sku(resolved_url)
     cookies = load_saved_cookies()
 
     for fetcher in (
         lambda: _fetch_via_ajio_api(sku, cookies),
-        lambda: _fetch_via_playwright(url, sku, cookies),
+        lambda: _fetch_via_playwright(resolved_url, sku, cookies),
         lambda: _fetch_via_managed_api(sku),
     ):
         res = await fetcher()
         if res and res.get("current_price", 0) > 0:
+            res["resolved_url"] = resolved_url
             return res
 
     raise RuntimeError(
-        "Ajio live fetch blocked ya SKU nahi mila. "
-        "Apna fresh ajio_cookies.json file bot ko bhejein (login_helper.py se bana kar) "
-        "ya .env mein QUICKCOMMERCE_API_KEY set karein."
+        "Ajio live fetch blocked (Akamai firewall on cloud IP). "
+        "Pehle /login se apna Ajio OTP login karein, ya Render Environment mein QUICKCOMMERCE_API_KEY add karein."
     )
