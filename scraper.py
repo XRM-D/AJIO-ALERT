@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -6,10 +7,11 @@ from urllib.parse import parse_qs, unquote, urlparse
 import httpx
 
 COOKIES_FILE = os.getenv("AJIO_COOKIES_FILE", "ajio_cookies.json")
+COOKIES_POOL_FILE = os.getenv("AJIO_COOKIES_POOL_FILE", "ajio_cookies_pool.json")
 
-DEFAULT_DELIVERY_FEE = int(os.getenv("AJIO_DELIVERY_FEE", "0"))
+DEFAULT_DELIVERY_FEE = int(os.getenv("AJIO_DELIVERY_FEE", "49"))
 DEFAULT_FREE_DELIVERY_MIN = int(os.getenv("AJIO_FREE_DELIVERY_MIN", "799"))
-DEFAULT_PLATFORM_FEE = int(os.getenv("AJIO_PLATFORM_FEE", "0"))
+DEFAULT_PLATFORM_FEE = int(os.getenv("AJIO_PLATFORM_FEE", "23"))
 
 # Supports Ajio web links AND all Ajio mobile app share links (ajioapps.onelink.me, ajio.page.link, ajiio.in)
 AJIO_URL_REGEX = re.compile(
@@ -19,12 +21,41 @@ AJIO_URL_REGEX = re.compile(
 
 # Stores last raw Ajio API response keys for /debug_last
 LAST_RAW_DEBUG: Dict[str, Any] = {}
+_KEY_RR_IDX = 0
 
 DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def mask_api_key(key: str) -> str:
+    k = (key or "").strip()
+    if len(k) >= 10:
+        return f"{k[:6]}•••{k[-4:]}"
+    return "Set" if k else "Not Set"
+
+
+def _rotate_keys(keys: List[str]) -> List[str]:
+    """Returns a round-robin rotated order of unique non-empty keys for even credit usage & automatic failover."""
+    global _KEY_RR_IDX
+    clean: List[str] = []
+    seen = set()
+    for k in keys or []:
+        kk = (k or "").strip()
+        if kk and kk not in seen:
+            seen.add(kk)
+            clean.append(kk)
+    if not clean:
+        env_k = os.getenv("SCRAPERAPI_KEY", "").strip()
+        if env_k:
+            clean.append(env_k)
+    if len(clean) <= 1:
+        return clean
+    idx = _KEY_RR_IDX % len(clean)
+    _KEY_RR_IDX += 1
+    return clean[idx:] + clean[:idx]
 
 
 def extract_all_ajio_urls(text: str) -> List[str]:
@@ -81,7 +112,9 @@ def _clean_ajio_url(url: str) -> str:
     return found or url
 
 
-async def resolve_short_url(url: str, scraperapi_key: str = "") -> str:
+async def resolve_short_url(
+    url: str, scraperapi_key: str = "", scraperapi_keys: Optional[List[str]] = None
+) -> str:
     cleaned = _clean_ajio_url(url)
     if "ajio.com" in cleaned.lower() and "/p/" in cleaned:
         return cleaned
@@ -111,8 +144,8 @@ async def resolve_short_url(url: str, scraperapi_key: str = "") -> str:
     except Exception:
         pass
 
-    eff_sapi = (scraperapi_key or os.getenv("SCRAPERAPI_KEY", "")).strip()
-    if eff_sapi:
+    key_list = _rotate_keys(list(scraperapi_keys or []) + ([scraperapi_key] if scraperapi_key else []))
+    for eff_sapi in key_list:
         try:
             async with httpx.AsyncClient(timeout=40.0, follow_redirects=True) as client:
                 resp = await client.get(
@@ -128,7 +161,7 @@ async def resolve_short_url(url: str, scraperapi_key: str = "") -> str:
                 if hit:
                     return hit
         except Exception:
-            pass
+            continue
 
     return cleaned
 
@@ -141,41 +174,118 @@ def extract_ajio_sku(url: str) -> str:
     return clean.split("/")[-1] or "unknown_sku"
 
 
-def load_saved_cookies() -> List[Dict[str, Any]]:
-    env_cookies = os.getenv("AJIO_COOKIES_JSON", "").strip()
-    if env_cookies:
+# ==================== MULTI-COOKIE PROFILE MANAGEMENT ====================
+def _save_cookie_pool(pool: Dict[str, Any]) -> None:
+    with open(COOKIES_POOL_FILE, "w", encoding="utf-8") as f:
+        json.dump(pool, f, indent=2)
+
+
+def load_cookie_pool() -> Dict[str, Any]:
+    """
+    Returns {"active": int, "profiles": [{"name": str, "cookies": list}, ...]}.
+    Automatically migrates legacy ajio_cookies.json or AJIO_COOKIES_JSON env var if pool doesn't exist yet.
+    """
+    if os.path.exists(COOKIES_POOL_FILE):
         try:
-            data = json.loads(env_cookies)
-            if isinstance(data, dict) and isinstance(data.get("cookies"), list):
-                return data["cookies"]
-            if isinstance(data, list):
-                return data
+            with open(COOKIES_POOL_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get("profiles"), list):
+                    profs = [p for p in data["profiles"] if isinstance(p, dict) and isinstance(p.get("cookies"), list)]
+                    active = int(data.get("active", 0))
+                    if profs and not (0 <= active < len(profs)):
+                        active = 0
+                    return {"active": active, "profiles": profs}
         except Exception:
             pass
+
+    # Migrate legacy single file or env var
+    legacy: List[Dict[str, Any]] = []
     if os.path.exists(COOKIES_FILE):
         try:
             with open(COOKIES_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict) and isinstance(data.get("cookies"), list):
-                    return data["cookies"]
-                if isinstance(data, list):
-                    return data
+                raw = json.load(f)
+                if isinstance(raw, dict) and isinstance(raw.get("cookies"), list):
+                    legacy = raw["cookies"]
+                elif isinstance(raw, list):
+                    legacy = raw
         except Exception:
             pass
-    return []
+    if not legacy:
+        env_c = os.getenv("AJIO_COOKIES_JSON", "").strip()
+        if env_c:
+            try:
+                raw = json.loads(env_c)
+                if isinstance(raw, dict) and isinstance(raw.get("cookies"), list):
+                    legacy = raw["cookies"]
+                elif isinstance(raw, list):
+                    legacy = raw
+            except Exception:
+                pass
+
+    if legacy:
+        pool = {"active": 0, "profiles": [{"name": "Account #1", "cookies": legacy}]}
+        _save_cookie_pool(pool)
+        return pool
+    return {"active": 0, "profiles": []}
 
 
-def save_cookies(cookies: List[Dict[str, Any]]) -> None:
-    with open(COOKIES_FILE, "w", encoding="utf-8") as f:
-        json.dump(cookies, f, indent=2)
+def add_cookie_profile(name: str, cookies: List[Dict[str, Any]]) -> Tuple[int, int]:
+    """Adds a new cookie profile to the pool and marks it active. Returns (profile_index, total_profiles)."""
+    pool = load_cookie_pool()
+    clean_name = (name or "").strip() or f"Account #{len(pool['profiles']) + 1}"
+    pool["profiles"].append({"name": clean_name[:40], "cookies": cookies})
+    pool["active"] = len(pool["profiles"]) - 1
+    _save_cookie_pool(pool)
+    return pool["active"], len(pool["profiles"])
+
+
+def set_active_cookie_profile(idx: int) -> bool:
+    pool = load_cookie_pool()
+    if 0 <= idx < len(pool["profiles"]):
+        pool["active"] = idx
+        _save_cookie_pool(pool)
+        return True
+    return False
+
+
+def remove_cookie_profile(idx: int) -> Optional[str]:
+    pool = load_cookie_pool()
+    if 0 <= idx < len(pool["profiles"]):
+        removed = pool["profiles"].pop(idx)
+        if pool["active"] >= len(pool["profiles"]):
+            pool["active"] = max(0, len(pool["profiles"]) - 1)
+        _save_cookie_pool(pool)
+        if not pool["profiles"] and os.path.exists(COOKIES_FILE):
+            try:
+                os.remove(COOKIES_FILE)
+            except Exception:
+                pass
+        return str(removed.get("name", f"Account #{idx + 1}"))
+    return None
+
+
+def load_saved_cookies() -> List[Dict[str, Any]]:
+    pool = load_cookie_pool()
+    profs = pool.get("profiles") or []
+    if not profs:
+        return []
+    idx = pool.get("active", 0)
+    if not (0 <= idx < len(profs)):
+        idx = 0
+    return profs[idx].get("cookies") or []
+
+
+def save_cookies(cookies: List[Dict[str, Any]], name: str = "") -> None:
+    add_cookie_profile(name or "", cookies)
 
 
 def clear_cookies() -> None:
-    if os.path.exists(COOKIES_FILE):
-        try:
-            os.remove(COOKIES_FILE)
-        except Exception:
-            pass
+    for path in (COOKIES_POOL_FILE, COOKIES_FILE):
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+            except Exception:
+                pass
 
 
 def _cookies_to_header(cookies: List[Dict[str, Any]]) -> str:
@@ -198,6 +308,57 @@ def _parse_int(val: Any) -> int:
         return int(round(float(digits))) if digits else 0
     except Exception:
         return 0
+
+
+def _upgrade_ajio_image_hd(url: str) -> str:
+    """Normalizes and upgrades small Ajio CDN thumbnail URLs (e.g., -78Wx98H-) to crisp HD (-473Wx593H-)."""
+    u = (url or "").strip()
+    if not u:
+        return ""
+    if u.startswith("//"):
+        u = "https:" + u
+    elif u.startswith("/"):
+        u = "https://assets.ajio.com" + u
+    u = re.sub(r"-\d{2,3}Wx\d{2,3}H-", "-473Wx593H-", u, flags=re.I)
+    return u
+
+
+def _extract_hd_image_url(data: Dict[str, Any]) -> str:
+    """Selects the highest-resolution primary product image from Ajio's PDP JSON."""
+    images = data.get("images") or []
+    if not isinstance(images, list) or not images:
+        return ""
+
+    format_priority = {
+        "superzoompdp": 1,
+        "zoom": 2,
+        "product": 3,
+        "large": 4,
+        "mobileproductlistingpage": 5,
+        "carticon": 8,
+        "thumbnail": 9,
+    }
+
+    best_url = ""
+    best_rank = (999, 999, 0)
+    for img in images:
+        if not isinstance(img, dict):
+            continue
+        raw_url = str(img.get("url") or "").strip()
+        if not raw_url:
+            continue
+        fmt = str(img.get("format") or "").strip().lower()
+        img_type = str(img.get("imageType") or "").strip().upper()
+        type_rank = 0 if img_type == "PRIMARY" else 1
+        fmt_rank = format_priority.get(fmt, 6)
+        dim_m = re.search(r"-(\d+)Wx(\d+)H-", raw_url, re.I)
+        width = int(dim_m.group(1)) if dim_m else 0
+        rank = (type_rank, fmt_rank, -width)
+        if rank < best_rank:
+            best_rank = rank
+            best_url = raw_url
+
+    return _upgrade_ajio_image_hd(best_url)
 
 
 def _is_free_delivery_coupon(code: str, desc: str) -> bool:
@@ -252,7 +413,6 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
 
     savings = 0
 
-    # 1. Explicit percentage off (e.g., "Get flat 30% off upto Rs.400", "10% Off on ADIDAS")
     pct_match = re.search(r"(\d{1,2})\s*%\s*off", desc, re.I)
     if pct_match:
         pct = int(pct_match.group(1))
@@ -264,13 +424,11 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
                 disc = min(disc, cap)
         savings = min(disc, selling_price)
 
-    # 2. Explicit flat Rs off (e.g., "Flat Rs.300 off")
     if savings == 0:
         flat_match = re.search(r"(?:flat|save|get|extra)\s*(?:rs\.?|₹)\s*([\d,]+)\s*off", desc, re.I)
         if flat_match:
             savings = min(_parse_int(flat_match.group(1)), selling_price)
 
-    # 3. Fallback to Ajio's bestPrice ONLY if it is a realistic product discount (<= 70% off)
     if savings == 0:
         bp = _parse_int(coupon.get("best_price"))
         if int(selling_price * 0.30) <= bp < selling_price:
@@ -298,13 +456,11 @@ def calculate_final_bill(
     """
     Calculates exact Ajio final checkout bill using live scraped coupons:
     - Evaluates every scraped coupon against its real min-purchase condition.
-    - Detects real Ajio FREEDEL coupon (e.g. Free delivery on Rs.499+) to waive delivery fee automatically.
-    - Never applies free-delivery promos as product price discounts.
-    - Separates best overall coupon (including New-Account coupons like NEW30) and best All-Users coupon.
+    - Waives Delivery Fee (FREE) whenever ANY coupon is applied, FREEDEL is eligible, or price >= free_delivery_min.
+    - Uses Ajio's actual ₹23 Platform Fee (or live scraped platform fee if returned by Ajio).
     """
     evaluated = [evaluate_coupon(selling_price, c) for c in (coupons or [])]
 
-    # Check if any live scraped FREEDEL coupon waives delivery
     free_deliv_coupon = ""
     free_deliv_threshold = free_delivery_min
     for ev in evaluated:
@@ -313,7 +469,6 @@ def calculate_final_bill(
             if ev["min_purchase"] > 0:
                 free_deliv_threshold = min(free_deliv_threshold, ev["min_purchase"])
 
-    # Pick best price-discount coupon
     discount_coupons = [ev for ev in evaluated if not ev["is_free_deliv"] and ev["eligible"] and ev["savings"] > 0]
     discount_coupons.sort(key=lambda x: x["savings"], reverse=True)
 
@@ -345,27 +500,30 @@ def calculate_final_bill(
 
     discounted_subtotal = max(0, selling_price - best_savings)
 
-    # Delivery: driven ONLY by live scraped FREEDEL coupon or real scraped/configured fee (zero fake assumptions)
-    if free_deliv_coupon:
+    if best_savings > 0:
+        delivery_fee = 0
+        delivery_reason = f"FREE (with {best_code})"
+    elif free_deliv_coupon:
         delivery_fee = 0
         delivery_reason = f"FREE via {free_deliv_coupon}"
-    elif delivery_fee_cfg > 0 and selling_price < free_delivery_min:
-        delivery_fee = delivery_fee_cfg
-        delivery_reason = f"₹{delivery_fee_cfg}"
-    elif delivery_fee_cfg > 0 and selling_price >= free_delivery_min:
+    elif selling_price >= free_delivery_min:
         delivery_fee = 0
         delivery_reason = "FREE"
+    elif delivery_fee_cfg > 0:
+        delivery_fee = delivery_fee_cfg
+        delivery_reason = f"₹{delivery_fee_cfg}"
     else:
         delivery_fee = 0
-        delivery_reason = "As per Ajio Bag"
+        delivery_reason = "FREE"
 
     platform_fee = max(0, platform_fee_cfg)
     final_payable = discounted_subtotal + delivery_fee + platform_fee
 
+    all_user_deliv = 0 if (best_all_user_ev or free_deliv_coupon or selling_price >= free_delivery_min) else max(0, delivery_fee_cfg)
     all_user_payable = (
-        max(0, selling_price - best_all_user_ev["savings"]) + delivery_fee + platform_fee
+        max(0, selling_price - best_all_user_ev["savings"]) + all_user_deliv + platform_fee
         if best_all_user_ev
-        else selling_price + delivery_fee + platform_fee
+        else selling_price + all_user_deliv + platform_fee
     )
 
     return {
@@ -486,9 +644,14 @@ def _extract_sizes_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 async def check_scraperapi_credits(api_key: str) -> Tuple[bool, str]:
+    info = await check_scraperapi_key_detail(api_key)
+    return info["ok"], info["summary"]
+
+
+async def check_scraperapi_key_detail(api_key: str) -> Dict[str, Any]:
     key = (api_key or "").strip()
     if not key:
-        return False, "ScraperAPI Key set nahi hai."
+        return {"key": "", "masked": "Not Set", "ok": False, "remaining": 0, "limit": 0, "used": 0, "summary": "Key set nahi hai."}
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.get("https://api.scraperapi.com/account", params={"api_key": key})
@@ -497,11 +660,40 @@ async def check_scraperapi_credits(api_key: str) -> Tuple[bool, str]:
                 used = int(d.get("requestCount", 0) or 0)
                 limit = int(d.get("requestLimit", 0) or 0)
                 rem = max(0, limit - used)
-                return True, f"{rem:,} / {limit:,} credits left (Used: {used:,})"
-            return False, f"HTTP {resp.status_code}: {resp.text[:160]}"
+                return {
+                    "key": key,
+                    "masked": mask_api_key(key),
+                    "ok": True,
+                    "remaining": rem,
+                    "limit": limit,
+                    "used": used,
+                    "summary": f"{rem:,} / {limit:,} left (Used: {used:,})",
+                }
+            return {
+                "key": key,
+                "masked": mask_api_key(key),
+                "ok": False,
+                "remaining": 0,
+                "limit": 0,
+                "used": 0,
+                "summary": f"HTTP {resp.status_code}",
+            }
     except Exception as exc:
-        return False, str(exc)
+        return {
+            "key": key,
+            "masked": mask_api_key(key),
+            "ok": False,
+            "remaining": 0,
+            "limit": 0,
+            "used": 0,
+            "summary": str(exc)[:60],
+        }
 
+
+async def check_all_scraperapi_credits(keys: List[str]) -> List[Dict[str, Any]]:
+    if not keys:
+        return []
+    return list(await asyncio.gather(*(check_scraperapi_key_detail(k) for k in keys)))
 
 
 def _extract_scraped_fees(data: Dict[str, Any]) -> Dict[str, int]:
@@ -531,10 +723,7 @@ def _parse_ajio_pdp_dict(data: Dict[str, Any], sku: str, source: str) -> Optiona
     mrp = _parse_int(mrp_obj) or selling_price
     if selling_price <= 0:
         return None
-    images = data.get("images") or []
-    img_url = ""
-    if isinstance(images, list) and images and isinstance(images[0], dict):
-        img_url = str(images[0].get("url", ""))
+    img_url = _extract_hd_image_url(data)
     brand = (
         data.get("brandName")
         or (data.get("fnlColorVariantData") or {}).get("brandName")
@@ -542,6 +731,7 @@ def _parse_ajio_pdp_dict(data: Dict[str, Any], sku: str, source: str) -> Optiona
     )
     scraped_fees = _extract_scraped_fees(data)
     LAST_RAW_DEBUG["scraped_fees"] = scraped_fees
+    LAST_RAW_DEBUG["hd_image_url"] = img_url
     return {
         "sku": sku,
         "brand": str(brand),
@@ -603,6 +793,8 @@ async def _fetch_via_scraperapi(
                     params=params,
                     headers=base_headers if send_hdrs else None,
                 )
+                if resp.status_code in (401, 403, 429):
+                    return None, f"{label}: HTTP {resp.status_code} (key limit/auth)"
                 if resp.status_code != 200:
                     last_err = f"{label}: HTTP {resp.status_code}"
                     continue
@@ -616,6 +808,7 @@ async def _fetch_via_scraperapi(
                     data = resp.json()
                     if isinstance(data, dict):
                         LAST_RAW_DEBUG["source"] = label
+                        LAST_RAW_DEBUG["api_key"] = mask_api_key(scraperapi_key)
                         LAST_RAW_DEBUG["sku"] = sku
                         LAST_RAW_DEBUG["promotions_count"] = len(data.get("potentialPromotions") or [])
                         LAST_RAW_DEBUG["keys"] = list(data.keys())[:25]
@@ -628,6 +821,7 @@ async def _fetch_via_scraperapi(
                 pdp_dict = _extract_preloaded_state(text)
                 if pdp_dict:
                     LAST_RAW_DEBUG["source"] = label
+                    LAST_RAW_DEBUG["api_key"] = mask_api_key(scraperapi_key)
                     LAST_RAW_DEBUG["sku"] = sku
                     LAST_RAW_DEBUG["keys"] = list(pdp_dict.keys())[:25]
                     parsed = _parse_ajio_pdp_dict(pdp_dict, sku, label)
@@ -674,25 +868,27 @@ async def fetch_ajio_product(
     url: str,
     scraperapi_key: str = "",
     proxy_url: str = "",
+    scraperapi_keys: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    eff_sapi = (scraperapi_key or os.getenv("SCRAPERAPI_KEY", "")).strip()
+    key_list = _rotate_keys(list(scraperapi_keys or []) + ([scraperapi_key] if scraperapi_key else []))
     eff_proxy = (proxy_url or os.getenv("PROXY_URL", "")).strip()
 
-    resolved_url = await resolve_short_url(url, scraperapi_key=eff_sapi)
+    resolved_url = await resolve_short_url(url, scraperapi_keys=key_list)
     sku = extract_ajio_sku(resolved_url)
     if not sku or sku == "unknown_sku" or "onelink.me" in resolved_url.lower():
         raise RuntimeError(
-            "App short link resolve nahi ho paya. Dobara bhejein ya Settings mein ScraperAPI Key check karein."
+            "App short link resolve nahi ho paya. Dobara bhejein ya Settings mein ScraperAPI Keys check karein."
         )
 
     cookies = load_saved_cookies()
 
     sapi_err = ""
-    if eff_sapi:
-        res, sapi_err = await _fetch_via_scraperapi(sku, resolved_url, eff_sapi, cookies)
+    for key in key_list:
+        res, err = await _fetch_via_scraperapi(sku, resolved_url, key, cookies)
         if res and res.get("current_price", 0) > 0:
             res["resolved_url"] = resolved_url
             return res
+        sapi_err = err
 
     res = await _fetch_via_ajio_api(sku, cookies, proxy_url=eff_proxy)
     if res and res.get("current_price", 0) > 0:
@@ -701,29 +897,83 @@ async def fetch_ajio_product(
 
     detail = f" ({sapi_err})" if sapi_err else ""
     raise RuntimeError(
-        f"Ajio live fetch failed{detail}. ⚙️ Settings mein ScraperAPI Key aur credits check karein."
+        f"Ajio live fetch failed{detail}. ⚙️ Settings mein ScraperAPI Keys aur credits check karein."
     )
 
 
-async def fetch_ajio_page_screenshot(url: str, scraperapi_key: str = "") -> Tuple[Optional[bytes], str]:
-    """Captures a read-only PNG screenshot of the live Ajio web page via ScraperAPI (Indian IP)."""
-    key = (scraperapi_key or os.getenv("SCRAPERAPI_KEY", "")).strip()
-    if not key:
-        return None, "ScraperAPI Key set nahi hai."
+async def _playwright_readonly_screenshot(url: str, scraperapi_key: str) -> Tuple[Optional[bytes], str]:
+    """Read-only Playwright fallback screenshot routed via ScraperAPI's Indian proxy port."""
     try:
-        async with httpx.AsyncClient(timeout=75.0, follow_redirects=True) as client:
-            resp = await client.get(
-                "https://api.scraperapi.com",
-                params={
-                    "api_key": key,
-                    "url": url,
-                    "country_code": "in",
-                    "device_type": "mobile",
-                    "screenshot": "true",
-                },
-            )
-            if resp.status_code == 200 and resp.content[:8] == b"\x89PNG\r\n\x1a\n":
-                return resp.content, ""
-            return None, f"Screenshot HTTP {resp.status_code}"
+        from playwright.async_api import async_playwright
     except Exception as exc:
-        return None, str(exc)
+        return None, f"Playwright unavailable: {exc}"
+
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+            )
+            ctx_kwargs: Dict[str, Any] = {
+                "viewport": {"width": 412, "height": 915},
+                "ignore_https_errors": True,
+                "user_agent": DESKTOP_UA,
+                "locale": "en-IN",
+            }
+            if scraperapi_key:
+                ctx_kwargs["proxy"] = {
+                    "server": "http://proxy-server.scraperapi.com:8001",
+                    "username": "scraperapi.country_code=in",
+                    "password": scraperapi_key,
+                }
+            ctx = await browser.new_context(**ctx_kwargs)
+            page = await ctx.new_page()
+            await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            await page.wait_for_timeout(4500)
+            png = await page.screenshot(type="png", full_page=False)
+            await browser.close()
+            if png and png[:8] == b"\x89PNG\r\n\x1a\n":
+                return png, ""
+            return None, "Empty screenshot"
+    except Exception as exc:
+        return None, str(exc)[:180]
+
+
+async def fetch_ajio_page_screenshot(
+    url: str, scraperapi_key: str = "", scraperapi_keys: Optional[List[str]] = None
+) -> Tuple[Optional[bytes], str]:
+    """Captures a read-only PNG screenshot of the live Ajio web page via ScraperAPI key pool with Playwright fallback."""
+    key_list = _rotate_keys(list(scraperapi_keys or []) + ([scraperapi_key] if scraperapi_key else []))
+    if not key_list:
+        return None, "ScraperAPI Key set nahi hai."
+
+    last_err = ""
+    async with httpx.AsyncClient(timeout=85.0, follow_redirects=True) as client:
+        for key in key_list:
+            for dev in ("mobile", "desktop"):
+                try:
+                    resp = await client.get(
+                        "https://api.scraperapi.com",
+                        params={
+                            "api_key": key,
+                            "url": url,
+                            "country_code": "in",
+                            "device_type": dev,
+                            "premium": "true",
+                            "render": "true",
+                            "screenshot": "true",
+                        },
+                    )
+                    if resp.status_code == 200 and resp.content[:8] == b"\x89PNG\r\n\x1a\n":
+                        return resp.content, ""
+                    last_err = f"ScraperAPI HTTP {resp.status_code}"
+                    if resp.status_code in (401, 403, 429):
+                        break
+                except Exception as exc:
+                    last_err = str(exc)[:140]
+
+    png, pw_err = await _playwright_readonly_screenshot(url, key_list[0])
+    if png:
+        return png, ""
+
+    return None, f"{last_err} | Fallback: {pw_err}"

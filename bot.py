@@ -10,7 +10,7 @@ import re
 import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -26,7 +26,6 @@ from telegram.ext import (
 
 load_dotenv()
 
-from chart_gen import generate_price_chart_png
 from database import (
     Alert,
     PriceSnapshot,
@@ -43,15 +42,19 @@ from scraper import (
     DEFAULT_FREE_DELIVERY_MIN,
     DEFAULT_PLATFORM_FEE,
     LAST_RAW_DEBUG,
+    _upgrade_ajio_image_hd,
+    add_cookie_profile,
     calculate_final_bill,
-    check_scraperapi_credits,
+    check_all_scraperapi_credits,
     clear_cookies,
     extract_ajio_sku,
     extract_all_ajio_urls,
     fetch_ajio_page_screenshot,
     fetch_ajio_product,
-    load_saved_cookies,
-    save_cookies,
+    load_cookie_pool,
+    mask_api_key,
+    remove_cookie_profile,
+    set_active_cookie_profile,
 )
 
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
@@ -61,10 +64,11 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_TELEGRAM_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0") or "0")
 DEFAULT_CHECK_INTERVAL_MINUTES = int(os.getenv("CHECK_INTERVAL_MINUTES", "5"))
 RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "730"))
+MAX_API_KEYS = 25
 IST = timezone(timedelta(hours=5, minutes=30))
 
 # Interactive chat input states:
-# PENDING_INPUT[chat_id] = {"mode": "price"|"scraperapi"|"fees", "product_id": int}
+# PENDING_INPUT[chat_id] = {"mode": "alert_price"|"scraperapi_add"|"fees", "product_id": int}
 PENDING_INPUT: Dict[int, dict] = {}
 SELECTED_COUPON: Dict[tuple, str] = {}
 
@@ -94,8 +98,56 @@ def _is_admin(chat_id: int) -> bool:
     return ADMIN_TELEGRAM_ID == 0 or chat_id == ADMIN_TELEGRAM_ID
 
 
-def _get_scraperapi_key(db) -> str:
-    return get_setting_str(db, "scraperapi_key", os.getenv("SCRAPERAPI_KEY", "")).strip()
+# ==================== MULTI-API KEY POOL HELPERS ====================
+def _get_scraperapi_keys(db) -> List[str]:
+    raw_list = get_setting_str(db, "scraperapi_keys_json", "")
+    if raw_list:
+        try:
+            arr = json.loads(raw_list)
+            if isinstance(arr, list):
+                return [str(k).strip() for k in arr if str(k).strip()]
+        except Exception:
+            pass
+    # Auto-migrate legacy single key or env var
+    legacy = get_setting_str(db, "scraperapi_key", os.getenv("SCRAPERAPI_KEY", "")).strip()
+    if legacy:
+        set_setting(db, "scraperapi_keys_json", json.dumps([legacy]))
+        return [legacy]
+    return []
+
+
+def _save_scraperapi_keys(db, keys: List[str]) -> List[str]:
+    clean: List[str] = []
+    seen = set()
+    for k in keys:
+        kk = (k or "").strip()
+        if kk and kk not in seen:
+            seen.add(kk)
+            clean.append(kk)
+    clean = clean[:MAX_API_KEYS]
+    set_setting(db, "scraperapi_keys_json", json.dumps(clean))
+    set_setting(db, "scraperapi_key", clean[0] if clean else "")
+    return clean
+
+
+def _add_scraperapi_keys(db, new_keys: List[str]) -> Tuple[List[str], int]:
+    existing = _get_scraperapi_keys(db)
+    before = len(existing)
+    merged = _save_scraperapi_keys(db, existing + new_keys)
+    return merged, max(0, len(merged) - before)
+
+
+def _remove_scraperapi_key(db, idx: int) -> Optional[str]:
+    keys = _get_scraperapi_keys(db)
+    if 0 <= idx < len(keys):
+        removed = keys.pop(idx)
+        _save_scraperapi_keys(db, keys)
+        return removed
+    return None
+
+
+def _clear_scraperapi_keys(db) -> None:
+    _save_scraperapi_keys(db, [])
 
 
 def _get_fee_config(db):
@@ -147,8 +199,8 @@ def reschedule_monitor_job(app: Application, minutes: int) -> None:
 
 # ==================== CORE SCRAPE & FORMATTERS ====================
 async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None) -> Product:
-    scraperapi_key = _get_scraperapi_key(db)
-    scraped = await fetch_ajio_product(url, scraperapi_key=scraperapi_key)
+    sapi_keys = _get_scraperapi_keys(db)
+    scraped = await fetch_ajio_product(url, scraperapi_keys=sapi_keys)
     final_url = scraped.get("resolved_url") or url
     sku = scraped.get("sku") or extract_ajio_sku(final_url)
     now = datetime.now(timezone.utc)
@@ -252,22 +304,23 @@ def main_menu_text(chat_id: int) -> str:
         alert_count = db.query(Alert).filter(Alert.chat_id == chat_id, Alert.is_active == True).count()
         interval = _get_interval_minutes(db)
         d_fee, free_min, p_fee = _get_fee_config(db)
-        sapi_key = _get_scraperapi_key(db)
+        sapi_keys = _get_scraperapi_keys(db)
     finally:
         db.close()
 
-    cookies_count = len(load_saved_cookies())
-    sapi_badge = "🟢 Active" if sapi_key else "🔴 Not Set"
-    cookie_badge = f"🟢 {cookies_count} Saved" if cookies_count > 0 else "⚪ Optional"
+    pool = load_cookie_pool()
+    profs = pool.get("profiles") or []
+    sapi_badge = f"🟢 {len(sapi_keys)} Key(s) Active" if sapi_keys else "🔴 Not Set"
+    cookie_badge = f"🟢 {len(profs)} Account(s)" if profs else "⚪ Optional"
 
     return (
         "⚡ <b>AJIOPULSE PRO</b>  ·  <i>Live Ajio Tracker</i>\n"
         f"<blockquote>"
         f"📦 <b>Tracked:</b> {watch_count}   |   🔔 <b>Alerts:</b> {alert_count}\n"
-        f"🚀 <b>ScraperAPI (IN):</b> {sapi_badge}\n"
+        f"🚀 <b>ScraperAPI Pool:</b> {sapi_badge}\n"
         f"🍪 <b>Ajio Cookies:</b> {cookie_badge}\n"
         f"⏱️ <b>Auto-Check:</b> Every <b>{interval}m</b>\n"
-        f"🧾 <b>Charges:</b> Live from Ajio (Custom: ₹{d_fee} deliv / ₹{p_fee} fee)"
+        f"🧾 <b>Charges:</b> Delivery FREE (with coupon / ≥₹{free_min}) · Platform ₹{p_fee}"
         f"</blockquote>\n"
         "👇 Koi bhi <b>Ajio App ya Web link</b> paste karein (ek saath 25 links tak)!"
     )
@@ -280,7 +333,7 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
              styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
             [styled_btn("⚡ Check All Live", callback_data="menu:checknow", style="success"),
              styled_btn("⏱️ Speed", callback_data="menu:speed", style="primary")],
-            [styled_btn("⚙️ Settings & API Key", callback_data="menu:settings", style="success")],
+            [styled_btn("⚙️ Settings (APIs & Cookies)", callback_data="menu:settings", style="success")],
             [styled_btn("📊 Export CSV", callback_data="menu:csv", style="primary"),
              styled_btn("📄 Export LaTeX", callback_data="menu:latex", style="primary")],
         ]
@@ -290,22 +343,24 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
 def settings_menu_text() -> str:
     db = SessionLocal()
     try:
-        sapi_key = _get_scraperapi_key(db)
+        sapi_keys = _get_scraperapi_keys(db)
         d_fee, free_min, p_fee = _get_fee_config(db)
         interval = _get_interval_minutes(db)
     finally:
         db.close()
 
-    masked_sapi = (sapi_key[:6] + "••••" + sapi_key[-4:]) if len(sapi_key) >= 12 else ("Set" if sapi_key else "Not Set")
-    cookies_count = len(load_saved_cookies())
+    pool = load_cookie_pool()
+    profs = pool.get("profiles") or []
+    active_idx = pool.get("active", 0)
+    active_ck = profs[active_idx]["name"] if (profs and 0 <= active_idx < len(profs)) else "None"
 
     return (
         "⚙️ <b>SETTINGS &amp; CONFIGURATION</b>\n"
         f"<blockquote>"
-        f"🚀 <b>ScraperAPI Key:</b> <code>{html.escape(masked_sapi)}</code>\n"
-        f"🍪 <b>Ajio Cookies:</b> {cookies_count} loaded (file bhejkar update karein)\n"
+        f"🚀 <b>ScraperAPI Pool:</b> {len(sapi_keys)} / {MAX_API_KEYS} key(s) (Auto-Rotate)\n"
+        f"🍪 <b>Ajio Cookies:</b> {len(profs)} account(s) · Active: <code>{html.escape(active_ck)}</code>\n"
         f"⏱️ <b>Check Speed:</b> Every {interval} min\n"
-        f"🧾 <b>Extra Fees:</b> Delivery ₹{d_fee} | Platform ₹{p_fee} (0 = Ajio live only)"
+        f"🧾 <b>Fees:</b> Delivery ₹{d_fee} (FREE with coupon / ≥₹{free_min}) | Platform ₹{p_fee}"
         f"</blockquote>"
     )
 
@@ -313,18 +368,104 @@ def settings_menu_text() -> str:
 def settings_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [styled_btn("🚀 Set ScraperAPI Key", callback_data="cfg:scraperapi", style="success")],
-            [styled_btn("🧪 Check Credits", callback_data="cfg:credits", style="primary"),
-             styled_btn("🚚 Set Fees", callback_data="cfg:fees", style="primary")],
-            [styled_btn("⏱️ Check Speed (1m–60m)", callback_data="menu:speed", style="primary")],
-            [styled_btn("🍪 Clear Cookies", callback_data="cfg:clear_cookies", style="danger"),
-             styled_btn("🗑️ Reset Key", callback_data="cfg:clear_key", style="danger")],
+            [styled_btn("🚀 Manage API Keys & Credits", callback_data="cfg:api_menu", style="success")],
+            [styled_btn("🍪 Manage Ajio Cookies", callback_data="cfg:cookie_menu", style="primary")],
+            [styled_btn("🚚 Set Fees", callback_data="cfg:fees", style="primary"),
+             styled_btn("⏱️ Check Speed", callback_data="menu:speed", style="primary")],
             [styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
         ]
     )
 
 
-def _receipt_line(label: str, value: str, width: int = 29) -> str:
+async def _render_api_manager(db) -> Tuple[str, InlineKeyboardMarkup]:
+    keys = _get_scraperapi_keys(db)
+    rows = [
+        [styled_btn("➕ Add API Key(s)", callback_data="cfg:api_add", style="success"),
+         styled_btn("🔄 Refresh Credits", callback_data="cfg:api_menu", style="primary")],
+    ]
+    if not keys:
+        text = (
+            f"🚀 <b>SCRAPERAPI KEY POOL (0 / {MAX_API_KEYS})</b>\n"
+            "<blockquote>Koi API key add nahi hai. Neeche <b>➕ Add API Key(s)</b> dabakar 1 ya zyada keys add karein.</blockquote>"
+        )
+    else:
+        details = await check_all_scraperapi_credits(keys)
+        total_rem = sum(d["remaining"] for d in details if d["ok"])
+        total_lim = sum(d["limit"] for d in details if d["ok"])
+        lines = []
+        del_btns = []
+        for idx, d in enumerate(details):
+            dot = "🟢" if (d["ok"] and d["remaining"] > 0) else "🔴"
+            lines.append(f"{dot} <b>#{idx + 1}</b> <code>{html.escape(d['masked'])}</code> — {html.escape(d['summary'])}")
+            del_btns.append(
+                styled_btn(
+                    f"🗑️ Del #{idx + 1} ({d['masked']})",
+                    callback_data=f"cfg:api_del:{idx}",
+                    style="danger",
+                )
+            )
+        for i in range(0, len(del_btns), 2):
+            rows.append(del_btns[i : i + 2])
+        rows.append([styled_btn("🧹 Remove ALL Keys", callback_data="cfg:api_clear", style="danger")])
+        text = (
+            f"🚀 <b>SCRAPERAPI KEY POOL ({len(keys)} / {MAX_API_KEYS})</b>\n"
+            f"<i>Auto-rotates across all keys &amp; skips exhausted keys automatically.</i>\n\n"
+            f"<blockquote>" + "\n".join(lines) + "</blockquote>\n"
+            f"💳 <b>Total Credits Left: {total_rem:,}</b> / {total_lim:,}"
+        )
+    rows.append([
+        styled_btn("⬅️ Settings", callback_data="menu:settings", style="primary"),
+        styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary"),
+    ])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def _render_cookie_manager() -> Tuple[str, InlineKeyboardMarkup]:
+    pool = load_cookie_pool()
+    profs = pool.get("profiles") or []
+    active_idx = pool.get("active", 0)
+    rows = [
+        [styled_btn("➕ Add Cookies (.json file)", callback_data="cfg:cookie_add", style="success")],
+    ]
+    if not profs:
+        text = (
+            "🍪 <b>AJIO COOKIES MANAGER (0 Accounts)</b>\n"
+            "<blockquote>Koi cookie account saved nahi hai. <b>➕ Add Cookies</b> dabakar ya sidha <code>.json</code> file bhejkar add karein.</blockquote>"
+        )
+    else:
+        lines = []
+        for idx, prof in enumerate(profs):
+            is_act = (idx == active_idx)
+            badge = "✅ Active" if is_act else "⚪ Saved"
+            name = str(prof.get("name") or f"Account #{idx + 1}")
+            cnt = len(prof.get("cookies") or [])
+            lines.append(f"<b>#{idx + 1}</b> <code>{html.escape(name)}</code> ({cnt} cookies) — {badge}")
+            rows.append([
+                styled_btn(
+                    f"{'✅ Active' if is_act else '🔄 Use'} #{idx + 1}",
+                    callback_data=f"cfg:ck_use:{idx}",
+                    style="success" if is_act else "primary",
+                ),
+                styled_btn(
+                    f"🗑️ Del #{idx + 1}",
+                    callback_data=f"cfg:ck_del:{idx}",
+                    style="danger",
+                ),
+            ])
+        rows.append([styled_btn("🧹 Remove ALL Cookies", callback_data="cfg:ck_clear", style="danger")])
+        text = (
+            f"🍪 <b>AJIO COOKIES MANAGER ({len(profs)} Account(s))</b>\n\n"
+            f"<blockquote>" + "\n".join(lines) + "</blockquote>\n"
+            "<i>Nayi .json file chat mein bhejne par wo list mein add ho jayegi.</i>"
+        )
+    rows.append([
+        styled_btn("⬅️ Settings", callback_data="menu:settings", style="primary"),
+        styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary"),
+    ])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def _receipt_line(label: str, value: str, width: int = 28) -> str:
     gap = max(1, width - len(label) - len(value))
     return f"{label}{' ' * gap}{value}"
 
@@ -337,10 +478,8 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "") -> str:
     else:
         d_cfg, free_min, p_cfg = DEFAULT_DELIVERY_FEE, DEFAULT_FREE_DELIVERY_MIN, DEFAULT_PLATFORM_FEE
 
-    eff_deliv = p.delivery_fee if p.delivery_fee else d_cfg
-    eff_plat = p.platform_fee if p.platform_fee else p_cfg
     bill = calculate_final_bill(
-        p.current_price, coupons, eff_deliv, free_min, eff_plat, selected_coupon=selected_coupon
+        p.current_price, coupons, d_cfg, free_min, p_cfg, selected_coupon=selected_coupon
     )
 
     in_stock = [s["size"] for s in sizes if s.get("in_stock")]
@@ -352,42 +491,42 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "") -> str:
     else:
         size_line = "👟 <b>Sizes:</b> Check on Ajio"
 
-    sep = "─" * 29
-    rec_lines = [
-        "AJIO ORDER BILL",
-        sep,
-        _receipt_line("Selling Price", f"₹{bill['selling_price']:,}"),
+    sep = "─" * 28
+    sp_val = f"₹{bill['selling_price']:,}"
+    rec_rows = [
+        "<b>🧾 AJIO ORDER BILL</b>",
+        f"<code>{sep}</code>",
+        f"<code>{html.escape(_receipt_line('Selling Price', sp_val, 28))}</code>",
     ]
     if bill["best_coupon_code"] and bill["best_coupon_savings"] > 0:
         c_lbl = f"Coupon ({bill['best_coupon_code'][:10]})"
-        rec_lines.append(_receipt_line(c_lbl, f"-₹{bill['best_coupon_savings']:,}"))
-    elif selected_coupon == "__NONE__":
-        rec_lines.append(_receipt_line("Coupon", "None"))
+        sav_val = f"-₹{bill['best_coupon_savings']:,}"
+        rec_rows.append(f"<code>{html.escape(_receipt_line(c_lbl, sav_val, 28))}</code>")
     else:
-        rec_lines.append(_receipt_line("Coupon", "None"))
+        rec_rows.append(f"<code>{html.escape(_receipt_line('Coupon', 'None', 28))}</code>")
 
-    deliv_val = "FREE" if "FREE" in bill["delivery_reason"] else (f"₹{bill['delivery_fee']}" if bill["delivery_fee"] > 0 else "Ajio Bag")
-    rec_lines.append(_receipt_line("Delivery Fee", deliv_val))
+    deliv_val = "FREE" if bill["delivery_fee"] == 0 else f"₹{bill['delivery_fee']}"
+    rec_rows.append(f"<code>{html.escape(_receipt_line('Delivery Fee', deliv_val, 28))}</code>")
 
     if bill["platform_fee"] > 0:
-        rec_lines.append(_receipt_line("Platform Fee", f"₹{bill['platform_fee']}"))
+        plat_val = f"₹{bill['platform_fee']}"
+        rec_rows.append(f"<code>{html.escape(_receipt_line('Platform Fee', plat_val, 28))}</code>")
 
-    rec_lines.extend([
-        sep,
-        _receipt_line("FINAL PAYABLE", f"₹{bill['final_payable']:,}"),
+    fp_val = f"₹{bill['final_payable']:,}"
+    rec_rows.extend([
+        f"<code>{sep}</code>",
+        f"<b><code>{html.escape(_receipt_line('FINAL PAYABLE', fp_val, 28))}</code></b>",
     ])
-    receipt_block = "<pre>" + html.escape("\n".join(rec_lines)) + "</pre>"
+    receipt_block = "<blockquote>" + "\n".join(rec_rows) + "</blockquote>"
 
-    hike_line = "\n⚠️ <b>PRE-SALE PRICE HIKE!</b>" if p.pre_sale_hike else ""
     checked_ist = datetime.now(IST).strftime("%I:%M %p IST")
 
     return (
         f"🛍️ <b>{html.escape(p.brand.upper())}</b> — {html.escape(p.title[:65])}\n"
         f"MRP: <s>₹{p.mrp:,}</s>  |  <b>Live: ₹{p.current_price:,}</b> <i>({p.discount_pct}% OFF)</i>\n\n"
         f"{size_line}\n\n"
-        f"{receipt_block}"
-        f"{hike_line}\n"
-        f"<i>📊 Low ₹{p.all_time_low:,} · High ₹{p.all_time_high:,} · 🕒 {checked_ist}</i>"
+        f"{receipt_block}\n"
+        f"<i>🕒 Checked: {checked_ist}</i>"
     )
 
 
@@ -396,14 +535,9 @@ def product_keyboard(p: Product) -> InlineKeyboardMarkup:
         [
             [styled_btn("🎟️ Change Coupon", callback_data=f"bill:{p.id}", style="primary"),
              styled_btn("📸 Web Screenshot", callback_data=f"shot:{p.id}", style="primary")],
-            [styled_btn("📉 Price Alert", callback_data=f"al_price:{p.id}", style="success"),
-             styled_btn("👟 Size Alert", callback_data=f"al_size:{p.id}", style="success")],
-            [styled_btn("📊 30D", callback_data=f"graph:{p.id}:30", style="primary"),
-             styled_btn("📊 90D", callback_data=f"graph:{p.id}:90", style="primary"),
-             styled_btn("📊 1Y", callback_data=f"graph:{p.id}:365", style="primary"),
-             styled_btn("📊 2Y", callback_data=f"graph:{p.id}:730", style="primary")],
-            [styled_btn("🔄 Refresh Live", callback_data=f"refresh:{p.id}", style="primary"),
-             styled_btn("🛒 Buy on Ajio", url=p.url, style="success")],
+            [styled_btn("🔔 Set Alert", callback_data=f"al_start:{p.id}", style="success"),
+             styled_btn("🔄 Refresh Live", callback_data=f"refresh:{p.id}", style="primary")],
+            [styled_btn("🛒 Buy on Ajio", url=p.url, style="success")],
             [styled_btn("🗑️ Untrack", callback_data=f"untrack:{p.id}", style="danger"),
              styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")],
         ]
@@ -413,11 +547,7 @@ def product_keyboard(p: Product) -> InlineKeyboardMarkup:
 async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon: str = "", delete_msg=None):
     caption = format_product_card(p, db=db, selected_coupon=selected_coupon)
     kb = product_keyboard(p)
-    img = (p.image_url or "").strip()
-    if img.startswith("//"):
-        img = "https:" + img
-    elif img.startswith("/"):
-        img = "https://assets.ajio.com" + img
+    img = _upgrade_ajio_image_hd(p.image_url or "")
     if img.startswith("http"):
         try:
             await bot.send_photo(chat_id=chat_id, photo=img, caption=caption, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -453,6 +583,39 @@ def speed_keyboard(current_min: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([row1, row2, [styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")]])
 
 
+async def _prompt_alert_size_step(reply_fn, p: Product, target_price: int):
+    sizes = json.loads(p.sizes_json or "[]")
+    rows = [
+        [styled_btn("✅ Any Size (All)", callback_data=f"al_save:{p.id}:{target_price}:ALL", style="success")]
+    ]
+    sz_btns = []
+    for s in sizes[:15]:
+        sz = str(s.get("size") or "").strip().replace(":", "")
+        if not sz:
+            continue
+        dot = "🟢" if s.get("in_stock") else "🔴"
+        sz_btns.append(
+            styled_btn(
+                f"{dot} {sz}",
+                callback_data=f"al_save:{p.id}:{target_price}:{sz[:18]}",
+                style="primary",
+            )
+        )
+    for i in range(0, len(sz_btns), 3):
+        rows.append(sz_btns[i : i + 3])
+    rows.append([styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")])
+
+    await reply_fn(
+        f"🔔 <b>Step 2/2 — Size chunein</b>\n"
+        f"🛍️ {html.escape(p.brand)} — {html.escape(p.title[:45])}\n"
+        f"💰 Target Price: ≤ <b>₹{target_price:,}</b>\n\n"
+        f"<i>🟢 = In Stock · 🔴 = Out of Stock</i>\n"
+        f"All sizes chahiye ya koi specific size?",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
 # ==================== COMMANDS ====================
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
@@ -476,42 +639,33 @@ async def cmd_setkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     args = context.args or []
     if not args:
-        PENDING_INPUT[chat_id] = {"mode": "scraperapi"}
+        PENDING_INPUT[chat_id] = {"mode": "scraperapi_add"}
         await update.message.reply_text(
-            "🚀 Apna <b>ScraperAPI Key</b> paste karein:",
+            f"🚀 Apna <b>ScraperAPI Key</b> paste karein (ek saath multiple keys new line mein bhi bhej sakte hain — max {MAX_API_KEYS}):",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
         )
         return
-    key = args[0].strip()
     db = SessionLocal()
     try:
-        set_setting(db, "scraperapi_key", key)
+        _add_scraperapi_keys(db, args)
+        text, kb = await _render_api_manager(db)
     finally:
         db.close()
-    ok, info = await check_scraperapi_credits(key)
-    badge = "✅ Verified!" if ok else "⚠️ Saved (check key)"
-    await update.message.reply_text(
-        f"🚀 <b>ScraperAPI Key {badge}</b>\n<blockquote><code>{html.escape(info)}</code></blockquote>",
-        parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Main Menu", callback_data="menu:home", style="success")]]),
-    )
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 async def cmd_credits(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _is_admin(update.effective_chat.id):
         await update.message.reply_text("⛔ Admin only.")
         return
+    wait = await update.message.reply_text("🧪 Saari API keys ke live credits check ho rahe hain...")
     db = SessionLocal()
     try:
-        key = _get_scraperapi_key(db)
+        text, kb = await _render_api_manager(db)
     finally:
         db.close()
-    _, info = await check_scraperapi_credits(key)
-    await update.message.reply_text(
-        f"🧪 <b>ScraperAPI Credits</b>\n<blockquote><code>{html.escape(info)}</code></blockquote>",
-        parse_mode=ParseMode.HTML,
-    )
+    await wait.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -540,12 +694,12 @@ async def cmd_setinterval(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_setfees(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args or []
     if len(args) != 3:
-        await update.message.reply_text("Usage: <code>/setfees 99 799 19</code>", parse_mode=ParseMode.HTML)
+        await update.message.reply_text("Usage: <code>/setfees 49 799 23</code>", parse_mode=ParseMode.HTML)
         return
     try:
         d_fee, free_min, p_fee = int(args[0]), int(args[1]), int(args[2])
     except ValueError:
-        await update.message.reply_text("Numbers daalein, e.g. /setfees 99 799 19")
+        await update.message.reply_text("Numbers daalein, e.g. /setfees 49 799 23")
         return
     db = SessionLocal()
     try:
@@ -554,7 +708,7 @@ async def cmd_setfees(update: Update, context: ContextTypes.DEFAULT_TYPE):
         set_setting(db, "platform_fee", str(p_fee))
     finally:
         db.close()
-    await update.message.reply_text(f"✅ Fees updated! Delivery ₹{d_fee} (Free ≥ ₹{free_min}) | Platform ₹{p_fee}")
+    await update.message.reply_text(f"✅ Fees updated! Delivery ₹{d_fee} (FREE with coupon / ≥ ₹{free_min}) | Platform ₹{p_fee}")
 
 
 async def _send_watchlist(chat_id: int, reply_fn):
@@ -575,7 +729,7 @@ async def _send_watchlist(chat_id: int, reply_fn):
                 continue
             lines.append(
                 f"{idx}. <b>{html.escape(p.brand)}</b> — {html.escape(p.title[:38])}\n"
-                f"   ₹{p.current_price:,} → <b>Final ₹{p.final_payable:,}</b> (Low ₹{p.all_time_low:,})"
+                f"   Live ₹{p.current_price:,} → <b>Final ₹{p.final_payable:,}</b>"
             )
             buttons.append([styled_btn(f"🔍 {p.brand} · ₹{p.final_payable:,}", callback_data=f"open:{p.id}", style="primary")])
         buttons.append([styled_btn("🏠 Main Menu", callback_data="menu:home", style="success")])
@@ -595,13 +749,19 @@ async def _send_alerts(chat_id: int, reply_fn):
             )
             return
         buttons = []
-        lines = ["<b>🔔 ACTIVE PRICE &amp; SIZE ALERTS</b>\n"]
+        lines = ["<b>🔔 ACTIVE ALERTS</b>\n"]
         for a in alerts:
             p = a.product
             pname = f"{p.brand} {p.title[:28]}" if p else f"Product #{a.product_id}"
-            cond = f"≤ ₹{a.target_price:,}" if a.alert_type == "price" else f"Size {a.target_size} Restock"
-            lines.append(f"• <b>{html.escape(pname)}</b> → {cond}")
-            buttons.append([styled_btn(f"❌ Delete: {pname[:20]} ({cond})", callback_data=f"del_al:{a.id}", style="danger")])
+            if a.alert_type == "combo":
+                sz_lbl = "All Sizes" if (not a.target_size or a.target_size == "ALL") else f"Size {a.target_size}"
+                cond = f"≤ ₹{a.target_price:,} · {sz_lbl}"
+            elif a.alert_type == "price":
+                cond = f"≤ ₹{a.target_price:,}"
+            else:
+                cond = f"Size {a.target_size} Restock"
+            lines.append(f"• <b>{html.escape(pname)}</b> → {html.escape(cond)}")
+            buttons.append([styled_btn(f"❌ Delete: {pname[:18]} ({cond[:18]})", callback_data=f"del_al:{a.id}", style="danger")])
         buttons.append([styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")])
         await reply_fn("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(buttons[:16]))
     finally:
@@ -617,13 +777,13 @@ async def _send_csv_export(chat_id: int, bot):
             return
         buf = io.StringIO()
         writer = csv.writer(buf)
-        writer.writerow(["SKU", "Brand", "Title", "MRP", "SellingPrice", "AllTimeLow", "BestCoupon", "CouponSavings", "DeliveryFee", "PlatformFee", "FinalPayable", "InStockSizes", "URL"])
+        writer.writerow(["SKU", "Brand", "Title", "MRP", "SellingPrice", "BestCoupon", "CouponSavings", "DeliveryFee", "PlatformFee", "FinalPayable", "InStockSizes", "URL"])
         for w in watches:
             p = w.product
             if not p:
                 continue
             sizes = [s["size"] for s in json.loads(p.sizes_json or "[]") if s.get("in_stock")]
-            writer.writerow([p.sku, p.brand, p.title, p.mrp, p.current_price, p.all_time_low, p.best_coupon_code, p.best_coupon_savings, p.delivery_fee, p.platform_fee, p.final_payable, "|".join(sizes), p.url])
+            writer.writerow([p.sku, p.brand, p.title, p.mrp, p.current_price, p.best_coupon_code, p.best_coupon_savings, p.delivery_fee, p.platform_fee, p.final_payable, "|".join(sizes), p.url])
         data = io.BytesIO(buf.getvalue().encode("utf-8"))
         data.name = "ajiopulse_watchlist.csv"
         await bot.send_document(chat_id=chat_id, document=data, caption="📊 AjioPulse Watchlist CSV")
@@ -652,7 +812,7 @@ async def _send_latex_export(chat_id: int, bot):
                 continue
             sizes = [s["size"] for s in json.loads(p.sizes_json or "[]") if s.get("in_stock")]
             rows.append(
-                f"{_tex_escape(p.brand)} & {_tex_escape(p.title[:35])} & Rs.{p.current_price} & Rs.{p.all_time_low} & {_tex_escape(p.best_coupon_code or '-')} & Rs.{p.final_payable} & {_tex_escape(', '.join(sizes[:5]) or 'N/A')} \\\\"
+                f"{_tex_escape(p.brand)} & {_tex_escape(p.title[:35])} & Rs.{p.mrp} & Rs.{p.current_price} & {_tex_escape(p.best_coupon_code or '-')} & Rs.{p.final_payable} & {_tex_escape(', '.join(sizes[:5]) or 'N/A')} \\\\"
             )
         tex = (
             r"\documentclass[10pt,a4paper,landscape]{article}" "\n"
@@ -663,7 +823,7 @@ async def _send_latex_export(chat_id: int, bot):
             f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}\\\\[6pt]\n"
             r"\begin{longtable}{lllllll}" "\n"
             r"\toprule" "\n"
-            r"\textbf{Brand} & \textbf{Product} & \textbf{Price} & \textbf{ATL} & \textbf{Coupon} & \textbf{Final Bill} & \textbf{In-Stock Sizes} \\" "\n"
+            r"\textbf{Brand} & \textbf{Product} & \textbf{MRP} & \textbf{Live Price} & \textbf{Coupon} & \textbf{Final Bill} & \textbf{In-Stock Sizes} \\" "\n"
             r"\midrule" "\n"
             + "\n".join(rows) + "\n"
             r"\bottomrule" "\n"
@@ -708,7 +868,7 @@ async def cmd_debug_last(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     payload = json.dumps(LAST_RAW_DEBUG, indent=2, default=str)[:3500]
     await update.message.reply_text(
-        f"🛠️ <b>Last Live Fetch Debug:</b>\n<pre>{html.escape(payload)}</pre>",
+        f"🛠️ <b>Last Live Fetch Debug:</b>\n<blockquote><code>{html.escape(payload)}</code></blockquote>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -732,11 +892,13 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         if not isinstance(cookies, list):
             raise ValueError("JSON must be a list of cookie objects")
-        save_cookies(cookies)
+        prof_name = os.path.splitext(doc.file_name or "")[0]
+        idx, total = add_cookie_profile(prof_name, cookies)
+        text, kb = _render_cookie_manager()
         await update.message.reply_text(
-            f"✅ <b>{len(cookies)} Ajio session cookies saved!</b>",
+            f"✅ <b>Cookie Account #{idx + 1} added</b> ({len(cookies)} cookies · Total: {total})\n\n" + text,
             parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")]]),
+            reply_markup=kb,
         )
     except Exception as exc:
         await update.message.reply_text(f"❌ Invalid cookies JSON: {exc}")
@@ -751,26 +913,30 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         state_obj = PENDING_INPUT.pop(chat_id)
         mode = state_obj.get("mode")
 
-        if mode == "scraperapi":
-            key = text.strip()
+        if mode == "scraperapi_add":
+            raw_keys = [k.strip() for k in re.split(r"[\s,;]+", text) if len(k.strip()) >= 12]
+            if not raw_keys:
+                PENDING_INPUT[chat_id] = state_obj
+                await update.message.reply_text("❌ Valid ScraperAPI key paste karein (ya /cancel karein).")
+                return
+            wait = await update.message.reply_text(f"🧪 {len(raw_keys)} key(s) add aur verify ho rahi hain...")
             db = SessionLocal()
             try:
-                set_setting(db, "scraperapi_key", key)
+                _, added_cnt = _add_scraperapi_keys(db, raw_keys)
+                mgr_text, kb = await _render_api_manager(db)
             finally:
                 db.close()
-            ok, info = await check_scraperapi_credits(key)
-            badge = "✅ Verified!" if ok else "⚠️ Saved (check key)"
-            await update.message.reply_text(
-                f"🚀 <b>ScraperAPI Key {badge}</b>\n<blockquote><code>{html.escape(info)}</code></blockquote>\nAb koi bhi Ajio app ya web link paste karein!",
+            await wait.edit_text(
+                f"✅ <b>{added_cnt} new API key(s) added!</b>\n\n" + mgr_text,
                 parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Main Menu", callback_data="menu:home", style="success")]]),
+                reply_markup=kb,
             )
             return
 
         if mode == "fees":
             nums = re.findall(r"\d+", text)
             if len(nums) != 3:
-                await update.message.reply_text("❌ 3 numbers bhejein: `delivery_fee free_min platform_fee` (e.g. `99 799 19`)", parse_mode=ParseMode.MARKDOWN)
+                await update.message.reply_text("❌ 3 numbers bhejein: `delivery_fee free_min platform_fee` (e.g. `49 799 23`)", parse_mode=ParseMode.MARKDOWN)
                 return
             db = SessionLocal()
             try:
@@ -779,23 +945,22 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 set_setting(db, "platform_fee", nums[2])
             finally:
                 db.close()
-            await update.message.reply_text(f"✅ Fees updated! Delivery ₹{nums[0]} (Free ≥ ₹{nums[1]}) | Platform ₹{nums[2]}")
+            await update.message.reply_text(f"✅ Fees updated! Delivery ₹{nums[0]} (FREE with coupon / ≥ ₹{nums[1]}) | Platform ₹{nums[2]}")
             return
 
-        if mode == "price" and text.isdigit():
+        if mode == "alert_price":
+            digits = re.sub(r"[^\d]", "", text)
+            if not digits:
+                PENDING_INPUT[chat_id] = state_obj
+                await update.message.reply_text("❌ Valid price number type karein (e.g. `350`) ya /cancel karein.", parse_mode=ParseMode.MARKDOWN)
+                return
             pid = state_obj["product_id"]
-            target = int(text)
+            target = int(digits)
             db = SessionLocal()
             try:
                 p = db.query(Product).filter(Product.id == pid).first()
                 if p:
-                    db.add(Alert(chat_id=chat_id, product_id=p.id, alert_type="price", target_price=target, is_active=True))
-                    db.commit()
-                    await update.message.reply_text(
-                        f"✅ <b>Price Alert Set!</b>\n{html.escape(p.brand)} — {html.escape(p.title)}\nTarget: ≤ <b>₹{target:,}</b>",
-                        parse_mode=ParseMode.HTML,
-                        reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")]]),
-                    )
+                    await _prompt_alert_size_step(update.message.reply_text, p, target)
             finally:
                 db.close()
             return
@@ -852,14 +1017,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(buttons[:14]))
 
 
-
 def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
     coupons = json.loads(p.coupons_json or "[]")
-    delivery_cfg, free_min_cfg, platform_cfg = _get_fee_config(db)
-    eff_deliv = p.delivery_fee if p.delivery_fee else delivery_cfg
-    eff_plat = p.platform_fee if p.platform_fee else platform_cfg
+    d_cfg, free_min_cfg, p_cfg = _get_fee_config(db)
     bill = calculate_final_bill(
-        p.current_price, coupons, eff_deliv, free_min_cfg, eff_plat, selected_coupon=selected_coupon
+        p.current_price, coupons, d_cfg, free_min_cfg, p_cfg, selected_coupon=selected_coupon
     )
     evs = bill["evaluated_coupons"]
     active_code = bill["best_coupon_code"].upper()
@@ -872,7 +1034,7 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
         if ev["is_free_deliv"] and ev["eligible"]:
             lines.append(f"• <code>{esc_code}</code> — <b>FREE Delivery</b> ✅")
         elif ev["eligible"] and ev["savings"] > 0:
-            fp = max(0, p.current_price - ev["savings"]) + bill["delivery_fee"] + bill["platform_fee"]
+            fp = max(0, p.current_price - ev["savings"]) + bill["platform_fee"]
             is_active = (code.upper() == active_code)
             mark = "✅ " if is_active else "• "
             lines.append(f"{mark}<code>{esc_code}</code> (-₹{ev['savings']:,}) → <b>Final ₹{fp:,}</b>")
@@ -895,7 +1057,7 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
 
     body = "\n".join(lines[:7]) if lines else "• Is product par koi active coupon nahi hai."
     note = f"\n⚠️ <i>{html.escape(bill['coupon_note'])}</i>" if bill["coupon_note"] else ""
-    deliv_s = "FREE" if "FREE" in bill["delivery_reason"] else (f"₹{bill['delivery_fee']}" if bill["delivery_fee"] > 0 else "Ajio Bag")
+    deliv_s = "FREE" if bill["delivery_fee"] == 0 else f"₹{bill['delivery_fee']}"
     plat_s = f" · Platform ₹{bill['platform_fee']}" if bill["platform_fee"] > 0 else ""
 
     msg = (
@@ -910,10 +1072,10 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
     for i in range(0, len(coupon_btns[:6]), 2):
         rows.append(coupon_btns[i : i + 2])
     no_c_active = (selected_coupon == "__NONE__")
-    no_c_price = p.current_price + bill["delivery_fee"] + bill["platform_fee"]
+    no_c_bill = calculate_final_bill(p.current_price, coupons, d_cfg, free_min_cfg, p_cfg, selected_coupon="__NONE__")
     rows.append([
         styled_btn(
-            f"{'✅ ' if no_c_active else '🚫 '}No Coupon · ₹{no_c_price:,}",
+            f"{'✅ ' if no_c_active else '🚫 '}No Coupon · ₹{no_c_bill['final_payable']:,}",
             callback_data=f"apply_c:{p.id}:__NONE__",
             style="success" if no_c_active else "primary",
         )
@@ -928,7 +1090,10 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
 # ==================== CALLBACK HANDLER ====================
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    try:
+        await q.answer()
+    except Exception:
+        pass
     chat_id = q.message.chat_id
     parts = (q.data or "").split(":")
     action = parts[0]
@@ -936,37 +1101,67 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     db = SessionLocal()
     try:
         if action == "cfg":
-            if not _is_admin(chat_id):
-                await q.message.reply_text("⛔ Admin only.")
-                return
             sub = parts[1]
             if sub == "cancel":
                 PENDING_INPUT.pop(chat_id, None)
                 await q.message.reply_text("❌ Cancelled.", reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")]]))
-            elif sub == "scraperapi":
-                PENDING_INPUT[chat_id] = {"mode": "scraperapi"}
+                return
+            if not _is_admin(chat_id):
+                await q.message.reply_text("⛔ Admin only.")
+                return
+
+            if sub == "api_menu":
+                wait = await q.message.reply_text("🧪 Saari API keys ke live credits check ho rahe hain...")
+                text, kb = await _render_api_manager(db)
+                await wait.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            elif sub == "api_add":
+                PENDING_INPUT[chat_id] = {"mode": "scraperapi_add"}
                 await q.message.reply_text(
-                    "🚀 Apna <b>ScraperAPI Key</b> yahin chat mein paste kar dein:",
+                    f"🚀 Apna <b>ScraperAPI Key</b> paste karein (multiple keys new line mein bhej sakte hain — max {MAX_API_KEYS}):",
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
                 )
+            elif sub == "api_del":
+                idx = int(parts[2])
+                removed = _remove_scraperapi_key(db, idx)
+                text, kb = await _render_api_manager(db)
+                prefix = f"🗑️ <b>Removed Key #{idx + 1}</b> (<code>{html.escape(mask_api_key(removed or ''))}</code>)\n\n" if removed else ""
+                await _edit_card(q.message, prefix + text, kb)
+            elif sub == "api_clear":
+                _clear_scraperapi_keys(db)
+                text, kb = await _render_api_manager(db)
+                await _edit_card(q.message, "🧹 <b>All API Keys removed!</b>\n\n" + text, kb)
+            elif sub == "cookie_menu":
+                text, kb = _render_cookie_manager()
+                await q.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            elif sub == "cookie_add":
+                await q.message.reply_text(
+                    "🍪 Apni Ajio <code>.json</code> cookie file yahin chat mein attach/send karein — wo automatically Cookie Accounts list mein add ho jayegi!",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup([[styled_btn("⬅️ Cookies Manager", callback_data="cfg:cookie_menu", style="primary")]]),
+                )
+            elif sub == "ck_use":
+                idx = int(parts[2])
+                set_active_cookie_profile(idx)
+                text, kb = _render_cookie_manager()
+                await _edit_card(q.message, text, kb)
+            elif sub == "ck_del":
+                idx = int(parts[2])
+                removed_name = remove_cookie_profile(idx)
+                text, kb = _render_cookie_manager()
+                prefix = f"🗑️ <b>Removed:</b> <code>{html.escape(removed_name)}</code>\n\n" if removed_name else ""
+                await _edit_card(q.message, prefix + text, kb)
+            elif sub == "ck_clear":
+                clear_cookies()
+                text, kb = _render_cookie_manager()
+                await _edit_card(q.message, "🧹 <b>All Cookies removed!</b>\n\n" + text, kb)
             elif sub == "fees":
                 PENDING_INPUT[chat_id] = {"mode": "fees"}
                 await q.message.reply_text(
-                    "🚚 3 numbers bhejein: <code>delivery_fee free_min platform_fee</code>\nExample: <code>99 799 19</code>",
+                    "🚚 3 numbers bhejein: <code>delivery_fee free_min platform_fee</code>\nExample: <code>49 799 23</code>",
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
                 )
-            elif sub == "credits":
-                key = _get_scraperapi_key(db)
-                _, info = await check_scraperapi_credits(key)
-                await q.message.reply_text(f"🧪 <b>ScraperAPI Credits:</b>\n<blockquote><code>{html.escape(info)}</code></blockquote>", parse_mode=ParseMode.HTML)
-            elif sub == "clear_cookies":
-                clear_cookies()
-                await q.message.reply_text("🍪 Ajio cookies clear ho gayi hain.", reply_markup=settings_menu_keyboard())
-            elif sub == "clear_key":
-                set_setting(db, "scraperapi_key", "")
-                await q.message.reply_text("🗑️ ScraperAPI Key reset ho gayi hai.", reply_markup=settings_menu_keyboard())
 
         elif action == "menu":
             sub = parts[1]
@@ -1046,9 +1241,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             p = db.query(Product).filter(Product.id == pid).first()
             if not p:
                 return
-            wait = await q.message.reply_text("📸 Live Ajio web page screenshot capture ho raha hai (10–15 sec)...")
-            sapi_key = _get_scraperapi_key(db)
-            png, err = await fetch_ajio_page_screenshot(p.url, scraperapi_key=sapi_key)
+            wait = await q.message.reply_text("📸 Live Ajio web page screenshot capture ho raha hai (15–25 sec)...")
+            sapi_keys = _get_scraperapi_keys(db)
+            png, err = await fetch_ajio_page_screenshot(p.url, scraperapi_keys=sapi_keys)
             if png:
                 await q.message.reply_photo(
                     photo=io.BytesIO(png),
@@ -1061,70 +1256,66 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 await wait.edit_text(f"❌ Screenshot error: {err}")
 
-        elif action == "graph":
-            pid, days = int(parts[1]), int(parts[2])
-            p = db.query(Product).filter(Product.id == pid).first()
-            if not p:
-                return
-            snaps = db.query(PriceSnapshot).filter(PriceSnapshot.product_id == pid).order_by(PriceSnapshot.recorded_at.asc()).all()
-            points = [(s.recorded_at, s.selling_price) for s in snaps] or [(datetime.now(timezone.utc), p.current_price)]
-            png_bytes = generate_price_chart_png(
-                p.brand, p.title, points, days=days, mrp=p.mrp, final_payable=p.final_payable
-            )
-            note = "\nℹ️ Abhi 1st snapshot hai — har auto-check ke baad live history graph banega!" if len(points) < 2 else ""
-            cap = (
-                f"📊 {p.brand} — {p.title[:45]} ({days}D)\n"
-                f"Now: ₹{p.current_price:,} | High: ₹{p.all_time_high:,} | Low: ₹{p.all_time_low:,} | Points: {len(points)}"
-                f"{note}"
-            )
-            await q.message.reply_photo(photo=io.BytesIO(png_bytes), caption=cap)
-
-        elif action == "al_price":
+        elif action == "al_start":
             pid = int(parts[1])
             p = db.query(Product).filter(Product.id == pid).first()
             if not p:
                 return
-            PENDING_INPUT[chat_id] = {"mode": "price", "product_id": pid}
+            PENDING_INPUT[chat_id] = {"mode": "alert_price", "product_id": pid}
             p10 = max(1, int(round(p.current_price * 0.90)))
             p20 = max(1, int(round(p.current_price * 0.80)))
             kb = InlineKeyboardMarkup(
                 [
-                    [styled_btn(f"-10% (₹{p10:,})", callback_data=f"set_p:{pid}:{p10}", style="primary"),
-                     styled_btn(f"-20% (₹{p20:,})", callback_data=f"set_p:{pid}:{p20}", style="primary")],
-                    [styled_btn(f"🔥 All-Time Low (₹{p.all_time_low:,})", callback_data=f"set_p:{pid}:{p.all_time_low}", style="success")],
+                    [styled_btn(f"✅ Current Price (₹{p.current_price:,})", callback_data=f"al_p:{pid}:{p.current_price}", style="success")],
+                    [styled_btn(f"📉 -10% (₹{p10:,})", callback_data=f"al_p:{pid}:{p10}", style="primary"),
+                     styled_btn(f"📉 -20% (₹{p20:,})", callback_data=f"al_p:{pid}:{p20}", style="primary")],
+                    [styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")],
                 ]
             )
-            await q.message.reply_text(f"📉 <b>{html.escape(p.brand)}</b> ka target price select karein ya sidha number type karein:", parse_mode=ParseMode.HTML, reply_markup=kb)
+            await q.message.reply_text(
+                f"🔔 <b>Step 1/2 — Target Price chunein</b>\n"
+                f"🛍️ {html.escape(p.brand)} — {html.escape(p.title[:45])}\n"
+                f"Live Price: <b>₹{p.current_price:,}</b>\n\n"
+                f"Button select karein ya apna custom price number type karein:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
 
-        elif action == "set_p":
+        elif action == "al_p":
             pid, target = int(parts[1]), int(parts[2])
             PENDING_INPUT.pop(chat_id, None)
             p = db.query(Product).filter(Product.id == pid).first()
             if p:
-                db.add(Alert(chat_id=chat_id, product_id=pid, alert_type="price", target_price=target, is_active=True))
-                db.commit()
-                await q.message.reply_text(f"✅ Alert set! Jab <b>{html.escape(p.brand)}</b> ≤ <b>₹{target:,}</b> hoga, turant message aayega.", parse_mode=ParseMode.HTML)
+                await _prompt_alert_size_step(q.message.edit_text, p, target)
 
-        elif action == "al_size":
-            pid = int(parts[1])
-            p = db.query(Product).filter(Product.id == pid).first()
-            if not p:
-                return
-            sizes = json.loads(p.sizes_json or "[]")
-            oos = [s["size"] for s in sizes if not s.get("in_stock")]
-            if not oos:
-                await q.message.reply_text("✅ Is product ke saare sizes abhi In Stock hain (ya size info nahi mili).")
-                return
-            kb = InlineKeyboardMarkup([[styled_btn(f"🔔 Notify Size {sz}", callback_data=f"set_sz:{pid}:{sz}", style="success")] for sz in oos[:10]])
-            await q.message.reply_text("Kaunse Out-of-Stock size ka restock alert lagana hai?", reply_markup=kb)
-
-        elif action == "set_sz":
-            pid, sz = int(parts[1]), parts[2]
+        elif action == "al_save":
+            pid, target, sz = int(parts[1]), int(parts[2]), parts[3]
+            PENDING_INPUT.pop(chat_id, None)
             p = db.query(Product).filter(Product.id == pid).first()
             if p:
-                db.add(Alert(chat_id=chat_id, product_id=pid, alert_type="restock", target_size=sz, is_active=True))
+                db.add(
+                    Alert(
+                        chat_id=chat_id,
+                        product_id=pid,
+                        alert_type="combo",
+                        target_price=target,
+                        target_size=sz,
+                        is_active=True,
+                    )
+                )
                 db.commit()
-                await q.message.reply_text(f"✅ Size Restock Alert set! Size <b>{html.escape(sz)}</b> back in stock hote hi message aayega.", parse_mode=ParseMode.HTML)
+                sz_lbl = "Any Size (All)" if sz == "ALL" else f"Size {sz}"
+                await q.message.edit_text(
+                    f"✅ <b>Alert Saved!</b>\n"
+                    f"<blockquote>"
+                    f"🛍️ <b>{html.escape(p.brand)}</b> — {html.escape(p.title[:45])}\n"
+                    f"💰 <b>Price:</b> ≤ ₹{target:,}\n"
+                    f"👟 <b>Size:</b> {html.escape(sz_lbl)}"
+                    f"</blockquote>\n"
+                    f"Condition match hote hi turant notification aayega!",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")]]),
+                )
 
         elif action == "untrack":
             pid = int(parts[1])
@@ -1168,7 +1359,13 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE) -> int:
                         continue
 
                 reason = ""
-                if al.alert_type == "price" and al.target_price and prod.current_price <= al.target_price:
+                if al.alert_type == "combo":
+                    price_ok = (al.target_price is None) or (prod.current_price <= al.target_price)
+                    size_ok = (not al.target_size) or (al.target_size == "ALL") or (al.target_size in in_stock_sizes)
+                    if price_ok and size_ok:
+                        sz_txt = "All Sizes" if (not al.target_size or al.target_size == "ALL") else f"Size {html.escape(al.target_size)} In Stock"
+                        reason = f"🔔 <b>ALERT MATCHED!</b> ₹{prod.current_price:,} (≤ ₹{al.target_price:,}) · {sz_txt}"
+                elif al.alert_type == "price" and al.target_price and prod.current_price <= al.target_price:
                     reason = f"📉 <b>PRICE DROP ALERT!</b> Now ₹{prod.current_price:,} (Target ≤ ₹{al.target_price:,})"
                 elif al.alert_type == "restock" and al.target_size and al.target_size in in_stock_sizes:
                     reason = f"👟 <b>SIZE BACK IN STOCK!</b> Size {html.escape(al.target_size)} available at ₹{prod.current_price:,}"
@@ -1176,7 +1373,7 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE) -> int:
                 if not reason:
                     continue
 
-                msg = f"🔔 {reason}\n\n" + format_product_card(prod)
+                msg = f"{reason}\n\n" + format_product_card(prod, db=db)
                 try:
                     await context.bot.send_message(chat_id=al.chat_id, text=msg, parse_mode=ParseMode.HTML, reply_markup=product_keyboard(prod))
                     al.last_triggered_at = now
@@ -1198,9 +1395,9 @@ async def post_init(app: Application) -> None:
             BotCommand("list", "My Tracked Watchlist"),
             BotCommand("alerts", "Active Price & Size Alerts"),
             BotCommand("checknow", "Check All Tracked Products Live"),
-            BotCommand("settings", "Settings (API Key, Fees, Speed)"),
-            BotCommand("setkey", "Set ScraperAPI Key"),
-            BotCommand("credits", "Check Remaining ScraperAPI Credits"),
+            BotCommand("settings", "Settings (API Keys, Cookies, Fees)"),
+            BotCommand("setkey", "Add ScraperAPI Key(s) to Pool"),
+            BotCommand("credits", "Check Credits of All API Keys"),
             BotCommand("setinterval", "Set Auto-Check Speed (1-60 min)"),
             BotCommand("setfees", "Set Delivery & Platform Fees"),
             BotCommand("export_csv", "Export Watchlist as CSV"),
@@ -1218,7 +1415,17 @@ def main():
     init_db()
     start_health_server()
 
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(post_init).build()
+    async def _on_error(update_obj, ctx):
+        logger.warning("Handled Telegram error: %s", ctx.error)
+
+    app = (
+        Application.builder()
+        .token(TELEGRAM_BOT_TOKEN)
+        .concurrent_updates(True)
+        .post_init(post_init)
+        .build()
+    )
+    app.add_error_handler(_on_error)
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("settings", cmd_settings))

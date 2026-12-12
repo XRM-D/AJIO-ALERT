@@ -46,7 +46,7 @@ class Product(Base):
     coupons_json = Column(Text, default="[]")
     sizes_json = Column(Text, default="[]")
     delivery_fee = Column(Integer, default=0)
-    platform_fee = Column(Integer, default=19)
+    platform_fee = Column(Integer, default=23)
     final_payable = Column(Integer, default=0)
     best_coupon_code = Column(String(100), default="")
     best_coupon_savings = Column(Integer, default=0)
