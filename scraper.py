@@ -32,6 +32,21 @@ def is_product_out_of_stock(sizes: List[Dict[str, Any]]) -> bool:
         return False
     return not any(bool(s.get("in_stock")) for s in sizes)
 
+_SHARED_CLIENT: Optional[httpx.AsyncClient] = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    """Reuses a shared HTTP/1.1+2 connection pool to eliminate repeat TLS handshake latency."""
+    global _SHARED_CLIENT
+    if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed:
+        _SHARED_CLIENT = httpx.AsyncClient(
+            timeout=httpx.Timeout(45.0, connect=10.0),
+            follow_redirects=True,
+            limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
+        )
+    return _SHARED_CLIENT
+
+
 DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -59,7 +74,10 @@ def _rotate_keys(keys: List[str]) -> List[str]:
     if not clean:
         env_k = os.getenv("SCRAPERAPI_KEY", "").strip()
         if env_k:
-            clean.append(env_k)
+            for part in re.split(r"[\s,;]+", env_k):
+                if part.strip() and part.strip() not in seen:
+                    seen.add(part.strip())
+                    clean.append(part.strip())
     if len(clean) <= 1:
         return clean
     idx = _KEY_RR_IDX % len(clean)
@@ -183,17 +201,59 @@ def extract_ajio_sku(url: str) -> str:
     return clean.split("/")[-1] or "unknown_sku"
 
 
-# ==================== MULTI-COOKIE PROFILE MANAGEMENT ====================
+# ==================== MULTI-COOKIE PROFILE MANAGEMENT (DB PERSISTENT) ====================
+def _db_read_cookie_pool() -> Optional[Dict[str, Any]]:
+    try:
+        from database import SessionLocal, get_setting_str
+        db = SessionLocal()
+        try:
+            raw = get_setting_str(db, "ajio_cookies_pool_json", "")
+            if raw:
+                data = json.loads(raw)
+                if isinstance(data, dict) and isinstance(data.get("profiles"), list):
+                    return data
+        finally:
+            db.close()
+    except Exception:
+        pass
+    return None
+
+
+def _db_write_cookie_pool(pool: Dict[str, Any]) -> None:
+    try:
+        from database import SessionLocal, set_setting
+        db = SessionLocal()
+        try:
+            set_setting(db, "ajio_cookies_pool_json", json.dumps(pool))
+        finally:
+            db.close()
+    except Exception:
+        pass
+
+
 def _save_cookie_pool(pool: Dict[str, Any]) -> None:
-    with open(COOKIES_POOL_FILE, "w", encoding="utf-8") as f:
-        json.dump(pool, f, indent=2)
+    _db_write_cookie_pool(pool)
+    try:
+        with open(COOKIES_POOL_FILE, "w", encoding="utf-8") as f:
+            json.dump(pool, f, indent=2)
+    except Exception:
+        pass
 
 
 def load_cookie_pool() -> Dict[str, Any]:
     """
     Returns {"active": int, "profiles": [{"name": str, "cookies": list}, ...]}.
-    Automatically migrates legacy ajio_cookies.json or AJIO_COOKIES_JSON env var if pool doesn't exist yet.
+    Reads from persistent DB (BotSetting) first so cookies NEVER wipe on Render redeploy.
+    Falls back to local files / AJIO_COOKIES_JSON env var and auto-migrates into DB.
     """
+    db_data = _db_read_cookie_pool()
+    if db_data is not None:
+        profs = [p for p in db_data["profiles"] if isinstance(p, dict) and isinstance(p.get("cookies"), list)]
+        active = int(db_data.get("active", 0))
+        if profs and not (0 <= active < len(profs)):
+            active = 0
+        return {"active": active, "profiles": profs}
+
     if os.path.exists(COOKIES_POOL_FILE):
         try:
             with open(COOKIES_POOL_FILE, "r", encoding="utf-8") as f:
@@ -203,11 +263,12 @@ def load_cookie_pool() -> Dict[str, Any]:
                     active = int(data.get("active", 0))
                     if profs and not (0 <= active < len(profs)):
                         active = 0
-                    return {"active": active, "profiles": profs}
+                    pool = {"active": active, "profiles": profs}
+                    _db_write_cookie_pool(pool)
+                    return pool
         except Exception:
             pass
 
-    # Migrate legacy single file or env var
     legacy: List[Dict[str, Any]] = []
     if os.path.exists(COOKIES_FILE):
         try:
@@ -239,7 +300,7 @@ def load_cookie_pool() -> Dict[str, Any]:
 
 
 def add_cookie_profile(name: str, cookies: List[Dict[str, Any]]) -> Tuple[int, int]:
-    """Adds a new cookie profile to the pool and marks it active. Returns (profile_index, total_profiles)."""
+    """Adds a new cookie profile to the persistent pool and marks it active."""
     pool = load_cookie_pool()
     clean_name = (name or "").strip() or f"Account #{len(pool['profiles']) + 1}"
     pool["profiles"].append({"name": clean_name[:40], "cookies": cookies})
@@ -289,6 +350,7 @@ def save_cookies(cookies: List[Dict[str, Any]], name: str = "") -> None:
 
 
 def clear_cookies() -> None:
+    _db_write_cookie_pool({"active": 0, "profiles": []})
     for path in (COOKIES_POOL_FILE, COOKIES_FILE):
         if os.path.exists(path):
             try:
@@ -662,31 +724,31 @@ async def check_scraperapi_key_detail(api_key: str) -> Dict[str, Any]:
     if not key:
         return {"key": "", "masked": "Not Set", "ok": False, "remaining": 0, "limit": 0, "used": 0, "summary": "Key set nahi hai."}
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get("https://api.scraperapi.com/account", params={"api_key": key})
-            if resp.status_code == 200:
-                d = resp.json()
-                used = int(d.get("requestCount", 0) or 0)
-                limit = int(d.get("requestLimit", 0) or 0)
-                rem = max(0, limit - used)
-                return {
-                    "key": key,
-                    "masked": mask_api_key(key),
-                    "ok": True,
-                    "remaining": rem,
-                    "limit": limit,
-                    "used": used,
-                    "summary": f"{rem:,} / {limit:,} left (Used: {used:,})",
-                }
+        client = _get_http_client()
+        resp = await client.get("https://api.scraperapi.com/account", params={"api_key": key}, timeout=12.0)
+        if resp.status_code == 200:
+            d = resp.json()
+            used = int(d.get("requestCount", 0) or 0)
+            limit = int(d.get("requestLimit", 0) or 0)
+            rem = max(0, limit - used)
             return {
                 "key": key,
                 "masked": mask_api_key(key),
-                "ok": False,
-                "remaining": 0,
-                "limit": 0,
-                "used": 0,
-                "summary": f"HTTP {resp.status_code}",
+                "ok": True,
+                "remaining": rem,
+                "limit": limit,
+                "used": used,
+                "summary": f"{rem:,} / {limit:,} left (Used: {used:,})",
             }
+        return {
+            "key": key,
+            "masked": mask_api_key(key),
+            "ok": False,
+            "remaining": 0,
+            "limit": 0,
+            "used": 0,
+            "summary": f"HTTP {resp.status_code}",
+        }
     except Exception as exc:
         return {
             "key": key,
@@ -794,53 +856,52 @@ async def _fetch_via_scraperapi(
     ])
 
     last_err = ""
-    async with httpx.AsyncClient(timeout=65.0, follow_redirects=True) as client:
-        for label, params, send_hdrs in attempts:
+    client = _get_http_client()
+    for label, params, send_hdrs in attempts:
+        try:
+            resp = await client.get(
+                "https://api.scraperapi.com",
+                params=params,
+                headers=base_headers if send_hdrs else None,
+            )
+            if resp.status_code in (401, 403, 429):
+                return None, f"{label}: HTTP {resp.status_code} (key limit/auth)"
+            if resp.status_code != 200:
+                last_err = f"{label}: HTTP {resp.status_code}"
+                continue
+
+            text = resp.text or ""
+            if "access denied" in text[:1000].lower() or "errors.edgesuite.net" in text[:1000].lower():
+                last_err = f"{label}: Akamai Access Denied"
+                continue
+
             try:
-                resp = await client.get(
-                    "https://api.scraperapi.com",
-                    params=params,
-                    headers=base_headers if send_hdrs else None,
-                )
-                if resp.status_code in (401, 403, 429):
-                    return None, f"{label}: HTTP {resp.status_code} (key limit/auth)"
-                if resp.status_code != 200:
-                    last_err = f"{label}: HTTP {resp.status_code}"
-                    continue
-
-                text = resp.text or ""
-                if "access denied" in text[:1000].lower() or "errors.edgesuite.net" in text[:1000].lower():
-                    last_err = f"{label}: Akamai Access Denied"
-                    continue
-
-                try:
-                    data = resp.json()
-                    if isinstance(data, dict):
-                        LAST_RAW_DEBUG["source"] = label
-                        LAST_RAW_DEBUG["api_key"] = mask_api_key(scraperapi_key)
-                        LAST_RAW_DEBUG["sku"] = sku
-                        LAST_RAW_DEBUG["promotions_count"] = len(data.get("potentialPromotions") or [])
-                        LAST_RAW_DEBUG["keys"] = list(data.keys())[:25]
-                        parsed = _parse_ajio_pdp_dict(data, sku, label)
-                        if parsed:
-                            return parsed, ""
-                except Exception:
-                    pass
-
-                pdp_dict = _extract_preloaded_state(text)
-                if pdp_dict:
+                data = resp.json()
+                if isinstance(data, dict):
                     LAST_RAW_DEBUG["source"] = label
                     LAST_RAW_DEBUG["api_key"] = mask_api_key(scraperapi_key)
                     LAST_RAW_DEBUG["sku"] = sku
-                    LAST_RAW_DEBUG["keys"] = list(pdp_dict.keys())[:25]
-                    parsed = _parse_ajio_pdp_dict(pdp_dict, sku, label)
+                    LAST_RAW_DEBUG["promotions_count"] = len(data.get("potentialPromotions") or [])
+                    LAST_RAW_DEBUG["keys"] = list(data.keys())[:25]
+                    parsed = _parse_ajio_pdp_dict(data, sku, label)
                     if parsed:
                         return parsed, ""
+            except Exception:
+                pass
 
-                last_err = f"{label}: parsed 0 price"
-            except Exception as exc:
-                last_err = f"{label}: {exc}"
+            pdp_dict = _extract_preloaded_state(text)
+            if pdp_dict:
+                LAST_RAW_DEBUG["source"] = label
+                LAST_RAW_DEBUG["api_key"] = mask_api_key(scraperapi_key)
+                LAST_RAW_DEBUG["sku"] = sku
+                LAST_RAW_DEBUG["keys"] = list(pdp_dict.keys())[:25]
+                parsed = _parse_ajio_pdp_dict(pdp_dict, sku, label)
+                if parsed:
+                    return parsed, ""
 
+            last_err = f"{label}: parsed 0 price"
+        except Exception as exc:
+            last_err = f"{label}: {exc}"
     return None, last_err
 
 
@@ -960,22 +1021,23 @@ async def _playwright_readonly_screenshot(url: str, scraperapi_key: str) -> Tupl
 
 async def _scraperapi_screenshot(url: str, key: str) -> Tuple[Optional[bytes], str]:
     try:
-        async with httpx.AsyncClient(timeout=28.0, follow_redirects=True) as client:
-            resp = await client.get(
-                "https://api.scraperapi.com",
-                params={
-                    "api_key": key,
-                    "url": url,
-                    "country_code": "in",
-                    "device_type": "mobile",
-                    "premium": "true",
-                    "render": "true",
-                    "screenshot": "true",
-                },
-            )
-            if resp.status_code == 200 and resp.content[:8] == b"\x89PNG\r\n\x1a\n":
-                return resp.content, ""
-            return None, f"ScraperAPI HTTP {resp.status_code}"
+        client = _get_http_client()
+        resp = await client.get(
+            "https://api.scraperapi.com",
+            params={
+                "api_key": key,
+                "url": url,
+                "country_code": "in",
+                "device_type": "mobile",
+                "premium": "true",
+                "render": "true",
+                "screenshot": "true",
+            },
+            timeout=25.0,
+        )
+        if resp.status_code == 200 and resp.content[:8] == b"\x89PNG\r\n\x1a\n":
+            return resp.content, ""
+        return None, f"ScraperAPI HTTP {resp.status_code}"
     except Exception as exc:
         return None, str(exc)[:120]
 

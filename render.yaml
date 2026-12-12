@@ -10,15 +10,17 @@ services:
         sync: false
       - key: DATABASE_URL
         sync: false
+      - key: SCRAPERAPI_KEY
+        sync: false
       - key: AJIO_COOKIES_JSON
         sync: false
       - key: CHECK_INTERVAL_MINUTES
-        value: "60"
+        value: "5"
       - key: RETENTION_DAYS
         value: "730"
       - key: AJIO_DELIVERY_FEE
-        value: "99"
+        value: "49"
       - key: AJIO_FREE_DELIVERY_MIN
         value: "799"
       - key: AJIO_PLATFORM_FEE
-        value: "19"
+        value: "23"
