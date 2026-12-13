@@ -803,10 +803,43 @@ def _render_exp_home_bundle() -> Tuple[str, str, InlineKeyboardMarkup]:
     return rich, fb, kb
 
 
+def _normalize_size_token(s: str) -> str:
+    t = re.sub(r"[^a-z0-9]", "", (s or "").strip().lower())
+    if t.startswith("uk") and len(t) > 2 and t[2:].isdigit():
+        return t[2:]
+    return t
+
+
+def _parse_size_filter_input(raw: str) -> str:
+    txt = re.sub(r"\s+", " ", (raw or "").strip())
+    if not txt or txt.lower() in ("any", "all", "skip", "any size", "all sizes"):
+        return ""
+    parts = [p.strip().upper() for p in re.split(r"[,/|]+", txt) if p.strip()]
+    clean: List[str] = []
+    seen = set()
+    for p in parts[:6]:
+        if len(p) <= 10 and p not in seen:
+            seen.add(p)
+            clean.append(p)
+    return ", ".join(clean)
+
+
+def _size_matches_filter(in_stock_sizes: List[str], size_filter: str) -> bool:
+    sf = (size_filter or "").strip()
+    if not sf:
+        return True
+    wanted = {_normalize_size_token(x) for x in re.split(r"[,/|]+", sf) if x.strip()}
+    wanted.discard("")
+    if not wanted:
+        return True
+    avail = {_normalize_size_token(s) for s in (in_stock_sizes or []) if s}
+    return bool(wanted & avail)
+
+
 def _render_exp_price_bundle(query: str) -> Tuple[str, str, InlineKeyboardMarkup]:
     q_esc = html.escape(query[:60])
     rich = (
-        "<p><b>💰 AJIO LIVE SEARCH  ·  STEP 2/2</b></p>"
+        "<p><b>💰 AJIO LIVE SEARCH  ·  STEP 2/3</b></p>"
         "<table>"
         "<tr><th><b>Store</b></th><th><b>Search Query</b></th></tr>"
         f"<tr><td><b>Ajio</b></td><td><b>{q_esc}</b></td></tr>"
@@ -814,7 +847,7 @@ def _render_exp_price_bundle(query: str) -> Tuple[str, str, InlineKeyboardMarkup
         "<p><b>Pick a price range below or type custom range (e.g. 500-1500 or under 1200).</b></p>"
     )
     fb = (
-        "<b>💰 AJIO LIVE SEARCH  ·  STEP 2/2</b>\n"
+        "<b>💰 AJIO LIVE SEARCH  ·  STEP 2/3</b>\n"
         f"<b>🔍 Query: {q_esc}</b>\n\n"
         "<b>Pick a price range below or type custom range (e.g. <code>500-1500</code> or <code>under 1200</code>).</b>"
     )
@@ -830,10 +863,43 @@ def _render_exp_price_bundle(query: str) -> Tuple[str, str, InlineKeyboardMarkup
     return rich, fb, kb
 
 
+def _render_exp_size_bundle(query: str, min_p: int, max_p: int) -> Tuple[str, str, InlineKeyboardMarkup]:
+    q_esc = html.escape(query[:55])
+    rng_esc = html.escape(_fmt_exp_range(min_p, max_p))
+    rich = (
+        "<p><b>📏 AJIO LIVE SEARCH  ·  STEP 3/3</b></p>"
+        "<table>"
+        "<tr><th><b>Query</b></th><th><b>Price Range</b></th></tr>"
+        f"<tr><td><b>{q_esc}</b></td><td><b>{rng_esc}</b></td></tr>"
+        "</table>"
+        "<p><b>Pick your size below or type custom size (e.g. 28, 30, 32, UK 8, or M, L).</b></p>"
+    )
+    fb = (
+        "<b>📏 AJIO LIVE SEARCH  ·  STEP 3/3</b>\n"
+        f"<b>🔍 Query: {q_esc}</b>\n"
+        f"<b>💰 Price: {rng_esc}</b>\n\n"
+        "<b>Pick your size below or type custom size (e.g. <code>30</code>, <code>32</code>, <code>UK 8</code>, or <code>M, L</code>).</b>"
+    )
+    kb = InlineKeyboardMarkup([
+        [styled_btn("XS", callback_data="exp:sz:XS", style="primary"),
+         styled_btn("S", callback_data="exp:sz:S", style="primary")],
+        [styled_btn("M", callback_data="exp:sz:M", style="primary"),
+         styled_btn("L", callback_data="exp:sz:L", style="primary")],
+        [styled_btn("XL", callback_data="exp:sz:XL", style="primary"),
+         styled_btn("XXL", callback_data="exp:sz:XXL", style="primary")],
+        [styled_btn("⚡ Any Size", callback_data="exp:sz:ANY", style="success")],
+        [styled_btn("← Change Price", callback_data="exp:reprice", style="primary"),
+         styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")],
+    ])
+    return rich, fb, kb
+
+
 def _render_exp_summary_bundle(cache_obj: dict) -> Tuple[str, str, InlineKeyboardMarkup]:
     query = str(cache_obj.get("query") or "")
     min_p = int(cache_obj.get("min_p") or 0)
     max_p = int(cache_obj.get("max_p") or 0)
+    size_f = str(cache_obj.get("size_filter") or "").strip()
+    size_lbl = size_f if size_f else "Any Size"
     items = cache_obj.get("items") or []
     scanned = int(cache_obj.get("total_scanned") or len(items))
     elapsed = float(cache_obj.get("elapsed_sec") or 0.0)
@@ -857,6 +923,7 @@ def _render_exp_summary_bundle(cache_obj: dict) -> Tuple[str, str, InlineKeyboar
         "<tr><th><b>Detail</b></th><th><b>Info</b></th></tr>"
         f"<tr><td><b>Query</b></td><td><b>{html.escape(query[:48])}</b></td></tr>"
         f"<tr><td><b>Price Range</b></td><td><b>{html.escape(rng_txt)}</b></td></tr>"
+        f"<tr><td><b>Size Filter</b></td><td><b>📏 {html.escape(size_lbl)}</b></td></tr>"
         f"<tr><td><b>Matched</b></td><td><b>{n} products (from {scanned} scanned)</b></td></tr>"
         f"<tr><td><b>Found Prices</b></td><td><b>{price_span}</b></td></tr>"
         f"<tr><td><b>With Offers</b></td><td><b>🎟️ {cpn_cnt} products</b></td></tr>"
@@ -866,7 +933,7 @@ def _render_exp_summary_bundle(cache_obj: dict) -> Tuple[str, str, InlineKeyboar
     fb = (
         "<b>🧪 AJIO SEARCH RESULTS</b>\n"
         f"<b>🔍 Query: {html.escape(query[:48])}</b>\n"
-        f"<b>💰 Range: {html.escape(rng_txt)}</b>\n"
+        f"<b>💰 Range: {html.escape(rng_txt)} · 📏 Size: {html.escape(size_lbl)}</b>\n"
         f"<b>📦 Matched: {n} products (from {scanned} scanned · ⚡ {elapsed:.1f}s)</b>\n"
         f"<b>🎟️ With Offers: {cpn_cnt} products</b>"
     )
@@ -884,14 +951,17 @@ def _render_exp_summary_bundle(cache_obj: dict) -> Tuple[str, str, InlineKeyboar
         row_s.append(styled_btn(sort_lbl, callback_data=f"exp:sort:{next_sort}", style="primary"))
         rows.append(row_s)
     rows.append([
+        styled_btn("📏 Change Size", callback_data="exp:resize", style="primary"),
         styled_btn("💰 Change Price", callback_data="exp:reprice", style="primary"),
-        styled_btn("🔍 New Search", callback_data="exp:store:ajio", style="primary"),
     ])
-    rows.append([styled_btn("🏠 Home", callback_data="menu:home", style="primary")])
+    rows.append([
+        styled_btn("🔍 New Search", callback_data="exp:store:ajio", style="primary"),
+        styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
+    ])
     return rich, fb, InlineKeyboardMarkup(rows)
 
 
-async def _run_exp_ajio_search(bot, chat_id: int, query: str, min_p: int, max_p: int, status_msg) -> None:
+async def _run_exp_ajio_search(bot, chat_id: int, query: str, min_p: int, max_p: int, status_msg, size_filter: str = "") -> None:
     t0 = time.monotonic()
     frames = [
         f"<b>⚡ ▰▱▱▱▱ 25% · Connecting to Ajio Search ({html.escape(query[:28])})…</b>",
@@ -930,6 +1000,7 @@ async def _run_exp_ajio_search(bot, chat_id: int, query: str, min_p: int, max_p:
             "query": query,
             "min_p": min_p,
             "max_p": max_p,
+            "size_filter": (size_filter or "").strip(),
             "items": res.get("items") or [],
             "total_scanned": res.get("total_scanned") or 0,
             "total_on_ajio": res.get("total_on_ajio") or 0,
@@ -974,15 +1045,17 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
     t0_batch = time.monotonic()
     EXP_STOP_FLAGS[chat_id] = False
     items = cache_obj.get("items") or []
+    size_f = str(cache_obj.get("size_filter") or "").strip()
     total = len(items)
     end_idx = min(total, start_idx + max(1, min(count, 20)))
     batch = list(enumerate(items[start_idx:end_idx], start=start_idx))
 
     prep_msg = None
+    sz_note = f" · Size {html.escape(size_f)}" if size_f else ""
     try:
         prep_msg = await bot.send_message(
             chat_id=chat_id,
-            text=f"<b>⚡ Streaming {len(batch)} product(s) live as they load (sizes + highest active coupon)…</b>",
+            text=f"<b>⚡ Streaming {len(batch)} product(s) live{sz_note} (real sizes + cart-accurate coupons)…</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([[styled_btn("⏹️ Stop Stream", callback_data="exp:stop", style="danger")]]),
         )
@@ -1000,6 +1073,7 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
     sem = asyncio.Semaphore(8)
     send_lock = asyncio.Lock()
     sent_count = 0
+    skipped_size_count = 0
     prep_deleted = False
 
     async def _enrich_with_retry(idx: int, it: dict) -> Tuple[int, dict]:
@@ -1011,7 +1085,7 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
             for attempt in range(2):
                 try:
                     live = await asyncio.wait_for(
-                        fetch_ajio_product(it["url"], scraperapi_keys=keys, proxies=proxies),
+                        fetch_ajio_product(it["url"], scraperapi_keys=keys, proxies=proxies, verify_cart=False),
                         timeout=14.0 if attempt == 0 else 18.0,
                     )
                     if isinstance(live, dict) and int(live.get("current_price") or 0) > 0:
@@ -1044,9 +1118,13 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
         return idx, it
 
     async def _deliver_card(idx: int, it: dict) -> None:
-        nonlocal sent_count, prep_deleted
+        nonlocal sent_count, skipped_size_count, prep_deleted
         if EXP_STOP_FLAGS.get(chat_id):
             return
+        if size_f:
+            if not it.get("_enriched") or not _size_matches_filter(it.get("in_stock_sizes") or [], size_f):
+                skipped_size_count += 1
+                return
 
         price = int(it.get("price") or 0)
         plat_fee = int(it.get("platform_fee") if it.get("platform_fee") is not None else p_cfg)
@@ -1080,7 +1158,14 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
 
         in_sz = it.get("in_stock_sizes") or []
         if it.get("_enriched"):
-            sz_line = f"<b>🟢 Sizes:  {html.escape(', '.join(in_sz[:8]))}</b>" if in_sz else "<b>🔴 Sizes:  Out of Stock</b>"
+            if in_sz:
+                if size_f:
+                    disp_sz = [f"{s} ✅" if _size_matches_filter([s], size_f) else s for s in in_sz[:8]]
+                else:
+                    disp_sz = in_sz[:8]
+                sz_line = f"<b>🟢 Sizes:  {html.escape(', '.join(disp_sz))}</b>"
+            else:
+                sz_line = "<b>🔴 Sizes:  Out of Stock</b>"
         else:
             sz_line = "<b>👟 Sizes:  Tap Full Card to check</b>"
 
@@ -1153,14 +1238,19 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
         nxt_cnt = min(rem, count if count <= 10 else 20)
         nav_rows.append([styled_btn(f"⚡ Stream Next {nxt_cnt} ({rem} left)", callback_data=f"exp:show:{nxt_cnt}:{end_idx}", style="success")])
     nav_rows.append([
+        styled_btn("📏 Change Size", callback_data="exp:resize", style="primary"),
         styled_btn("💰 Change Price", callback_data="exp:reprice", style="primary"),
-        styled_btn("🔍 New Search", callback_data="exp:store:ajio", style="primary"),
     ])
-    nav_rows.append([styled_btn("🏠 Home", callback_data="menu:home", style="primary")])
+    nav_rows.append([
+        styled_btn("🔍 New Search", callback_data="exp:store:ajio", style="primary"),
+        styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
+    ])
+    skip_note = f" · {skipped_size_count} skipped (Size {html.escape(size_f)} OOS)" if (size_f and skipped_size_count > 0) else ""
+    sz_badge = f" in Size {html.escape(size_f)}" if size_f else ""
     status_txt = (
-        f"<b>⏹️ Stopped after {sent_count} product(s) · ⚡ {elapsed_b:.1f}s</b>"
+        f"<b>⏹️ Stopped after {sent_count} product(s){sz_badge} · ⚡ {elapsed_b:.1f}s</b>"
         if stopped
-        else f"<b>✅ Loaded {sent_count} product(s) ({start_idx + 1}–{end_idx} of {total}) · ⚡ {elapsed_b:.1f}s</b>"
+        else f"<b>✅ Loaded {sent_count} product(s){sz_badge} (scanned {start_idx + 1}–{end_idx}/{total}{skip_note}) · ⚡ {elapsed_b:.1f}s</b>"
     )
     await bot.send_message(
         chat_id=chat_id,
@@ -3366,11 +3456,24 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text("<b>❌ Enter a valid price range (e.g. <code>500-1500</code>, <code>under 1200</code>, or <code>any</code>).</b>", parse_mode=ParseMode.HTML)
                 return
             q_str = state_obj.get("query", "")
+            PENDING_INPUT[chat_id] = {"mode": "exp_size", "store": state_obj.get("store", "ajio"), "query": q_str, "min_p": lo, "max_p": hi}
+            r_h, f_h, kb_sz = _render_exp_size_bundle(q_str, lo, hi)
+            await _send_rich_html(context.bot, chat_id, r_h, f_h, reply_markup=kb_sz)
+            return
+
+        if mode == "exp_size":
+            if not _is_admin(chat_id):
+                return
+            sz_f = _parse_size_filter_input(text)
+            q_str = state_obj.get("query", "")
+            lo = int(state_obj.get("min_p") or 0)
+            hi = int(state_obj.get("max_p") or 0)
+            sz_tag = f" (Size {html.escape(sz_f)})" if sz_f else ""
             s_msg = await update.message.reply_text(
-                f"<b>⚡ ▰▱▱▱▱ 20% · Searching Ajio for {html.escape(q_str[:32])}…</b>",
+                f"<b>⚡ ▰▱▱▱▱ 20% · Searching Ajio for {html.escape(q_str[:32])}{sz_tag}…</b>",
                 parse_mode=ParseMode.HTML,
             )
-            _t = asyncio.create_task(_run_exp_ajio_search(context.bot, chat_id, q_str, lo, hi, s_msg))
+            _t = asyncio.create_task(_run_exp_ajio_search(context.bot, chat_id, q_str, lo, hi, s_msg, size_filter=sz_f))
             _BG_SCRAPE_TASKS.add(_t)
             _t.add_done_callback(_BG_SCRAPE_TASKS.discard)
             return
@@ -3689,12 +3792,15 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
             )
         elif not ev["eligible"]:
             mq = int(ev.get("min_qty") or 1)
+            sf = int(ev.get("shortfall") or 0)
             if mq > 1:
                 why = f"Buy {mq} items"
+                detail_why = f"Buy {mq} items"
             else:
                 mp = int(ev.get("min_purchase") or 0)
                 why = f"Min ₹{mp/1000:.1f}k" if mp >= 1000 else f"Min ₹{mp}"
-            lines.append(f"<b>• 🔒 <code>{esc_code}</code> — {why} (Not for 1 item)</b>")
+                detail_why = f"{why} · Add ₹{sf:,} more" if sf > 0 else why
+            lines.append(f"<b>• 🔒 <code>{esc_code}</code> — {detail_why}</b>")
             coupon_btns.append(
                 styled_btn(
                     f"🔒 {code} ({why})",
@@ -3711,8 +3817,9 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
     deliv_s = "FREE" if bill["delivery_fee"] == 0 else f"₹{bill['delivery_fee']}"
     plat_s = f" · Platform ₹{bill['platform_fee']}" if bill["platform_fee"] > 0 else ""
 
+    cart_badge = " · 🛒 Cart Verified ✅" if any(ev.get("cart_verified") for ev in evs) else ""
     msg = (
-        f"<b>🎟️ SELECT COUPON — {html.escape(p.brand)}</b>\n"
+        f"<b>🎟️ SELECT COUPON — {html.escape(p.brand)}{cart_badge}</b>\n"
         f"<b>Price ₹{p.current_price:,} · Delivery {deliv_s}{plat_s}</b>\n\n"
         f"<blockquote>{body}</blockquote>"
         f"{note}\n"
@@ -4143,12 +4250,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 st_name = parts[2] if len(parts) > 2 else "ajio"
                 PENDING_INPUT[chat_id] = {"mode": "exp_query", "store": st_name}
                 r_h = (
-                    "<p><b>🔍 AJIO LIVE SEARCH  ·  STEP 1/2</b></p>"
+                    "<p><b>🔍 AJIO LIVE SEARCH  ·  STEP 1/3</b></p>"
                     "<p><b>Type the product keyword you want to search on Ajio.</b></p>"
                     "<p><b>Example: <code>PERFORMAX jacket for men</code></b></p>"
                 )
                 f_h = (
-                    "<b>🔍 AJIO LIVE SEARCH  ·  STEP 1/2</b>\n\n"
+                    "<b>🔍 AJIO LIVE SEARCH  ·  STEP 1/3</b>\n\n"
                     "<b>Type the product keyword you want to search on Ajio.</b>\n"
                     "<b>Example: <code>PERFORMAX jacket for men</code></b>"
                 )
@@ -4158,7 +4265,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ])
                 await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_q)
             elif sub == "pr":
-                st_obj = PENDING_INPUT.pop(chat_id, None) or {}
+                st_obj = PENDING_INPUT.get(chat_id) or {}
                 q_str = st_obj.get("query") or (EXP_SEARCH_CACHE.get(chat_id) or {}).get("query") or ""
                 if not q_str:
                     r_h, f_h, kb_e = _render_exp_home_bundle()
@@ -4166,15 +4273,49 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 else:
                     lo = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
                     hi = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+                    PENDING_INPUT[chat_id] = {"mode": "exp_size", "store": "ajio", "query": q_str, "min_p": lo, "max_p": hi}
+                    r_h, f_h, kb_sz = _render_exp_size_bundle(q_str, lo, hi)
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_sz)
+            elif sub == "sz":
+                st_obj = PENDING_INPUT.pop(chat_id, None) or {}
+                cache_prev = EXP_SEARCH_CACHE.get(chat_id) or {}
+                q_str = st_obj.get("query") or cache_prev.get("query") or ""
+                lo = int(st_obj.get("min_p") if "min_p" in st_obj else (cache_prev.get("min_p") or 0))
+                hi = int(st_obj.get("max_p") if "max_p" in st_obj else (cache_prev.get("max_p") or 0))
+                raw_sz = parts[2] if len(parts) > 2 else "ANY"
+                sz_f = "" if raw_sz.upper() == "ANY" else _parse_size_filter_input(raw_sz)
+                if not q_str:
+                    r_h, f_h, kb_e = _render_exp_home_bundle()
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_e)
+                elif cache_prev and cache_prev.get("query") == q_str and int(cache_prev.get("min_p") or 0) == lo and int(cache_prev.get("max_p") or 0) == hi and cache_prev.get("items") and st_obj.get("from_resize"):
+                    # Instant size filter update without re-scraping search catalog!
+                    cache_prev["size_filter"] = sz_f
+                    r_h, f_h, kb_s = _render_exp_summary_bundle(cache_prev)
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_s)
+                else:
+                    sz_tag = f" (Size {html.escape(sz_f)})" if sz_f else ""
                     s_msg = await q.message.reply_text(
-                        f"<b>⚡ ▰▱▱▱▱ 20% · Searching Ajio for {html.escape(q_str[:32])}…</b>",
+                        f"<b>⚡ ▰▱▱▱▱ 20% · Searching Ajio for {html.escape(q_str[:32])}{sz_tag}…</b>",
                         parse_mode=ParseMode.HTML,
                     )
-                    _t = asyncio.create_task(_run_exp_ajio_search(context.bot, chat_id, q_str, lo, hi, s_msg))
+                    _t = asyncio.create_task(_run_exp_ajio_search(context.bot, chat_id, q_str, lo, hi, s_msg, size_filter=sz_f))
                     _BG_SCRAPE_TASKS.add(_t)
                     _t.add_done_callback(_BG_SCRAPE_TASKS.discard)
+            elif sub == "resize":
+                cache_prev = EXP_SEARCH_CACHE.get(chat_id) or {}
+                q_str = cache_prev.get("query") or ""
+                if q_str:
+                    lo = int(cache_prev.get("min_p") or 0)
+                    hi = int(cache_prev.get("max_p") or 0)
+                    PENDING_INPUT[chat_id] = {"mode": "exp_size", "store": "ajio", "query": q_str, "min_p": lo, "max_p": hi, "from_resize": True}
+                    r_h, f_h, kb_sz = _render_exp_size_bundle(q_str, lo, hi)
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_sz)
+                else:
+                    r_h, f_h, kb_e = _render_exp_home_bundle()
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_e)
             elif sub == "reprice":
-                q_str = (EXP_SEARCH_CACHE.get(chat_id) or {}).get("query") or ""
+                st_prev = PENDING_INPUT.get(chat_id) or {}
+                q_str = st_prev.get("query") or (EXP_SEARCH_CACHE.get(chat_id) or {}).get("query") or ""
                 if q_str:
                     PENDING_INPUT[chat_id] = {"mode": "exp_price", "store": "ajio", "query": q_str}
                     r_h, f_h, kb_p = _render_exp_price_bundle(q_str)

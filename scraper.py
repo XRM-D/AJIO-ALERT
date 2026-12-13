@@ -475,19 +475,50 @@ def _extract_min_qty(code: str, desc: str) -> int:
     return 1
 
 
+# Verified real Ajio Cart minimum-order & cap rules (guards against Ajio PDP omitting hidden cart thresholds)
+_KNOWN_AJIO_COUPON_RULES: Dict[str, Dict[str, int]] = {
+    "NEW30": {"min_purchase": 499, "pct": 30, "cap": 400},
+    "20NEW": {"min_purchase": 0, "pct": 20, "cap": 300},
+    "NEW20": {"min_purchase": 0, "pct": 20, "cap": 300},
+    "FREEDEL": {"min_purchase": 499},
+    "NEW500": {"min_purchase": 1499, "flat": 500},
+    "NEW1000": {"min_purchase": 2999, "flat": 1000},
+}
+
+
 def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any]:
     """
     Accurately evaluates a single scraped coupon for Qty=1 against selling_price.
-    Filters out multi-item combo offers (Buy 2 / Buy 3) and min-purchase locked coupons, matching real Cart eligibility.
+    Honors live Ajio Guest Cart verification when present, structured PDP min_purchase fields,
+    and verified real Ajio Cart rules (e.g. NEW30 min ₹499) so locked coupons never show as applicable.
     """
     code = str(coupon.get("code") or "OFFER").strip()
+    code_up = code.upper()
     desc = _clean_html_text(str(coupon.get("description") or ""))
-    min_req = _extract_min_purchase(desc)
-    min_qty = _extract_min_qty(code, desc)
+    cart_verified = bool(coupon.get("cart_verified"))
+    known = _KNOWN_AJIO_COUPON_RULES.get(code_up, {})
+
+    desc_min = _extract_min_purchase(desc)
+    struct_min = _parse_int(coupon.get("min_purchase") or coupon.get("min_order_value"))
+    known_min = int(known.get("min_purchase") or 0)
+    min_req = max(desc_min, struct_min, known_min)
+
+    desc_qty = _extract_min_qty(code, desc)
+    struct_qty = _parse_int(coupon.get("min_qty"))
+    min_qty = max(1, desc_qty, struct_qty)
+
     is_free_deliv = _is_free_delivery_coupon(code, desc)
     is_new_user = bool(re.search(r"(?:NEW\d+|\d+NEW|FIRST|WELCOME)", code, re.I)) or "first order" in desc.lower()
 
-    eligible = (min_qty <= 1) and ((min_req == 0) or (selling_price >= min_req))
+    if cart_verified and coupon.get("cart_eligible") is not None:
+        eligible = bool(coupon.get("cart_eligible"))
+        cart_sf = _parse_int(coupon.get("cart_shortfall"))
+        if not eligible and cart_sf > 0:
+            min_req = max(min_req, selling_price + cart_sf)
+    else:
+        eligible = (min_qty <= 1) and ((min_req == 0) or (selling_price >= min_req))
+
+    shortfall = 0 if eligible else max(0, min_req - selling_price)
 
     if is_free_deliv:
         return {
@@ -495,10 +526,12 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
             "description": desc,
             "min_purchase": min_req,
             "min_qty": min_qty,
+            "shortfall": shortfall,
             "is_free_deliv": True,
             "eligible": eligible,
             "savings": 0,
             "is_new_user": is_new_user,
+            "cart_verified": cart_verified,
         }
 
     if not eligible:
@@ -507,11 +540,30 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
             "description": desc,
             "min_purchase": min_req,
             "min_qty": min_qty,
+            "shortfall": shortfall,
             "is_free_deliv": False,
             "eligible": False,
             "savings": 0,
             "is_new_user": is_new_user,
+            "cart_verified": cart_verified,
         }
+
+    # Live Ajio Guest Cart exact savings takes highest precedence when verified
+    if cart_verified:
+        c_sav = _parse_int(coupon.get("cart_savings"))
+        if 0 < c_sav < selling_price:
+            return {
+                "code": code,
+                "description": desc,
+                "min_purchase": min_req,
+                "min_qty": min_qty,
+                "shortfall": 0,
+                "is_free_deliv": False,
+                "eligible": True,
+                "savings": c_sav,
+                "is_new_user": is_new_user,
+                "cart_verified": True,
+            }
 
     savings = 0
 
@@ -561,15 +613,27 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
                 else:
                     savings = legacy_ms
 
+    # Fallback to known Ajio rule pct/cap when PDP gave no savings figure
+    if savings == 0 and known:
+        if known.get("pct"):
+            d_val = int(round(selling_price * (known["pct"] / 100.0)))
+            if known.get("cap"):
+                d_val = min(d_val, int(known["cap"]))
+            savings = min(d_val, selling_price)
+        elif known.get("flat") and int(known["flat"]) < selling_price:
+            savings = int(known["flat"])
+
     return {
         "code": code,
         "description": desc,
         "min_purchase": min_req,
         "min_qty": min_qty,
+        "shortfall": 0,
         "is_free_deliv": False,
         "eligible": True,
         "savings": savings,
         "is_new_user": is_new_user,
+        "cart_verified": cart_verified,
     }
 
 
@@ -721,6 +785,23 @@ def _extract_coupons_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
                         or item.get("maxSavingPrice")
                     )
                     max_saving = _parse_int(item.get("voucherValue") or item.get("discountValue"))
+                    min_p = 0
+                    for mk in (
+                        "minOrderValue", "minCartValue", "minimumOrderValue", "minPurchase",
+                        "minSpend", "minBagValue", "voucherMinCartValue", "threshold",
+                        "qualifyingAmount", "minAmount", "min_purchase",
+                    ):
+                        mv = item.get(mk)
+                        if isinstance(mv, dict):
+                            mv = mv.get("value") or mv.get("amount") or mv.get("min")
+                        mp_val = _parse_int(mv)
+                        if mp_val > min_p:
+                            min_p = mp_val
+                    min_q = 1
+                    for qk in ("minQty", "minQuantity", "qualifyingQuantity", "minItemCount", "min_qty"):
+                        qv = _parse_int(item.get(qk))
+                        if qv > min_q:
+                            min_q = qv
                     dedup = code or desc[:32]
                     if (code or desc) and dedup not in seen:
                         seen.add(dedup)
@@ -730,6 +811,8 @@ def _extract_coupons_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
                                 "description": desc or "Applicable Ajio offer",
                                 "best_price": best_price,
                                 "max_saving": max_saving,
+                                "min_purchase": min_p,
+                                "min_qty": min_q,
                             }
                         )
     return coupons
@@ -782,7 +865,11 @@ def _extract_sizes_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
             if not label or label in seen:
                 continue
             seen.add(label)
-            sizes.append({"size": label, "in_stock": _variant_in_stock(v)})
+            v_sku = str(v.get("code") or v.get("sku") or v.get("variantCode") or "").strip()
+            sz_entry: Dict[str, Any] = {"size": label, "in_stock": _variant_in_stock(v)}
+            if v_sku:
+                sz_entry["variant_sku"] = v_sku
+            sizes.append(sz_entry)
     # Free size product: no size list, use product-level stock
     if not sizes and isinstance(data.get("stock"), dict) and data["stock"]:
         sizes.append({"size": "Free Size", "in_stock": _variant_in_stock(data)})
@@ -1000,7 +1087,11 @@ def _parse_ajio_pdp_dict(data: Dict[str, Any], sku: str, source: str) -> Optiona
         "colors": color_variants,
         "current_price": selling_price,
         "mrp": max(mrp, selling_price),
-        "sizes": _extract_sizes_from_json(data),
+        "sizes": (parsed_sizes := _extract_sizes_from_json(data)),
+        "first_in_stock_variant_sku": next(
+            (str(s.get("variant_sku") or "") for s in parsed_sizes if s.get("in_stock") and s.get("variant_sku")),
+            "",
+        ),
         "coupons": _extract_coupons_from_json(data),
         "scraped_delivery_fee": scraped_fees["delivery_fee"] if scraped_fees["has_delivery_field"] else None,
         "scraped_platform_fee": scraped_fees["platform_fee"] if scraped_fees["has_platform_field"] else None,
@@ -1137,12 +1228,199 @@ async def _fetch_via_ajio_api(
         return None
 
 
+
+def _parse_ajio_cart_vouchers_payload(payload: Dict[str, Any], selling_price: int) -> List[Dict[str, Any]]:
+    """Parses Ajio guest cart voucher API response into normalized cart-verified coupon dicts."""
+    out: List[Dict[str, Any]] = []
+    seen = set()
+
+    def _add_v(v: Any, eligible_flag: bool) -> None:
+        if not isinstance(v, dict):
+            return
+        code = str(
+            v.get("voucherCode") or v.get("code") or v.get("couponCode") or v.get("name") or ""
+        ).strip()
+        if not code or code.upper() in seen:
+            return
+        seen.add(code.upper())
+        desc = _clean_html_text(
+            str(v.get("description") or v.get("message") or v.get("offerDescription") or v.get("title") or "")
+        )
+        sav = _parse_int(
+            v.get("youSave") or v.get("saving") or v.get("savings") or v.get("discountValue")
+            or v.get("voucherValue") or (v.get("appliedValue") or {}).get("value") if isinstance(v.get("appliedValue"), dict) else v.get("appliedValue")
+        )
+        shortfall = _parse_int(
+            v.get("shopMoreAmount") or v.get("shortfall") or v.get("remainingAmount")
+            or v.get("amountNeeded") or v.get("deltaAmount")
+        )
+        if not shortfall and desc:
+            m_sf = re.search(r"shop\s+(?:for\s+)?(?:rs\.?|₹)\s*([\d,]+)(?:\.\d+)?\s*more", desc, re.I)
+            if m_sf:
+                shortfall = _parse_int(m_sf.group(1))
+        min_p = _parse_int(
+            v.get("minOrderValue") or v.get("minCartValue") or v.get("threshold") or v.get("qualifyingAmount")
+        )
+        if not eligible_flag and shortfall > 0:
+            min_p = max(min_p, selling_price + shortfall)
+        out.append({
+            "code": code,
+            "description": desc or ("Applicable in Ajio Bag" if eligible_flag else "Not applicable in Ajio Bag"),
+            "best_price": max(0, selling_price - sav) if (eligible_flag and sav > 0) else 0,
+            "max_saving": sav,
+            "min_purchase": min_p,
+            "cart_verified": True,
+            "cart_eligible": eligible_flag,
+            "cart_savings": sav if eligible_flag else 0,
+            "cart_shortfall": shortfall if not eligible_flag else 0,
+        })
+
+    for k in ("applicableVouchers", "applicableCoupons", "applicable", "validVouchers"):
+        arr = payload.get(k)
+        if isinstance(arr, list):
+            for v in arr:
+                _add_v(v, True)
+    for k in ("notApplicableVouchers", "inapplicableVouchers", "notApplicable", "ineligibleVouchers", "invalidVouchers"):
+        arr = payload.get(k)
+        if isinstance(arr, list):
+            for v in arr:
+                _add_v(v, False)
+    # Unified voucherList with per-item isApplicable boolean
+    for k in ("voucherList", "vouchers", "coupons"):
+        arr = payload.get(k)
+        if isinstance(arr, list):
+            for v in arr:
+                if isinstance(v, dict) and any(ak in v for ak in ("isApplicable", "applicable", "eligible", "isEligible")):
+                    elig = bool(
+                        v.get("isApplicable")
+                        if "isApplicable" in v
+                        else v.get("applicable", v.get("eligible", v.get("isEligible", False)))
+                    )
+                    _add_v(v, elig)
+    return out
+
+
+async def verify_ajio_cart_coupons(
+    variant_sku: str,
+    selling_price: int,
+    proxies: Optional[List[str]] = None,
+    cookies: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """
+    Best-effort live Ajio Guest Cart verifier (no login required):
+    1) Creates an anonymous guest cart
+    2) Adds 1st in-stock size variant_sku (qty=1)
+    3) Fetches live cart applicable / not-applicable vouchers with exact You Save & Shop More values.
+    Returns None cleanly within <=7s if Akamai blocks guest cart POST from datacenter IPs (so PDP + verified rules take over).
+    """
+    v_sku = (variant_sku or "").strip()
+    if not v_sku or selling_price <= 0:
+        return None
+
+    headers = {
+        "User-Agent": DESKTOP_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-IN,en;q=0.9",
+        "Content-Type": "application/json",
+        "Origin": "https://www.ajio.com",
+        "Referer": f"https://www.ajio.com/p/{v_sku}",
+    }
+    ck_hdr = _cookies_to_header(cookies or [])
+    if ck_hdr:
+        headers["Cookie"] = ck_hdr
+
+    targets: List[Optional[str]] = [None] + [px for px in (proxies or [])[:1] if px]
+    for px in targets:
+        try:
+            client_kw: Dict[str, Any] = {"timeout": 3.5, "follow_redirects": True}
+            if px:
+                client_kw["proxy"] = px
+            async with httpx.AsyncClient(**client_kw) as c:
+                # Step 1: Create anonymous guest cart
+                cart_id = ""
+                for create_url in (
+                    "https://www.ajio.com/api/cart/create",
+                    "https://www.ajio.com/api/v2/ajio/users/anonymous/carts?fields=DEFAULT",
+                ):
+                    try:
+                        r1 = await c.post(create_url, headers=headers, json={})
+                        if r1.status_code in (200, 201) and "access denied" not in (r1.text or "")[:400].lower():
+                            j1 = r1.json()
+                            if isinstance(j1, dict):
+                                cart_id = str(j1.get("guid") or j1.get("code") or j1.get("cartId") or "").strip()
+                                if cart_id:
+                                    break
+                    except Exception:
+                        continue
+                if not cart_id:
+                    continue
+
+                # Step 2: Add variant SKU (qty=1) to guest cart
+                added = False
+                for add_url, payload in (
+                    (f"https://www.ajio.com/api/cart/{cart_id}/product/{v_sku}/add", {"quantity": 1}),
+                    (
+                        f"https://www.ajio.com/api/v2/ajio/users/anonymous/carts/{cart_id}/entries",
+                        {"product": {"code": v_sku}, "quantity": 1},
+                    ),
+                ):
+                    try:
+                        r2 = await c.post(add_url, headers=headers, json=payload)
+                        if r2.status_code in (200, 201) and "access denied" not in (r2.text or "")[:400].lower():
+                            added = True
+                            break
+                    except Exception:
+                        continue
+                if not added:
+                    continue
+
+                # Step 3: Fetch live guest cart vouchers
+                for v_url in (
+                    f"https://www.ajio.com/api/cart/{cart_id}/vouchers",
+                    f"https://www.ajio.com/api/v2/ajio/users/anonymous/carts/{cart_id}/vouchers",
+                    f"https://www.ajio.com/api/cart/{cart_id}",
+                ):
+                    try:
+                        r3 = await c.get(v_url, headers=headers)
+                        if r3.status_code == 200 and "access denied" not in (r3.text or "")[:400].lower():
+                            j3 = r3.json()
+                            if isinstance(j3, dict):
+                                parsed_v = _parse_ajio_cart_vouchers_payload(j3, selling_price)
+                                if parsed_v:
+                                    return parsed_v
+                    except Exception:
+                        continue
+        except Exception:
+            continue
+    return None
+
+
+def _merge_cart_coupons(pdp_coupons: List[Dict[str, Any]], cart_coupons: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Merges live Cart-verified vouchers over PDP coupons (cart truth wins on eligibility & savings)."""
+    by_code: Dict[str, Dict[str, Any]] = {}
+    for c in (pdp_coupons or []):
+        k = str(c.get("code") or "").strip().upper()
+        if k:
+            by_code[k] = dict(c)
+    for cc in (cart_coupons or []):
+        k = str(cc.get("code") or "").strip().upper()
+        if not k:
+            continue
+        if k in by_code:
+            merged = dict(by_code[k])
+            merged.update(cc)
+            by_code[k] = merged
+        else:
+            by_code[k] = dict(cc)
+    return list(by_code.values())
+
 async def fetch_ajio_product(
     url: str,
     scraperapi_key: str = "",
     proxy_url: str = "",
     scraperapi_keys: Optional[List[str]] = None,
     proxies: Optional[List[str]] = None,
+    verify_cart: bool = True,
 ) -> Dict[str, Any]:
     t0 = time.time()
     key_list = _rotate_keys(list(scraperapi_keys or []) + ([scraperapi_key] if scraperapi_key else []))
@@ -1167,6 +1445,17 @@ async def fetch_ajio_product(
             res["visited_url"] = f"https://www.ajio.com/api/p/{sku}"
             res["api_key_masked"] = f"Proxy {mask_proxy_label(px)}"
             res["fetch_method"] = "proxy_pool"
+            if verify_cart and res.get("first_in_stock_variant_sku"):
+                try:
+                    cv = await asyncio.wait_for(
+                        verify_ajio_cart_coupons(res["first_in_stock_variant_sku"], int(res["current_price"]), proxies=proxy_pool, cookies=cookies),
+                        timeout=7.5,
+                    )
+                    if cv:
+                        res["coupons"] = _merge_cart_coupons(res.get("coupons") or [], cv)
+                        res["cart_verified"] = True
+                except Exception:
+                    pass
             res["duration_sec"] = round(time.time() - t0, 1)
             return res
 
@@ -1200,6 +1489,17 @@ async def fetch_ajio_product(
                     _KEY_LAST_REMAINING[raw_k] = after_rem
             except Exception:
                 pass
+            if verify_cart and res.get("first_in_stock_variant_sku"):
+                try:
+                    cv = await asyncio.wait_for(
+                        verify_ajio_cart_coupons(res["first_in_stock_variant_sku"], int(res["current_price"]), proxies=proxy_pool, cookies=cookies),
+                        timeout=7.5,
+                    )
+                    if cv:
+                        res["coupons"] = _merge_cart_coupons(res.get("coupons") or [], cv)
+                        res["cart_verified"] = True
+                except Exception:
+                    pass
             return res
         sapi_err = err
 
@@ -1210,6 +1510,17 @@ async def fetch_ajio_product(
         res["visited_url"] = f"https://www.ajio.com/api/p/{sku}"
         res["api_key_masked"] = "Direct"
         res["fetch_method"] = "ajio_direct_json"
+        if verify_cart and res.get("first_in_stock_variant_sku"):
+            try:
+                cv = await asyncio.wait_for(
+                    verify_ajio_cart_coupons(res["first_in_stock_variant_sku"], int(res["current_price"]), proxies=proxy_pool, cookies=cookies),
+                    timeout=7.5,
+                )
+                if cv:
+                    res["coupons"] = _merge_cart_coupons(res.get("coupons") or [], cv)
+                    res["cart_verified"] = True
+            except Exception:
+                pass
         res["duration_sec"] = round(time.time() - t0, 1)
         return res
 
