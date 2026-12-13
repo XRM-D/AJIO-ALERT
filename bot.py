@@ -845,7 +845,9 @@ def _render_exp_summary_bundle(cache_obj: dict) -> Tuple[str, str, InlineKeyboar
         price_span = f"₹{lo_found:,} – ₹{hi_found:,}"
         cpn_cnt = sum(1 for it in items if it.get("coupon_savings", 0) > 0 or it.get("coupon_status"))
     else:
-        price_span = "—"
+        s_lo = int(cache_obj.get("scanned_min_price") or 0)
+        s_hi = int(cache_obj.get("scanned_max_price") or 0)
+        price_span = f"Catalog: ₹{s_lo:,} – ₹{s_hi:,}" if (s_lo > 0 and s_hi >= s_lo) else "None in range"
         cpn_cnt = 0
 
     rich = (
@@ -885,30 +887,34 @@ def _render_exp_summary_bundle(cache_obj: dict) -> Tuple[str, str, InlineKeyboar
 async def _run_exp_ajio_search(bot, chat_id: int, query: str, min_p: int, max_p: int, status_msg) -> None:
     t0 = time.monotonic()
     frames = [
-        f"<b>⚡ ▰▱▱▱▱ 25% · Searching Ajio for {html.escape(query[:32])}…</b>",
-        "<b>⚡ ▰▰▰▱▱ 65% · Filtering by price range &amp; offers…</b>",
-        "<b>⚡ ▰▰▰▰▱ 90% · Preparing product cards…</b>",
+        f"<b>⚡ ▰▱▱▱▱ 25% · Connecting to Ajio Search ({html.escape(query[:28])})…</b>",
+        "<b>⚡ ▰▰▱▱▱ 50% · Fetching live Ajio catalog…</b>",
+        f"<b>⚡ ▰▰▰▱▱ 75% · Filtering {_fmt_exp_range(min_p, max_p)} &amp; offers…</b>",
+        "<b>⚡ ▰▰▰▰▱ 92% · Counting matches &amp; building cards…</b>",
     ]
-    db = SessionLocal()
     try:
-        keys = _get_scraperapi_keys(db)
-        proxies = _get_working_proxies(db)
-    finally:
-        db.close()
+        db = SessionLocal()
+        try:
+            keys = _get_scraperapi_keys(db)
+            proxies = _get_proxies(db)
+        finally:
+            db.close()
 
-    try:
         res = await _run_with_spinner(
             bot,
             chat_id,
             status_msg,
             frames,
-            search_ajio_products(
-                query=query,
-                min_price=min_p,
-                max_price=max_p,
-                page_size=45,
-                scraperapi_keys=keys,
-                proxies=proxies,
+            asyncio.wait_for(
+                search_ajio_products(
+                    query=query,
+                    min_price=min_p,
+                    max_price=max_p,
+                    page_size=45,
+                    scraperapi_keys=keys,
+                    proxies=proxies,
+                ),
+                timeout=38.0,
             ),
         )
         elapsed = round(time.monotonic() - t0, 1)
@@ -920,6 +926,8 @@ async def _run_exp_ajio_search(bot, chat_id: int, query: str, min_p: int, max_p:
             "items": res.get("items") or [],
             "total_scanned": res.get("total_scanned") or 0,
             "total_on_ajio": res.get("total_on_ajio") or 0,
+            "scanned_min_price": int(res.get("scanned_min_price") or 0),
+            "scanned_max_price": int(res.get("scanned_max_price") or 0),
             "elapsed_sec": elapsed,
             "credits_used": int(res.get("credits_used") or 0),
         }

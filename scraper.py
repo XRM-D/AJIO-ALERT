@@ -1427,11 +1427,20 @@ def _parse_ajio_search_json(
             "rating_count": rating_cnt,
         })
 
+    all_scanned_prices = []
+    for prod in raw_products:
+        if isinstance(prod, dict):
+            po = prod.get("price") if isinstance(prod.get("price"), dict) else {}
+            pv = _parse_int(po.get("value") or po.get("formattedValue") or prod.get("price"))
+            if pv > 0:
+                all_scanned_prices.append(pv)
     items.sort(key=lambda x: x["price"])
     return {
         "items": items,
         "total_scanned": len(raw_products),
         "total_on_ajio": total_on_ajio,
+        "scanned_min_price": min(all_scanned_prices) if all_scanned_prices else 0,
+        "scanned_max_price": max(all_scanned_prices) if all_scanned_prices else 0,
     }
 
 
@@ -1480,49 +1489,18 @@ async def search_ajio_products(
 
     errors: List[str] = []
     client = _get_http_client()
-
-    # 1) Direct Ajio API (0 credits)
-    try:
-        r = await client.get(search_url, headers=headers, timeout=18.0)
-        if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
-            js = r.json()
-            if isinstance(js, dict) and isinstance(js.get("products"), list):
-                parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price)
-                parsed["source"] = "ajio_direct_search"
-                parsed["credits_used"] = 0
-                parsed["search_url"] = search_url
-                return parsed
-        errors.append(f"direct: HTTP {r.status_code}")
-    except Exception as exc:
-        errors.append(f"direct: {str(exc)[:60]}")
-
-    # 2) User proxies (0 credits)
-    for px in (proxies or [])[:3]:
-        try:
-            async with httpx.AsyncClient(proxy=px, timeout=16.0, follow_redirects=True) as pclient:
-                r = await pclient.get(search_url, headers=headers)
-            if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
-                js = r.json()
-                if isinstance(js, dict) and isinstance(js.get("products"), list):
-                    parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price)
-                    parsed["source"] = "proxy_ajio_search"
-                    parsed["credits_used"] = 0
-                    parsed["search_url"] = search_url
-                    return parsed
-        except Exception as exc:
-            errors.append(f"proxy: {str(exc)[:40]}")
-
-    # 3) ScraperAPI key rotation (Standard 1 cr -> Premium 10 cr)
     keys = [k.strip() for k in (scraperapi_keys or []) if k and k.strip()]
+
+    # Fast-path: When ScraperAPI keys exist, go STRAIGHT to ScraperAPI IN (2-4s, skips 20s+ Akamai hangs on Render US IP!)
     for key in keys:
         credits_spent = 0
-        for label, extra in (
-            ("sapi_ajio_search", {"country_code": "in", "device_type": "desktop"}),
-            ("sapi_ajio_search_prem", {"country_code": "in", "device_type": "desktop", "premium": "true"}),
+        for label, extra, t_out in (
+            ("sapi_ajio_search", {"country_code": "in", "device_type": "desktop"}, 15.0),
+            ("sapi_ajio_search_prem", {"country_code": "in", "device_type": "desktop", "premium": "true"}, 22.0),
         ):
             params = {"api_key": key, "url": search_url, **extra}
             try:
-                r = await client.get("https://api.scraperapi.com", params=params, timeout=30.0)
+                r = await client.get("https://api.scraperapi.com", params=params, timeout=t_out)
                 if r.status_code in (401, 403, 429):
                     errors.append(f"{label}: HTTP {r.status_code}")
                     break
@@ -1542,5 +1520,36 @@ async def search_ajio_products(
                     return parsed
             except Exception as exc:
                 errors.append(f"{label}: {str(exc)[:50]}")
+
+    # Fallback 1: Direct Ajio API (short 6s timeout so it never hangs)
+    try:
+        r = await client.get(search_url, headers=headers, timeout=6.0)
+        if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
+            js = r.json()
+            if isinstance(js, dict) and isinstance(js.get("products"), list):
+                parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price)
+                parsed["source"] = "ajio_direct_search"
+                parsed["credits_used"] = 0
+                parsed["search_url"] = search_url
+                return parsed
+        errors.append(f"direct: HTTP {r.status_code}")
+    except Exception as exc:
+        errors.append(f"direct: {str(exc)[:50]}")
+
+    # Fallback 2: User proxies (short 6s timeout, max 2 proxies)
+    for px in (proxies or [])[:2]:
+        try:
+            async with httpx.AsyncClient(proxy=px, timeout=6.0, follow_redirects=True) as pclient:
+                r = await pclient.get(search_url, headers=headers)
+            if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
+                js = r.json()
+                if isinstance(js, dict) and isinstance(js.get("products"), list):
+                    parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price)
+                    parsed["source"] = "proxy_ajio_search"
+                    parsed["credits_used"] = 0
+                    parsed["search_url"] = search_url
+                    return parsed
+        except Exception as exc:
+            errors.append(f"proxy: {str(exc)[:40]}")
 
     raise RuntimeError(f"Ajio search failed ({'; '.join(errors[-3:]) or 'blocked'})")
