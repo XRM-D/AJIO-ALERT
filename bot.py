@@ -669,17 +669,16 @@ def main_menu_caption(chat_id: int) -> Tuple[str, InlineKeyboardMarkup]:
 
     extra_line = ""
     if admin_flag and pending_count > 0:
-        extra_line = f"\n<b>Pending Requests · {pending_count}</b>"
+        extra_line = f"\n<b>⏳ Pending Requests · {pending_count}</b>"
     elif not admin_flag and daily_lim > 0:
-        extra_line = f"\n<b>Credits Today · {used_today} / {daily_lim}</b>"
+        extra_line = f"\n<b>⚡ Credits Today · {used_today} / {daily_lim}</b>"
 
     caption = (
-        "<b>DMRX ALERT</b>\n\n"
-        "Automated <b>24/7</b> price drop, restock &amp; coupon monitoring\n"
-        "across Ajio, Amazon, Flipkart, and Myntra.\n\n"
-        f"<b>Watchlist · {watch_count}     Active Alerts · {alert_count}</b>"
+        "<b>⚡ DMRX ALERT</b>\n\n"
+        "<b>🛡️ Automated 24/7 price drop, restock &amp; coupon monitoring across Ajio, Amazon, Flipkart &amp; Myntra.</b>\n\n"
+        f"<b>📦 Watchlist · {watch_count}   |   🔔 Alerts · {alert_count}</b>"
         f"{extra_line}\n\n"
-        "Send any product link to inspect live pricing."
+        "<b>🔗 Send any product link to inspect live pricing.</b>"
     )
     return caption, main_menu_keyboard(chat_id, pending_count=pending_count)
 
@@ -732,25 +731,25 @@ def main_menu_text(chat_id: int) -> str:
 
 def main_menu_keyboard(chat_id: int = 0, pending_count: int = 0) -> InlineKeyboardMarkup:
     rows = [
-        [styled_btn("+ Track Product", callback_data="menu:add", style="success")],
-        [styled_btn("Watchlist", callback_data="menu:list", style="primary"),
-         styled_btn("Alerts", callback_data="menu:alerts", style="primary")],
+        [styled_btn("➕ Track Product", callback_data="menu:add", style="success")],
+        [styled_btn("📋 Watchlist", callback_data="menu:list", style="primary"),
+         styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
     ]
     if chat_id and _is_admin(chat_id):
-        adm_lbl = f"Admin ({pending_count})" if pending_count > 0 else "Admin"
+        adm_lbl = f"👑 Admin ({pending_count})" if pending_count > 0 else "👑 Admin"
         rows.append([
             styled_btn(adm_lbl, callback_data="adm:dash", style="success" if pending_count > 0 else "primary"),
-            styled_btn("Logs", callback_data="menu:logs", style="primary"),
+            styled_btn("📜 Logs", callback_data="menu:logs", style="primary"),
         ])
         rows.append([
-            styled_btn("Settings", callback_data="menu:settings", style="primary"),
-            styled_btn("Refresh All", callback_data="menu:checknow", style="primary"),
+            styled_btn("⚙️ Settings", callback_data="menu:settings", style="primary"),
+            styled_btn("⚡ Refresh All", callback_data="menu:checknow", style="primary"),
         ])
         rows.append([
-            styled_btn("Help", callback_data="menu:help", style="primary"),
+            styled_btn("❓ Help", callback_data="menu:help", style="primary"),
         ])
     else:
-        rows.append([styled_btn("Help", callback_data="menu:help", style="primary")])
+        rows.append([styled_btn("❓ Help", callback_data="menu:help", style="primary")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -1605,10 +1604,10 @@ def _render_color_picker_rich_bundle(p: Product) -> Tuple[str, str, InlineKeyboa
     for i in range(0, len(btns), 2):
         rows.append(btns[i : i + 2])
     if len(colors) > 1:
-        rows.append([styled_btn(f"Check All {len(colors)} Colours", callback_data=f"track_all_col:{p.id}", style="success")])
+        rows.append([styled_btn(f"⚡ Check All {len(colors)} Colours", callback_data=f"track_all_col:{p.id}", style="success")])
     rows.append([
         styled_btn("← Back", callback_data=f"back_p:{p.id}", style="primary"),
-        styled_btn("Home", callback_data="menu:home", style="primary"),
+        styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
     ])
 
     rich_html = (
@@ -2517,6 +2516,9 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update.effective_chat.id):
+        await update.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+        return
     rich_h, fb_h, kb = _render_logs_rich_bundle("all", 0)
     await _send_rich_html(context.bot, update.effective_chat.id, rich_h, fb_h, reply_markup=kb)
 
