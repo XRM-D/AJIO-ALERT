@@ -1,4 +1,5 @@
 import asyncio
+import time
 import csv
 import html
 import inspect
@@ -1518,7 +1519,9 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
         [styled_btn(f"Buy on {pm['name']}" if lid else f"🛒 Buy on {pm['name']}", url=p.url, style="success", icon_custom_emoji_id=lid)],
     ]
     if has_coupons:
-        rows.append([styled_btn("🎟️ Change Coupon", callback_data=f"bill:{p.id}", style="primary")])
+        c_cnt = len(coupons)
+        c_lbl = f"🎟️ Coupons ({c_cnt})" if c_cnt > 1 else "🎟️ View Coupon"
+        rows.append([styled_btn(c_lbl, callback_data=f"bill:{p.id}", style="primary")])
     rows.append([
         al_btn,
         styled_btn("↻ Refresh", callback_data=f"refresh:{p.id}", style="primary"),
@@ -1611,82 +1614,102 @@ def _render_color_picker(p: Product) -> Tuple[str, InlineKeyboardMarkup]:
     return fb, kb
 
 
-def format_product_card_rich(p: Product, db=None, selected_coupon: str = "", active_alert: Optional[Alert] = None) -> str:
-    """Executive Product Card: Clean Header + Native Bordered <table> Order Bill + Collapsible Details."""
+def _strike_text(val: str) -> str:
+    """Applies Unicode strikethrough so MRP renders crossed-out inside Telegram Rich Tables on all clients."""
+    return "".join(ch + "\u0336" for ch in str(val))
+
+
+def format_product_card_rich(
+    p: Product,
+    db=None,
+    selected_coupon: str = "",
+    active_alert: Optional[Alert] = None,
+    scrape_sec: float = 0.0,
+) -> str:
+    """Clean, Minimal Executive Product Card: Crisp Spec Table + Scrape Time + Conditional Coupon/Colour."""
     sizes = json.loads(p.sizes_json or "[]")
     coupons = json.loads(p.coupons_json or "[]")
     colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
     col_name = getattr(p, "color", "") or ""
     is_oos = is_product_out_of_stock(sizes)
     checked_ist = datetime.now(IST).strftime("%I:%M %p IST")
+    dur_tag = f"  ·  ⚡ {scrape_sec:.1f}s" if scrape_sec and scrape_sec > 0 else ""
 
     pm = get_platform_meta(getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio")
-    col_tag = f"  ·  {html.escape(col_name)}" if col_name else ""
-    extra_c = f" (+{len(colors) - 1} colours)" if len(colors) > 1 else ""
-    header = f"<p><b>{pm['icon']} [{pm['badge']}] {html.escape(p.brand.upper())}{col_tag}{extra_c}</b></p><p><b>{html.escape(p.title[:78])}</b></p>"
+    header = (
+        f"<p><b>{pm['icon']} {html.escape(p.title[:78])}</b></p>"
+        f"<p><b>{html.escape(pm['name'])}  ·  {html.escape(p.brand.upper())}</b></p>"
+    )
 
     if is_oos:
         out_txt = ", ".join(s["size"] for s in sizes[:10]) or "All Sizes"
-        price_line = f"<b>MRP ₹{p.mrp:,}</b>"
+        rows = [
+            "<tr><th><b>Detail</b></th><th><b>Status</b></th></tr>",
+            f"<tr><td><b>Stock</b></td><td><b>🔴 Out of Stock</b></td></tr>",
+            f"<tr><td><b>MRP</b></td><td><b>₹{p.mrp:,}</b></td></tr>",
+        ]
         if p.current_price and p.current_price != p.mrp:
-            price_line += f"  ·  <b>Last ₹{p.current_price:,}</b>"
-        al_txt = (
-            f"🟢 Active ({_fmt_price_cond(active_alert.target_price)} · {_fmt_size_cond(active_alert.target_size)} · {active_alert.check_interval_min or 5}m)"
-            if active_alert
-            else "⚪ Off · Tap Notify Back in Stock"
-        )
-        return (
-            f"{header}"
-            f"<p>{price_line}</p>"
-            f"<table>"
-            f"<tr><th><b>Field</b></th><th><b>Status</b></th></tr>"
-            f"<tr><td><b>Availability</b></td><td><b>🟠 Out of Stock</b></td></tr>"
-            f"<tr><td><b>Sold Out Sizes</b></td><td><b>{html.escape(out_txt)}</b></td></tr>"
-            f"<tr><td><b>Alert</b></td><td><b>{html.escape(al_txt)}</b></td></tr>"
-            f"</table>"
-            f"<p><b>🕒 Updated {checked_ist}</b></p>"
-        )
+            rows.append(f"<tr><td><b>Last Price</b></td><td><b>₹{p.current_price:,}</b></td></tr>")
+        if out_txt.lower() not in ("one size", "free size"):
+            rows.append(f"<tr><td><b>Sold Out</b></td><td><b>{html.escape(out_txt)}</b></td></tr>")
+        if col_name or len(colors) > 1:
+            c_txt = f"{col_name or 'Default'}" + (f" (+{len(colors) - 1} more)" if len(colors) > 1 else "")
+            rows.append(f"<tr><td><b>Colour</b></td><td><b>🎨 {html.escape(c_txt)}</b></td></tr>")
+        if active_alert:
+            rows.append(f"<tr><td><b>Alert</b></td><td><b>🟢 Active ({active_alert.check_interval_min or 5}m)</b></td></tr>")
+        return f"{header}<table>{''.join(rows)}</table><p><b>🕒 {checked_ist}{dur_tag}</b></p>"
 
     d_cfg, free_min, p_cfg = _plat_fees(db, getattr(p, "platform", ""), getattr(p, "url", ""))
-
     bill = calculate_final_bill(
         p.current_price, coupons, d_cfg, free_min, p_cfg, selected_coupon=selected_coupon
     )
     in_stock = [s["size"] for s in sizes if s.get("in_stock")]
     oos = [s["size"] for s in sizes if not s.get("in_stock")]
-    in_txt = ", ".join(in_stock[:8]) if in_stock else f"Check on {pm['name']}"
-    out_txt = ", ".join(oos[:8]) if oos else "None"
+    if len(in_stock) == 1 and in_stock[0].lower() in ("one size", "free size") and not oos:
+        stock_val = "🟢 In Stock"
+    elif in_stock:
+        stock_val = f"🟢 {', '.join(in_stock[:8])}"
+    else:
+        stock_val = f"🟢 In Stock"
 
     deal_badge = " 🔥" if p.discount_pct >= 50 else (" ✨" if p.discount_pct >= 30 else "")
-    cpn_lbl = f"Coupon ({bill['best_coupon_code'][:12]})" if (bill["best_coupon_code"] and bill["best_coupon_savings"] > 0) else "Coupon"
-    cpn_val = f"-₹{bill['best_coupon_savings']:,}" if (bill["best_coupon_code"] and bill["best_coupon_savings"] > 0) else "—"
-    deliv_val = "FREE" if bill["delivery_fee"] == 0 else f"₹{bill['delivery_fee']}"
+    disc_txt = f" ({p.discount_pct}% OFF){deal_badge}" if p.discount_pct > 0 else ""
 
-    bill_rows = [
-        f"<tr><th><b>{pm['name']} Checkout Bill</b></th><th><b>Amount</b></th></tr>",
-        f"<tr><td><b>Selling Price</b></td><td><b>₹{bill['selling_price']:,}</b></td></tr>",
+    rows = [
+        "<tr><th><b>Detail</b></th><th><b>Info</b></th></tr>",
+        f"<tr><td><b>Price</b></td><td><b>₹{bill['selling_price']:,}{disc_txt}</b></td></tr>",
     ]
-    if coupons or bill["best_coupon_savings"] > 0:
-        bill_rows.append(f"<tr><td><b>{html.escape(cpn_lbl)}</b></td><td><b>{cpn_val}</b></td></tr>")
-    bill_rows.append(f"<tr><td><b>Delivery Fee</b></td><td><b>{deliv_val}</b></td></tr>")
+    if p.mrp and p.mrp > bill["selling_price"]:
+        rows.append(f"<tr><td><b>MRP</b></td><td><b><s>{_strike_text(f'₹{p.mrp:,}')}</s></b></td></tr>")
+    rows.append(f"<tr><td><b>Stock</b></td><td><b>{html.escape(stock_val)}</b></td></tr>")
+    if oos:
+        rows.append(f"<tr><td><b>Sold Out</b></td><td><b>⚪ {html.escape(', '.join(oos[:8]))}</b></td></tr>")
+    if col_name or len(colors) > 1:
+        c_txt = f"{col_name or 'Default'}" + (f" (+{len(colors) - 1} more)" if len(colors) > 1 else "")
+        rows.append(f"<tr><td><b>Colour</b></td><td><b>🎨 {html.escape(c_txt)}</b></td></tr>")
+
+    # Show Coupon ONLY when product actually has scraped coupons
+    if coupons:
+        if bill["best_coupon_code"] and bill["best_coupon_savings"] > 0:
+            rows.append(
+                f"<tr><td><b>Coupon</b></td><td><b>🎟️ {html.escape(bill['best_coupon_code'][:16])} (-₹{bill['best_coupon_savings']:,})</b></td></tr>"
+            )
+        else:
+            rows.append(f"<tr><td><b>Coupons</b></td><td><b>🎟️ {len(coupons)} available (tap below)</b></td></tr>")
+
+    if bill["delivery_fee"] > 0:
+        rows.append(f"<tr><td><b>Delivery</b></td><td><b>₹{bill['delivery_fee']}</b></td></tr>")
     if bill["platform_fee"] > 0:
-        bill_rows.append(f"<tr><td><b>Platform Fee</b></td><td><b>₹{bill['platform_fee']}</b></td></tr>")
-    bill_rows.append(f"<tr><td><b>✅ FINAL PAYABLE</b></td><td><b>₹{bill['final_payable']:,}</b></td></tr>")
+        rows.append(f"<tr><td><b>Platform Fee</b></td><td><b>₹{bill['platform_fee']}</b></td></tr>")
+    if bill["final_payable"] != bill["selling_price"]:
+        rows.append(f"<tr><td><b>✅ Final Payable</b></td><td><b>₹{bill['final_payable']:,}</b></td></tr>")
 
-    al_line = (
-        f"<p><b>🟢 Alert Active  ·  {_fmt_price_cond(active_alert.target_price)} · {html.escape(_fmt_size_cond(active_alert.target_size))} · {active_alert.check_interval_min or 5}m</b></p>"
-        if active_alert
-        else ""
-    )
+    if active_alert:
+        rows.append(
+            f"<tr><td><b>Alert</b></td><td><b>🔔 {_fmt_price_cond(active_alert.target_price)} · {active_alert.check_interval_min or 5}m</b></td></tr>"
+        )
 
-    return (
-        f"{header}"
-        f"<p><b>MRP <s>₹{p.mrp:,}</s>  →  Live ₹{p.current_price:,} ({p.discount_pct}% OFF){deal_badge}</b></p>"
-        f"<p><b>🟢 In Stock: {html.escape(in_txt)}  ·  ⚪ Out of Stock: {html.escape(out_txt)}</b></p>"
-        f"<table>{''.join(bill_rows)}</table>"
-        f"{al_line}"
-        f"<p><b>🕒 Updated {checked_ist}</b></p>"
-    )
+    return f"{header}<table>{''.join(rows)}</table><p><b>🕒 {checked_ist}{dur_tag}</b></p>"
 
 
 def _render_logs_rich_bundle(filter_mode: str = "all", page: int = 0) -> Tuple[str, str, InlineKeyboardMarkup]:
@@ -1874,10 +1897,18 @@ def _render_status_rich_bundle(chat_id: int) -> Tuple[str, str, InlineKeyboardMa
     return rich_html, fallback_html, kb
 
 
-async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon: str = "", delete_msg=None, keep_prev: bool = False):
+async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon: str = "", delete_msg=None, keep_prev: bool = False, scrape_sec: float = 0.0):
     al = _get_user_alert(db, chat_id, p.id)
+    if scrape_sec <= 0:
+        _meta = getattr(p, "_last_log_meta", None) or {}
+        _m_dur = re.search(r"\(([\d.]+)s\)", str(_meta.get("details") or ""))
+        if _m_dur:
+            try:
+                scrape_sec = float(_m_dur.group(1))
+            except Exception:
+                pass
     fallback_html = format_product_card(p, db=db, selected_coupon=selected_coupon, active_alert=al)
-    rich_html = format_product_card_rich(p, db=db, selected_coupon=selected_coupon, active_alert=al)
+    rich_html = format_product_card_rich(p, db=db, selected_coupon=selected_coupon, active_alert=al, scrape_sec=scrape_sec)
     _c_list = json.loads(p.coupons_json or "[]")
     _d_c, _fm_c, _p_c = _plat_fees(db, getattr(p, "platform", ""), getattr(p, "url", ""))
     _b_c = calculate_final_bill(p.current_price, _c_list, _d_c, _fm_c, _p_c, selected_coupon=selected_coupon)
@@ -2997,15 +3028,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     urls = urls[:25]
-    status_msg = await update.message.reply_text(
-        "<b>⏳ Fetching product…</b>\n"
-        "<b>✅ Link verified</b>\n"
-        "<b>⏳ Loading page &amp; reading price/stock…</b>",
-        parse_mode=ParseMode.HTML,
-    )
+    t0_scrape = time.monotonic()
+    _prog_frames = [
+        f"<b>⚡ ▰▱▱▱▱ 20%  ·  Verifying {len(urls)} link(s)…</b>",
+        "<b>⚡ ▰▰▱▱▱ 45%  ·  Fetching live store page…</b>",
+        "<b>⚡ ▰▰▰▱▱ 70%  ·  Reading price, stock &amp; colours…</b>",
+        "<b>⚡ ▰▰▰▰▱ 90%  ·  Checking coupons &amp; final bill…</b>",
+    ]
+    status_msg = await update.message.reply_text(_prog_frames[0], parse_mode=ParseMode.HTML)
 
     sem = asyncio.Semaphore(3)
-
     share_hint = extract_share_title_hint(text) if len(urls) == 1 else ""
 
     async def _scrape_one(u: str):
@@ -3019,7 +3051,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             finally:
                 local_db.close()
 
-    results = await asyncio.gather(*(_scrape_one(u) for u in urls))
+    results = await _run_with_spinner(
+        context.bot,
+        chat_id,
+        status_msg,
+        _prog_frames,
+        asyncio.gather(*(_scrape_one(u) for u in urls)),
+    )
+    elapsed_sec = round(time.monotonic() - t0_scrape, 1)
     ok_ids = [pid for pid, err in results if pid is not None]
     failed = [err for pid, err in results if err is not None]
 
@@ -3031,7 +3070,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if len(urls) == 1 and success:
             p = success[0]
             sel = SELECTED_COUPON.get((chat_id, p.id), "")
-            await _send_product_card(context.bot, chat_id, p, db, selected_coupon=sel, delete_msg=status_msg, keep_prev=True)
+            await _send_product_card(
+                context.bot,
+                chat_id,
+                p,
+                db,
+                selected_coupon=sel,
+                delete_msg=status_msg,
+                keep_prev=True,
+                scrape_sec=elapsed_sec,
+            )
             return
 
         lines = [f"<b>✅ Track Complete ({len(success)}/{len(urls)} added):</b>\n"]

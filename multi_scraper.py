@@ -303,22 +303,63 @@ async def _expand_via_public_unshorteners(url: str, platform: str) -> Tuple[str,
     return "", discovered_title
 
 
-def _extract_first_flipkart_pdp_from_search(html_text: str) -> str:
-    """Extracts the top product PDP URL from a Flipkart search results HTML page."""
+def _build_search_queries(title_hint: str) -> List[str]:
+    """Builds full and concise search queries for Flipkart fallback lookup."""
+    clean = re.sub(r"[|,&/()]+", " ", title_hint or "")
+    clean = re.sub(r"\s+", " ", clean).strip()
+    if not clean:
+        return []
+    words = [w for w in clean.split() if len(w) > 1 or w.isalnum()]
+    queries = [clean[:90]]
+    if len(words) > 5:
+        short_q = " ".join(words[:4] + [words[-1]])
+        if short_q.lower() != queries[0].lower():
+            queries.append(short_q)
+    return queries
+
+
+def _extract_first_flipkart_pdp_from_search(html_text: str, title_hint: str = "") -> str:
+    """Extracts the best-matching product PDP URL from Flipkart search HTML by scoring URL slugs against title_hint."""
     if not html_text:
         return ""
-    m = re.search(r'href="(/[^"\s<>]+/p/itm[a-zA-Z0-9]+[^"\s<>]*)"', html_text)
-    if m:
-        rel = html_lib.unescape(m.group(1))
-        return _normalize_store_url(f"https://www.flipkart.com{rel}", "flipkart")
-    m_js = re.search(r'"(?:baseUrl|url)"\s*:\s*"(/[^"\\]+/p/itm[a-zA-Z0-9]+[^"\\]*)"', html_text)
-    if m_js:
-        rel = html_lib.unescape(m_js.group(1))
-        return _normalize_store_url(f"https://www.flipkart.com{rel}", "flipkart")
-    m2 = re.search(r'https?://www\.flipkart\.com/[^"\'\s<>]+/p/itm[a-zA-Z0-9]+[^"\'\s<>]*', html_text)
-    if m2:
-        return _normalize_store_url(html_lib.unescape(m2.group(0)), "flipkart")
-    return ""
+    raw_cands: List[str] = []
+    for m in re.finditer(r'href="(/[^"\s<>]+/p/itm[a-zA-Z0-9]+[^"\s<>]*)"', html_text):
+        raw_cands.append(f"https://www.flipkart.com{html_lib.unescape(m.group(1))}")
+    for m in re.finditer(r'"(?:baseUrl|url)"\s*:\s*"(/[^"\\]+/p/itm[a-zA-Z0-9]+[^"\\]*)"', html_text):
+        raw_cands.append(f"https://www.flipkart.com{html_lib.unescape(m.group(1))}")
+    for m in re.finditer(r'https?://www\.flipkart\.com/[^"\'\s<>]+/p/itm[a-zA-Z0-9]+[^"\'\s<>]*', html_text):
+        raw_cands.append(html_lib.unescape(m.group(0)))
+
+    seen = set()
+    cands: List[str] = []
+    for u in raw_cands:
+        nu = _normalize_store_url(u, "flipkart")
+        if nu and nu not in seen:
+            seen.add(nu)
+            cands.append(nu)
+    if not cands:
+        return ""
+    if not title_hint:
+        return cands[0]
+
+    stop = {"the", "for", "and", "with", "from", "flipkart", "men", "women", "pack", "set"}
+    tokens = [t for t in re.findall(r"[a-z0-9]+", title_hint.lower()) if len(t) >= 2 and t not in stop]
+    if not tokens:
+        return cands[0]
+
+    best_u = ""
+    best_score = 0.0
+    for u in cands[:25]:
+        slug = (urlparse(u).path or "").lower()
+        hits = sum(1 for t in tokens if t in slug)
+        score = hits / len(tokens)
+        # Strong bonus if brand (first token) matches slug
+        if tokens[0] in slug:
+            score += 0.25
+        if hits >= 2 and score > best_score:
+            best_score = score
+            best_u = u
+    return best_u if best_score >= 0.45 else ""
 
 
 async def _expand_short_url(
@@ -748,23 +789,82 @@ def parse_amazon_structured_json(
     is_unavail = any(w in avail for w in ("currently unavailable", "out of stock", "temporarily out"))
 
     sizes: List[Dict[str, Any]] = []
+    color = ""
+    colors: List[Dict[str, Any]] = []
+    seen_col_asins = set()
+    asin_up = asin.upper()
+    cur_in_stock = (not is_unavail and price > 0)
+
     cust = data.get("customization_options") or {}
     if isinstance(cust, dict):
         for k, opts in cust.items():
-            if "size" in k.lower() and isinstance(opts, list):
+            kl = k.lower()
+            if "size" in kl and isinstance(opts, list):
                 for o in opts[:15]:
                     if isinstance(o, dict) and o.get("value"):
-                        sizes.append({"size": str(o["value"])[:14], "in_stock": True})
+                        avail_flag = o.get("is_available")
+                        sz_in = bool(avail_flag) if isinstance(avail_flag, bool) else True
+                        sizes.append({"size": str(o["value"])[:14], "in_stock": sz_in})
+            elif any(w in kl for w in ("color", "colour")) and isinstance(opts, list):
+                for o in opts[:16]:
+                    if not isinstance(o, dict):
+                        continue
+                    c_val = _clean_html_text(str(o.get("value") or o.get("name") or "")).strip()
+                    c_asin = str(o.get("asin") or "").strip().upper()
+                    o_url = str(o.get("url") or "").strip()
+                    if not c_asin and o_url:
+                        m_ca = re.search(r"/(?:dp|gp/product)/([A-Z0-9]{10})", o_url, re.IGNORECASE)
+                        if m_ca:
+                            c_asin = m_ca.group(1).upper()
+                    is_sel = bool(o.get("is_selected")) or (c_asin == asin_up)
+                    if is_sel and c_val and not color:
+                        color = c_val[:40]
+                    if not c_asin and is_sel:
+                        c_asin = asin_up
+                    if not c_asin or c_asin in seen_col_asins:
+                        continue
+                    seen_col_asins.add(c_asin)
+                    c_in_stock: Optional[bool] = None
+                    if isinstance(o.get("is_available"), bool):
+                        c_in_stock = o["is_available"]
+                    elif is_sel:
+                        c_in_stock = cur_in_stock
+                    elif _parse_int(o.get("price")) > 0:
+                        c_in_stock = True
+                    colors.append({
+                        "sku": f"amz_{c_asin}",
+                        "color": (c_val or c_asin)[:40],
+                        "url": f"https://www.amazon.in/dp/{c_asin}",
+                        "in_stock": c_in_stock,
+                        "selected": is_sel,
+                    })
+
+    if not color:
+        pinfo = data.get("product_information") or {}
+        if isinstance(pinfo, dict):
+            for pk in ("Colour", "Color", "colour", "color"):
+                if pinfo.get(pk):
+                    color = _clean_html_text(str(pinfo[pk]))[:40]
+                    break
+    if colors and asin_up not in seen_col_asins:
+        colors.insert(0, {
+            "sku": f"amz_{asin_up}",
+            "color": (color or "Current")[:40],
+            "url": f"https://www.amazon.in/dp/{asin_up}",
+            "in_stock": cur_in_stock,
+            "selected": True,
+        })
+
     if not sizes:
-        sizes = [{"size": "One Size", "in_stock": not is_unavail and price > 0}]
+        sizes = [{"size": "One Size", "in_stock": cur_in_stock}]
 
     if not title and price <= 0:
         return None
 
     return _finalize_product(
         platform="amazon",
-        sku=f"amz_{asin.upper()}",
-        url=f"https://www.amazon.in/dp/{asin.upper()}",
+        sku=f"amz_{asin_up}",
+        url=f"https://www.amazon.in/dp/{asin_up}",
         brand=brand or (title.split()[0] if title else "Amazon"),
         title=title,
         mrp=mrp,
@@ -772,8 +872,8 @@ def parse_amazon_structured_json(
         image_url=image_url,
         sizes=sizes,
         coupons=[],
-        color="",
-        colors=[],
+        color=color,
+        colors=colors[:16],
         source="scraperapi_amazon_structured",
         credits_used=credits_used,
         credit_note=credit_note,
@@ -891,8 +991,81 @@ def parse_amazon_html(html_text: str, url: str, source: str = "amazon", credits_
             if 0 < pct <= 90:
                 coupons.append({"code": f"SAVE{pct}", "description": f"Extra {pct}% off", "percent_discount": pct})
 
-    color_el = soup.select_one("#variation_color_name .selection")
+    color_el = (
+        soup.select_one("#variation_color_name .selection")
+        or soup.select_one("#inline-twister-expanded-dimension-text-color_name")
+    )
     color = _clean_html_text(color_el.get_text(" ", strip=True)) if color_el else ""
+    cur_in_stock = any(s.get("in_stock") for s in sizes) if sizes else (not is_unavail and price > 0)
+
+    colors: List[Dict[str, Any]] = []
+    seen_col_asins = set()
+
+    def _add_amz_col(c_asin: str, c_name: str, c_in_stock: Optional[bool]):
+        nonlocal color
+        ca = (c_asin or "").strip().upper()
+        if not ca or len(ca) != 10 or ca in seen_col_asins:
+            return
+        seen_col_asins.add(ca)
+        cn = re.sub(r"^click to select\s+", "", _clean_html_text(c_name or ""), flags=re.IGNORECASE).strip()
+        is_sel = (ca == asin)
+        if is_sel and cn and not color:
+            color = cn[:40]
+        colors.append({
+            "sku": f"amz_{ca}",
+            "color": (cn or ca)[:40],
+            "url": f"https://www.amazon.in/dp/{ca}",
+            "in_stock": (cur_in_stock if is_sel else c_in_stock),
+            "selected": is_sel,
+        })
+
+    for li in soup.select("#variation_color_name li, #inline-twister-row-color_name li, li[id^='color_name_']"):
+        c_asin = (li.get("data-defaultasin") or li.get("data-asin") or "").strip().upper()
+        dp_url = str(li.get("data-dp-url") or "")
+        if not c_asin and dp_url:
+            m_ca = re.search(r"/(?:dp|gp/product)/([A-Z0-9]{10})", dp_url, re.IGNORECASE)
+            if m_ca:
+                c_asin = m_ca.group(1).upper()
+        if not c_asin:
+            a_el = li.find("a", href=True)
+            if a_el:
+                m_ca = re.search(r"/(?:dp|gp/product)/([A-Z0-9]{10})", str(a_el["href"]), re.IGNORECASE)
+                if m_ca:
+                    c_asin = m_ca.group(1).upper()
+        img_t = li.find("img")
+        c_name = (
+            (li.get("title") or "")
+            or (img_t.get("alt") if img_t else "")
+            or _clean_html_text(li.get_text(" ", strip=True))
+        )
+        cls = " ".join(li.get("class") or []).lower()
+        c_stock: Optional[bool] = None
+        if "swatchunavailable" in cls or "unavailable" in cls:
+            c_stock = False
+        elif "swatchavailable" in cls or "swatchselect" in cls:
+            c_stock = True
+        _add_amz_col(c_asin, c_name, c_stock)
+
+    if len(colors) <= 1:
+        m_cta = re.search(r'"colorToAsin"\s*:\s*(\{.*?\})', html_text)
+        if m_cta:
+            try:
+                cta_obj = json.loads(m_cta.group(1))
+                if isinstance(cta_obj, dict):
+                    for cn, cv in cta_obj.items():
+                        ca = cv.get("asin") if isinstance(cv, dict) else str(cv)
+                        _add_amz_col(ca, str(cn), None)
+            except Exception:
+                pass
+
+    if colors and asin not in seen_col_asins:
+        colors.insert(0, {
+            "sku": f"amz_{asin}",
+            "color": (color or "Current")[:40],
+            "url": canon_url,
+            "in_stock": cur_in_stock,
+            "selected": True,
+        })
 
     return _finalize_product(
         platform="amazon",
@@ -906,7 +1079,7 @@ def parse_amazon_html(html_text: str, url: str, source: str = "amazon", credits_
         sizes=sizes,
         coupons=coupons,
         color=color,
-        colors=[],
+        colors=colors[:16],
         source=source,
         credits_used=credits_used,
         credit_note=credit_note,
@@ -1093,18 +1266,222 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
         if m_img:
             image_url = m_img.group(0)
 
-    page_txt_low = soup.get_text(" ", strip=True).lower()
+    page_txt = soup.get_text(" ", strip=True)
+    page_txt_low = page_txt.lower()
     if any(w in page_txt_low for w in ("currently out of stock", "sold out", "this item is currently out of stock", "coming soon")):
         is_oos = True
 
-    for a in soup.select("a[id^='swatch-']"):
-        sz_txt = _clean_html_text(a.get_text(" ", strip=True))
-        if sz_txt and len(sz_txt) <= 12:
-            cls = " ".join(a.get("class") or []).lower()
-            sizes.append({"size": sz_txt, "in_stock": ("disabled" not in cls and "out" not in cls)})
+    # Real Flipkart extra-off / coupon offer extraction (only when genuinely present on PDP)
+    if price > 0 and not coupons:
+        m_fk_cpn = re.search(
+            r"(?:special\s*price|coupon|extra\s*discount)[^₹\n]{0,40}?(?:get\s*extra|flat|save)\s*(?:₹|Rs\.?)\s*([1-9][0-9,]{1,4})\s*off",
+            page_txt,
+            re.IGNORECASE,
+        )
+        if m_fk_cpn:
+            amt = _parse_int(m_fk_cpn.group(1))
+            if 0 < amt < int(price * 0.5):
+                coupons.append({
+                    "code": "FK_EXTRA",
+                    "description": f"Extra Rs. {amt} off",
+                    "flat_discount": amt,
+                    "max_saving": amt,
+                })
+
+    fk_color = ""
+    fk_colors: List[Dict[str, Any]] = []
+    seen_fk_pids = set()
+    cur_in_stock = (not is_oos and price > 0)
+
+    _SIZE_TOKEN_RE = re.compile(
+        r"^(?:XXS|XS|S|M|L|XL|XXL|XXXL|[2-6]XL|FREE(?:\s*SIZE)?|ONE\s*SIZE|"
+        r"(?:UK|US|EU|IND)?\s*\d{1,2}(?:\.\d)?|\d{2,3}\s*(?:CM|MM|ML|GM|G|KG|L|GB|TB|MB|INCH|W))$",
+        re.IGNORECASE,
+    )
+
+    def _fk_pid_from_url(u: str) -> str:
+        if not u:
+            return ""
+        pu = urlparse(u)
+        q_pid = (parse_qs(pu.query).get("pid") or [""])[0]
+        if q_pid:
+            return q_pid
+        m_i = re.search(r"/p/(itm[a-zA-Z0-9]+)", u)
+        return m_i.group(1) if m_i else ""
+
+    def _add_fk_col(c_pid: str, c_name: str, c_url: str, c_in_stock: Optional[bool], is_sel: bool = False):
+        nonlocal fk_color
+        full_u = (c_url or "").strip()
+        if full_u.startswith("/"):
+            full_u = "https://www.flipkart.com" + full_u
+        full_u = _normalize_store_url(full_u, "flipkart") if full_u else ""
+        cp = (c_pid or _fk_pid_from_url(full_u) or "").strip()
+        if not cp and is_sel:
+            cp = pid
+        if not cp:
+            return
+        key = cp.upper()
+        if key in seen_fk_pids:
+            return
+        seen_fk_pids.add(key)
+        cn = _clean_html_text(c_name or "").strip()
+        sel_flag = is_sel or (key == pid.upper())
+        if sel_flag and cn and not fk_color:
+            fk_color = cn[:40]
+        if not full_u:
+            full_u = eff_url if sel_flag else f"https://www.flipkart.com/product/p/itme?pid={cp}"
+        fk_colors.append({
+            "sku": f"fk_{cp[:40]}",
+            "color": (cn or cp)[:40],
+            "url": full_u,
+            "in_stock": (cur_in_stock if sel_flag else c_in_stock),
+            "selected": sel_flag,
+        })
+
+    # Layer A: Extract colours from Flipkart window.__INITIAL_STATE__ swatchComponent / attributeOptions
+    if isinstance(state_obj, dict):
+        def _walk_fk_swatches(obj: Any, depth: int = 0) -> None:
+            if depth > 14 or len(fk_colors) >= 16:
+                return
+            if isinstance(obj, dict):
+                # Pattern 1: Flipkart native swatchComponent (attributes + attributeOptions + products)
+                attrs = obj.get("attributes")
+                attr_opts = obj.get("attributeOptions")
+                prods_map = obj.get("products")
+                if isinstance(attrs, list) and isinstance(attr_opts, list) and isinstance(prods_map, dict):
+                    col_idx = -1
+                    for i, a_item in enumerate(attrs):
+                        if isinstance(a_item, dict):
+                            aid = str(a_item.get("id") or a_item.get("text") or a_item.get("name") or "").lower()
+                            if "color" in aid or "colour" in aid:
+                                col_idx = i
+                                break
+                    if 0 <= col_idx < len(attr_opts) and isinstance(attr_opts[col_idx], list):
+                        col_vals = attr_opts[col_idx]
+                        idx_to_prod: Dict[int, Tuple[str, Dict[str, Any]]] = {}
+                        for p_key, p_info in prods_map.items():
+                            if not isinstance(p_info, dict):
+                                continue
+                            a_idxs = p_info.get("attributeIndexes")
+                            if isinstance(a_idxs, list) and col_idx < len(a_idxs):
+                                c_i = a_idxs[col_idx]
+                                if isinstance(c_i, int):
+                                    # Prefer current PID or available product for that colour index
+                                    if (c_i not in idx_to_prod) or (str(p_key).upper() == pid.upper()) or (p_info.get("available") is True):
+                                        idx_to_prod[c_i] = (str(p_key), p_info)
+                        for c_i, opt in enumerate(col_vals):
+                            if not isinstance(opt, dict):
+                                continue
+                            cname = str(opt.get("value") or opt.get("text") or opt.get("name") or "").strip()
+                            if not cname:
+                                continue
+                            p_entry = idx_to_prod.get(c_i)
+                            if p_entry:
+                                p_key, p_info = p_entry
+                                p_u = str(p_info.get("url") or (p_info.get("action") or {}).get("url") or "")
+                                avail_v = p_info.get("available")
+                                if avail_v is None and "outOfStock" in p_info:
+                                    avail_v = not bool(p_info.get("outOfStock"))
+                                if avail_v is None and p_info.get("productStatus"):
+                                    ps_l = str(p_info["productStatus"]).lower()
+                                    avail_v = not any(w in ps_l for w in ("out_of_stock", "sold_out", "unavailable"))
+                                c_st = bool(avail_v) if isinstance(avail_v, bool) else None
+                                _add_fk_col(p_key, cname, p_u, c_st, is_sel=(p_key.upper() == pid.upper()))
+                # Pattern 2: Attribute dict with title/name == Color and values/options list
+                t_lbl = str(obj.get("title") or obj.get("name") or obj.get("attributeName") or "").lower()
+                if t_lbl in ("color", "colour") and isinstance(obj.get("values") or obj.get("options"), list):
+                    for opt in (obj.get("values") or obj.get("options") or [])[:16]:
+                        if not isinstance(opt, dict):
+                            continue
+                        cname = str(opt.get("value") or opt.get("text") or opt.get("name") or opt.get("label") or "").strip()
+                        o_url = str(opt.get("url") or (opt.get("action") or {}).get("url") or "")
+                        o_pid = str(opt.get("pid") or opt.get("productId") or "")
+                        avail_v = opt.get("available")
+                        if avail_v is None and "outOfStock" in opt:
+                            avail_v = not bool(opt.get("outOfStock"))
+                        c_st = bool(avail_v) if isinstance(avail_v, bool) else None
+                        if cname and (o_url or o_pid):
+                            _add_fk_col(o_pid, cname, o_url, c_st, is_sel=bool(opt.get("selected")))
+                for v in obj.values():
+                    if isinstance(v, (dict, list)):
+                        _walk_fk_swatches(v, depth + 1)
+            elif isinstance(obj, list):
+                for item in obj[:60]:
+                    if isinstance(item, (dict, list)):
+                        _walk_fk_swatches(item, depth + 1)
+
+        _walk_fk_swatches(state_obj)
+
+    # Layer B: Separate HTML colour swatches vs size swatches
+    for sw in soup.select("li[id^='swatch-'], a[id^='swatch-']"):
+        a_el = sw if sw.name == "a" else sw.find("a")
+        if not a_el:
+            continue
+        sw_id = str(sw.get("id") or a_el.get("id") or "").lower()
+        href = str(a_el.get("href") or "").strip()
+        txt = _clean_html_text(a_el.get_text(" ", strip=True))
+        img_el = a_el.find("img") or sw.find("img")
+        title_attr = _clean_html_text(str(a_el.get("title") or sw.get("title") or (img_el.get("alt") if img_el else "") or ""))
+        cls = (" ".join(sw.get("class") or []) + " " + " ".join(a_el.get("class") or [])).lower()
+        is_disabled = any(w in cls for w in ("disabled", "out", "oos", "unavail"))
+
+        # Decide whether this swatch is a colour or a size
+        is_color_sw = (
+            ("color" in sw_id or "colour" in sw_id)
+            or (img_el is not None and bool(href) and ("/p/" in href or "pid=" in href))
+            or (bool(href) and ("/p/" in href or "pid=" in href) and bool(title_attr or txt) and not _SIZE_TOKEN_RE.match(title_attr or txt))
+        )
+        if is_color_sw:
+            c_lbl = title_attr or txt
+            if c_lbl and len(c_lbl) <= 40:
+                c_st: Optional[bool] = False if is_disabled else None
+                _add_fk_col("", c_lbl, href, c_st)
+        elif txt and len(txt) <= 12 and not any(s["size"] == txt for s in sizes):
+            sizes.append({"size": txt, "in_stock": not is_disabled})
+
+    # Layer C: 2026 Flipkart Color section links (electronics/gamepads without id='swatch-')
+    if len(fk_colors) <= 1:
+        for lbl_el in soup.find_all(["span", "div", "p"], string=re.compile(r"^\s*Colou?r\s*:?\s*$", re.IGNORECASE)):
+            container = lbl_el.parent
+            for _ in range(3):
+                if not container:
+                    break
+                cand_links = [
+                    a for a in container.find_all("a", href=True)
+                    if ("/p/" in str(a["href"]) or "pid=" in str(a["href"]))
+                ]
+                if len(cand_links) >= 2:
+                    for a in cand_links[:16]:
+                        href = str(a["href"]).strip()
+                        img_t = a.find("img")
+                        c_lbl = _clean_html_text(
+                            str(a.get("title") or a.get("aria-label") or a.get("data-tooltip") or (img_t.get("alt") if img_t else "") or a.get_text(" ", strip=True) or "")
+                        )
+                        if not c_lbl:
+                            # Derive colour hint from URL slug tail if alt text missing
+                            m_slug = re.search(r"/([a-z0-9-]+?)/p/itm", href, re.IGNORECASE)
+                            if m_slug:
+                                c_lbl = m_slug.group(1).split("-")[-1].title()
+                        if c_lbl and not _SIZE_TOKEN_RE.match(c_lbl):
+                            cls = " ".join(a.get("class") or []).lower()
+                            c_st: Optional[bool] = False if any(w in cls for w in ("disabled", "out", "oos", "unavail")) else None
+                            _add_fk_col("", c_lbl[:35], href, c_st)
+                    break
+                container = container.parent
+            if len(fk_colors) > 1:
+                break
+
+    if fk_colors and pid.upper() not in seen_fk_pids:
+        fk_colors.insert(0, {
+            "sku": f"fk_{pid[:40]}",
+            "color": (fk_color or "Current")[:40],
+            "url": eff_url,
+            "in_stock": cur_in_stock,
+            "selected": True,
+        })
 
     if not sizes:
-        sizes = [{"size": "One Size", "in_stock": not is_oos and price > 0}]
+        sizes = [{"size": "One Size", "in_stock": cur_in_stock}]
 
     if not title and price <= 0:
         return None
@@ -1120,8 +1497,8 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
         image_url=image_url,
         sizes=sizes,
         coupons=coupons,
-        color="",
-        colors=[],
+        color=fk_color,
+        colors=fk_colors[:16],
         source=source,
         credits_used=credits_used,
         credit_note=credit_note,
@@ -1173,13 +1550,41 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
             if lbl:
                 sizes.append({"size": lbl[:14], "in_stock": bool(sz.get("available"))})
 
+        cur_in_stock = any(s.get("in_stock") for s in sizes) if sizes else None
+        seen_myn_ids = set()
         for col in (pdp.get("colours") or []):
             if not isinstance(col, dict):
                 continue
-            cid = str(col.get("id") or "")
+            cid = str(col.get("id") or "").strip()
             cname = str(col.get("label") or col.get("baseColour") or cid).strip()
-            if cid:
-                colors.append({"sku": f"myn_{cid}", "color": cname, "url": f"https://www.myntra.com/{cid}"})
+            if not cid or cid in seen_myn_ids:
+                continue
+            seen_myn_ids.add(cid)
+            is_sel = (cid == style_id)
+            c_st: Optional[bool] = None
+            for bk in ("available", "isAvailable", "inStock"):
+                if isinstance(col.get(bk), bool):
+                    c_st = col[bk]
+                    break
+            if c_st is None and isinstance(col.get("outOfStock"), bool):
+                c_st = not col["outOfStock"]
+            if c_st is None and is_sel:
+                c_st = cur_in_stock
+            colors.append({
+                "sku": f"myn_{cid}",
+                "color": cname[:40],
+                "url": f"https://www.myntra.com/{cid}",
+                "in_stock": c_st,
+                "selected": is_sel,
+            })
+        if colors and style_id not in seen_myn_ids:
+            colors.insert(0, {
+                "sku": f"myn_{style_id}",
+                "color": (color or "Current")[:40],
+                "url": canon_url,
+                "in_stock": cur_in_stock,
+                "selected": True,
+            })
 
         seen_cpn = set()
 
@@ -1255,35 +1660,37 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
                 off_disc = price - off_bp
             if code:
                 _add_myntra_cpn(code, combo_txt, best_p=off_bp, flat_d=off_disc)
+            elif (0 < off_bp < price) or (0 < off_disc < price):
+                _add_myntra_cpn("MYNTRA_OFFER", combo_txt, best_p=off_bp, flat_d=off_disc)
 
-        # Source C: Deep JSON scan inside pdpData for nested couponCode / bestPrice
+        # Source A2: list-form couponData or discounts array
+        for extra_list_key in ("couponData", "coupons", "discounts", "applicableCoupons"):
+            arr = pdp.get(extra_list_key)
+            if isinstance(arr, list):
+                for item in arr[:10]:
+                    if not isinstance(item, dict):
+                        continue
+                    cc = str(item.get("couponCode") or item.get("code") or (item.get("couponDescription") or {}).get("couponCode") or "").strip()
+                    cbp = _parse_int(item.get("bestPrice") or (item.get("couponDescription") or {}).get("bestPrice"))
+                    cdi = _parse_int(item.get("couponDiscount") or item.get("discount") or item.get("maxDiscount"))
+                    cmin = _parse_int(item.get("minOrderValue") or item.get("minimumOrder"))
+                    cdesc = str(item.get("description") or item.get("title") or (item.get("couponDescription") or {}).get("description") or "")
+                    if cc:
+                        _add_myntra_cpn(cc, cdesc, best_p=cbp, flat_d=cdi, min_ord=cmin)
+
+        # Source C: Deep JSON scan inside entire window.__myx for ALL nested couponCode / bestPrice pairs
         if not coupons:
-            raw_pdp = json.dumps(pdp)
-            m_cc = re.search(r'"(?:couponCode|coupon_code)"\s*:\s*"([A-Z0-9_-]{4,22})"', raw_pdp)
-            if m_cc:
+            raw_myx = json.dumps(myx if isinstance(myx, dict) else pdp)
+            for m_cc in re.finditer(r'"(?:couponCode|coupon_code)"\s*:\s*"([A-Z0-9_-]{4,22})"', raw_myx):
                 c_code = m_cc.group(1)
-                m_bp = re.search(r'"(?:bestPrice|best_price)"\s*:\s*"?(?:₹|Rs\.?\s*)?(\d{2,7})"?', raw_pdp)
-                m_cd = re.search(r'"(?:couponDiscount|coupon_discount)"\s*:\s*(\d{1,6})', raw_pdp)
+                win = raw_myx[max(0, m_cc.start() - 350):min(len(raw_myx), m_cc.end() + 450)]
+                m_bp = re.search(r'"(?:bestPrice|best_price)"\s*:\s*"?(?:₹|Rs\.?\s*)?(\d{2,7})"?', win)
+                m_cd = re.search(r'"(?:couponDiscount|coupon_discount|discount|maxDiscount)"\s*:\s*(\d{1,6})', win)
+                m_min = re.search(r'"(?:minOrderValue|minimumOrder|minOrder|minPurchase)"\s*:\s*(\d{2,6})', win)
                 bp_v = int(m_bp.group(1)) if m_bp else 0
                 cd_v = int(m_cd.group(1)) if m_cd else 0
-                _add_myntra_cpn(c_code, f"Best price coupon {c_code}", best_p=bp_v, flat_d=cd_v)
-
-    # Source D: Visible HTML fallback for Myntra Best Price / Coupon Code
-    if not coupons and price > 0:
-        m_hc = re.search(r"(?:Coupon\s*code|Use\s*code)\s*[:\-]?\s*([A-Z0-9]{4,20})", html_text, re.IGNORECASE)
-        if m_hc:
-            hc = m_hc.group(1).upper()
-            m_hbp = re.search(r"Best\s*Price\s*[:\-]?\s*(?:Rs\.?|₹)\s*([\d,]+)", html_text, re.IGNORECASE)
-            bp_v = _parse_int(m_hbp.group(1)) if m_hbp else 0
-            m_hd = re.search(r"(?:Extra|Flat|Save)\s*(?:Rs\.?|₹)\s*([\d,]+)\s*Off", html_text, re.IGNORECASE)
-            hd_v = _parse_int(m_hd.group(1)) if m_hd else (price - bp_v if (0 < bp_v < price) else 0)
-            coupons.append({
-                "code": hc,
-                "description": f"Rs. {hd_v} off" if hd_v > 0 else f"Myntra coupon {hc}",
-                "best_price": bp_v if (0 < bp_v < price) else 0,
-                "flat_discount": hd_v if (0 < hd_v < price) else 0,
-                "max_saving": hd_v if (0 < hd_v < price) else 0,
-            })
+                min_v = int(m_min.group(1)) if m_min else 0
+                _add_myntra_cpn(c_code, f"Myntra coupon {c_code}", best_p=bp_v, flat_d=cd_v, min_ord=min_v)
 
     if not title or price <= 0:
         soup = BeautifulSoup(html_text, "html.parser")
@@ -1301,6 +1708,23 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
                 offers = offers[0]
             if isinstance(offers, dict) and price <= 0:
                 price = _parse_int(offers.get("price"))
+
+    # Source D: Visible HTML fallback for Myntra Best Price / Coupon Code (runs AFTER JSON-LD so price is always populated!)
+    if not coupons and price > 0:
+        m_hc = re.search(r"(?:Coupon\s*code|Use\s*code)\s*[:\-]?\s*([A-Z0-9]{4,20})", html_text, re.IGNORECASE)
+        m_hbp = re.search(r"(?:Best\s*Price|Get\s*at)\s*[:\-]?\s*(?:Rs\.?|₹)\s*([\d,]+)", html_text, re.IGNORECASE)
+        bp_v = _parse_int(m_hbp.group(1)) if m_hbp else 0
+        m_hd = re.search(r"(?:Extra|Flat|Save)\s*(?:Rs\.?|₹)\s*([\d,]+)\s*Off", html_text, re.IGNORECASE)
+        hd_v = _parse_int(m_hd.group(1)) if m_hd else (price - bp_v if (0 < bp_v < price) else 0)
+        if m_hc or (0 < bp_v < price) or (0 < hd_v < price):
+            hc = m_hc.group(1).upper() if m_hc else "MYNTRA_OFFER"
+            coupons.append({
+                "code": hc,
+                "description": f"Rs. {hd_v} off" if hd_v > 0 else f"Myntra offer {hc}",
+                "best_price": bp_v if (0 < bp_v < price) else 0,
+                "flat_discount": hd_v if (0 < hd_v < price) else 0,
+                "max_saving": hd_v if (0 < hd_v < price) else 0,
+            })
 
     if not title and price <= 0:
         return None
@@ -1356,17 +1780,21 @@ async def fetch_any_product(
     # Stage 5 Nuclear Fallback for Flipkart App Short Links:
     # If dl.flipkart.com/s/... stayed unexpanded (blocked/404 by Flipkart edge) and we have the shared product title,
     # look up the exact product on www.flipkart.com/search?q=<title> (which works 100%) and scrape its real PDP!
+    search_note = ""
     if platform == "flipkart" and _is_short_link(expanded_url) and eff_hint:
-        search_u = f"https://www.flipkart.com/search?{urlencode({'q': eff_hint})}"
-        s_html, _, _, _, _, _ = await _fetch_html_multi(
-            platform="flipkart",
-            url=search_u,
-            scraperapi_keys=scraperapi_keys,
-            proxies=proxies,
-        )
-        found_pdp = _extract_first_flipkart_pdp_from_search(s_html or "")
-        if found_pdp:
-            expanded_url = found_pdp
+        for sq in _build_search_queries(eff_hint):
+            search_u = f"https://www.flipkart.com/search?{urlencode({'q': sq})}"
+            s_html, _, _, _, _, s_err = await _fetch_html_multi(
+                platform="flipkart",
+                url=search_u,
+                scraperapi_keys=scraperapi_keys,
+                proxies=proxies,
+            )
+            found_pdp = _extract_first_flipkart_pdp_from_search(s_html or "", title_hint=eff_hint)
+            if found_pdp:
+                expanded_url = found_pdp
+                break
+            search_note = f"search:{s_err or 'no_match'}"
 
     # Fast-path for Amazon India: ScraperAPI's official Structured Amazon Product JSON API
     if platform == "amazon":
@@ -1384,7 +1812,7 @@ async def fetch_any_product(
     )
     if not html_text:
         raise RuntimeError(
-            f"{get_platform_meta(platform)['name']} fetch failed ({last_err or 'blocked'}). "
+            f"{get_platform_meta(platform)['name']} fetch failed ({last_err or 'blocked'}{f' | {search_note}' if search_note else ''}). "
             f"Check Bot Logs or try full product URL."
         )
 
