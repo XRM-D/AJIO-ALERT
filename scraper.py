@@ -893,6 +893,11 @@ async def check_scraperapi_key_detail(api_key: str) -> Dict[str, Any]:
             used = int(d.get("requestCount", 0) or 0)
             limit = int(d.get("requestLimit", 0) or 0)
             rem = max(0, limit - used)
+            exp_raw = ""
+            for ek in ("trialEndDate", "trial_end_date", "expiryDate", "validUntil", "nextBillingDate", "resetDate", "planEndDate"):
+                if d.get(ek):
+                    exp_raw = str(d.get(ek)).strip()
+                    break
             return {
                 "key": key,
                 "masked": mask_api_key(key),
@@ -900,6 +905,7 @@ async def check_scraperapi_key_detail(api_key: str) -> Dict[str, Any]:
                 "remaining": rem,
                 "limit": limit,
                 "used": used,
+                "expiry_raw": exp_raw,
                 "summary": f"{rem:,} / {limit:,} left (Used: {used:,})",
             }
         return {

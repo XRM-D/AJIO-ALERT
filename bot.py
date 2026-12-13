@@ -345,10 +345,96 @@ def _save_scraperapi_keys(db, keys: List[str]) -> List[str]:
     return clean
 
 
+def _load_key_meta(db) -> Dict[str, Dict[str, Any]]:
+    raw = get_setting_str(db, "scraperapi_key_meta_json", "")
+    if raw:
+        try:
+            d = json.loads(raw)
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+    return {}
+
+
+def _save_key_meta(db, meta: Dict[str, Dict[str, Any]]) -> None:
+    set_setting(db, "scraperapi_key_meta_json", json.dumps(meta))
+
+
+def _sync_key_meta_timestamps(db, keys: List[str]) -> Dict[str, Dict[str, Any]]:
+    meta = _load_key_meta(db)
+    now_ts = int(time.time())
+    changed = False
+    for k in keys:
+        mk = mask_api_key(k)
+        if mk not in meta:
+            meta[mk] = {"added_at": now_ts, "last_warn_ts": 0, "last_stage": ""}
+            changed = True
+    if changed:
+        _save_key_meta(db, meta)
+    return meta
+
+
+def _evaluate_key_health_alerts(
+    details: List[Dict[str, Any]], meta: Dict[str, Dict[str, Any]], now_ts: Optional[int] = None
+) -> List[Dict[str, Any]]:
+    """Checks each ScraperAPI key for expired/dead, low credits (<=500 or <=15%), or 7-day trial expiring soon (>=5.5 days)."""
+    ts = int(now_ts if now_ts is not None else time.time())
+    alerts: List[Dict[str, Any]] = []
+    for info in (details or []):
+        mk = str(info.get("masked") or mask_api_key(str(info.get("key") or "")))
+        if not mk:
+            continue
+        m_rec = meta.setdefault(mk, {"added_at": ts, "last_warn_ts": 0, "last_stage": ""})
+        added_at = int(m_rec.get("added_at") or ts)
+        age_hrs = max(0.0, (ts - added_at) / 3600.0)
+        rem_trial_hrs = max(0.0, (7.0 * 24.0) - age_hrs)
+        ok = bool(info.get("ok"))
+        rem = int(info.get("remaining") or 0)
+        lim = int(info.get("limit") or 0)
+
+        stage = ""
+        reason = ""
+        if not ok or (lim > 0 and rem <= 0):
+            stage = "expired"
+            reason = "🚨 Expired / 0 Credits"
+        elif age_hrs >= 156.0:  # >= 6.5 days (< 12h left on 7-day trial)
+            stage = "exp_12h"
+            reason = f"⏰ Expiring in ~{max(1, int(round(rem_trial_hrs)))}h (7-day trial)"
+        elif age_hrs >= 132.0:  # >= 5.5 days (~24-36h left on 7-day trial)
+            stage = "exp_36h"
+            reason = f"⏰ Expiring in ~{max(1, int(round(rem_trial_hrs)))}h (Day 6/7)"
+        elif lim > 0 and (rem <= 500 or (rem / max(1, lim)) <= 0.15):
+            stage = "low_credits"
+            reason = f"⚠️ Low Credits ({rem:,}/{lim:,} left)"
+
+        if not stage:
+            continue
+
+        last_ts = int(m_rec.get("last_warn_ts") or 0)
+        last_stage = str(m_rec.get("last_stage") or "")
+        # Re-alert immediately if stage worsened, otherwise wait 12 hours to avoid spam
+        if stage == last_stage and (ts - last_ts) < 43200:
+            continue
+
+        m_rec["last_warn_ts"] = ts
+        m_rec["last_stage"] = stage
+        alerts.append({
+            "masked": mk,
+            "remaining": rem,
+            "limit": lim,
+            "rem_trial_hrs": int(round(rem_trial_hrs)),
+            "stage": stage,
+            "reason": reason,
+        })
+    return alerts
+
+
 def _add_scraperapi_keys(db, new_keys: List[str]) -> Tuple[List[str], int]:
     existing = _get_scraperapi_keys(db)
     before = len(existing)
     merged = _save_scraperapi_keys(db, existing + new_keys)
+    _sync_key_meta_timestamps(db, merged)
     return merged, max(0, len(merged) - before)
 
 
@@ -486,10 +572,81 @@ def start_health_server():
     logger.info("Health server listening on port %s", port)
 
 
+async def run_key_health_monitor(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Proactively checks ScraperAPI keys every 6h and notifies Owner BEFORE 7-day trial expiry or 0 credits."""
+    db = SessionLocal()
+    try:
+        keys = _get_scraperapi_keys(db)
+        if not keys:
+            return
+        meta = _sync_key_meta_timestamps(db, keys)
+        details = await check_all_scraperapi_credits(keys)
+        alerts = _evaluate_key_health_alerts(details, meta)
+        if not alerts:
+            return
+        _save_key_meta(db, meta)
+
+        owner_ids: List[int] = []
+        if ADMIN_TELEGRAM_ID:
+            owner_ids.append(ADMIN_TELEGRAM_ID)
+        else:
+            for u in db.query(BotUser).filter(BotUser.is_admin == True).all():
+                owner_ids.append(int(u.chat_id))
+        if not owner_ids:
+            return
+
+        rows_h = []
+        fb_lines = []
+        for al in alerts:
+            cr_txt = f"{al['remaining']:,}/{al['limit']:,}" if al["limit"] > 0 else "Dead"
+            rows_h.append(
+                f"<tr><td><b><code>{html.escape(al['masked'])}</code></b></td>"
+                f"<td><b>{cr_txt}</b></td>"
+                f"<td><b>{html.escape(al['reason'])}</b></td></tr>"
+            )
+            fb_lines.append(f"<b>• <code>{html.escape(al['masked'])}</code> — {cr_txt} · {html.escape(al['reason'])}</b>")
+
+        rich = (
+            "<p><b>⚠️ SCRAPERAPI KEY EXPIRY ALERT</b></p>"
+            "<table>"
+            "<tr><th><b>Key</b></th><th><b>Credits</b></th><th><b>Status</b></th></tr>"
+            + "".join(rows_h) +
+            "</table>"
+            "<p><b>Add a fresh key before scraping pauses.</b></p>"
+        )
+        fb = (
+            "<b>⚠️ SCRAPERAPI KEY EXPIRY ALERT</b>\n\n"
+            "<blockquote>" + "\n".join(fb_lines) + "</blockquote>\n\n"
+            "<b>Add a fresh key before scraping pauses.</b>"
+        )
+        kb = InlineKeyboardMarkup([
+            [styled_btn("➕ Add New Key", callback_data="cfg:api_add", style="success"),
+             styled_btn("🔑 Manage Keys", callback_data="cfg:api_menu", style="primary")],
+        ])
+        for oid in set(owner_ids):
+            try:
+                await _send_rich_html(context.bot, oid, rich, fb, reply_markup=kb)
+            except Exception:
+                pass
+        add_activity_log(
+            db,
+            event_type="KEY_HEALTH",
+            status="WARN",
+            details=f"Notified owner for {len(alerts)} key(s): " + ", ".join(f"{a['masked']}({a['stage']})" for a in alerts),
+            credits_used=0,
+        )
+    except Exception as exc:
+        logger.warning("Key health monitor skipped: %s", exc)
+    finally:
+        db.close()
+
+
 def start_monitor_ticker(app: Application) -> None:
     if not app.job_queue:
         return
     for job in app.job_queue.get_jobs_by_name("ajio_monitor"):
+        job.schedule_removal()
+    for job in app.job_queue.get_jobs_by_name("key_health_monitor"):
         job.schedule_removal()
     app.job_queue.run_repeating(
         run_scheduled_checks,
@@ -497,7 +654,13 @@ def start_monitor_ticker(app: Application) -> None:
         first=45,
         name="ajio_monitor",
     )
-    logger.info("Started smart 1-min per-alert monitor ticker.")
+    app.job_queue.run_repeating(
+        run_key_health_monitor,
+        interval=21600,  # every 6 hours
+        first=90,
+        name="key_health_monitor",
+    )
+    logger.info("Started smart 1-min per-alert monitor ticker + 6h ScraperAPI key expiry monitor.")
 
 
 # ==================== CORE SCRAPE & FORMATTERS ====================
@@ -1687,21 +1850,44 @@ async def _render_api_manager_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup
             "<blockquote><b>No API keys added yet. Tap ＋ Add API Key(s) below.</b></blockquote>"
         )
     else:
+        meta = _sync_key_meta_timestamps(db, keys)
         details = await check_all_scraperapi_credits(keys)
         total_rem = sum(d["remaining"] for d in details if d["ok"])
         total_lim = sum(d["limit"] for d in details if d["ok"])
         bar = _progress_bar(total_rem, total_lim, width=10)
-        t_rows = ["<tr><th><b>#</b></th><th><b>API Key</b></th><th><b>Credits Left</b></th><th><b>Status</b></th></tr>"]
+        t_rows = ["<tr><th><b>#</b></th><th><b>API Key</b></th><th><b>Credits</b></th><th><b>Validity</b></th></tr>"]
         fb_lines = []
         del_btns = []
+        now_ts = int(time.time())
+        ist_tz = timezone(timedelta(hours=5, minutes=30))
         for idx, d in enumerate(details):
             ok_active = bool(d["ok"] and d["remaining"] > 0)
-            dot = "🟢 Active" if ok_active else "🔴 Empty"
             rem_s = f"{d['remaining']:,} / {d['limit']:,}" if d["ok"] else "Error"
+            m_rec = meta.get(d["masked"]) or {}
+            added_at = int(m_rec.get("added_at") or now_ts)
+            exp_ts = added_at + (7 * 86400)
+            exp_dt_str = datetime.fromtimestamp(exp_ts, ist_tz).strftime("%d %b")
+            rem_sec = max(0, exp_ts - now_ts)
+            rem_d = rem_sec // 86400
+            rem_h = (rem_sec % 86400) // 3600
+
+            if not ok_active:
+                val_s = "🔴 Expired"
+            elif d.get("expiry_raw"):
+                val_s = f"🟢 {str(d['expiry_raw'])[:10]}"
+            elif int(d.get("limit") or 0) == 1000:
+                val_s = "🟢 Monthly"
+            elif rem_sec <= 0:
+                val_s = f"⏰ Ends {exp_dt_str}"
+            elif rem_sec <= 36 * 3600:
+                val_s = f"⚠️ {rem_d}d {rem_h}h ({exp_dt_str})" if rem_d > 0 else f"⚠️ {max(1, rem_h)}h ({exp_dt_str})"
+            else:
+                val_s = f"🟢 {rem_d}d {rem_h}h ({exp_dt_str})"
+
             t_rows.append(
-                f"<tr><td><b>{idx + 1}</b></td><td><b>{html.escape(d['masked'])}</b></td><td><b>{html.escape(rem_s)}</b></td><td><b>{dot}</b></td></tr>"
+                f"<tr><td><b>{idx + 1}</b></td><td><b>{html.escape(d['masked'])}</b></td><td><b>{html.escape(rem_s)}</b></td><td><b>{html.escape(val_s)}</b></td></tr>"
             )
-            fb_lines.append(f"<b>{'🟢' if ok_active else '🔴'} #{idx + 1} <code>{html.escape(d['masked'])}</code> — {html.escape(d['summary'])}</b>")
+            fb_lines.append(f"<b>#{idx + 1} <code>{html.escape(d['masked'])}</code> — {html.escape(rem_s)} · {html.escape(val_s)}</b>")
             del_btns.append(
                 styled_btn(f"🗑️ #{idx + 1}", callback_data=f"cfg:api_del:{idx}", style="danger")
             )
