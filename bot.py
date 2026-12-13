@@ -651,7 +651,7 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
 
 
 def main_menu_rich_bundle(chat_id: int) -> Tuple[str, str, InlineKeyboardMarkup]:
-    """Clean Professional English Home Dashboard (role-aware; admin info hidden from regular users)."""
+    """Premium Product-Style Home Dashboard: Clear value prop + compact stats + zero store-button clutter."""
     admin_flag = _is_admin(chat_id)
     db = SessionLocal()
     try:
@@ -665,38 +665,48 @@ def main_menu_rich_bundle(chat_id: int) -> Tuple[str, str, InlineKeyboardMarkup]
         db.close()
 
     if admin_flag:
-        eng_badge = f"🟢 Active ({len(sapi_keys)} keys · {len(px_list)} proxies)" if (sapi_keys or px_list) else "🟡 Setup Needed"
+        eng_badge = f"🟢 {len(sapi_keys)} Keys · Active" if (sapi_keys or px_list) else "🟡 Setup Needed"
         extra_rich = f"<tr><td><b>Engine</b></td><td><b>{eng_badge}</b></td></tr>"
         extra_fb = f"Engine: {eng_badge}\n"
         if pending_count > 0:
-            extra_rich += f"<tr><td><b>Pending Users</b></td><td><b>⏳ {pending_count} awaiting approval</b></td></tr>"
-            extra_fb += f"Pending Users: ⏳ {pending_count}\n"
+            extra_rich += f"<tr><td><b>Requests</b></td><td><b>⏳ {pending_count} pending</b></td></tr>"
+            extra_fb += f"Pending Requests: ⏳ {pending_count}\n"
     else:
-        lim_txt = f"{used_today} / {daily_lim}" if daily_lim > 0 else f"{used_today} (Unlimited)"
-        extra_rich = f"<tr><td><b>Credits Today</b></td><td><b>⚡ {lim_txt}</b></td></tr>"
-        extra_fb = f"Credits Today: ⚡ {lim_txt}\n"
+        lim_txt = f"{used_today} / {daily_lim} today" if daily_lim > 0 else f"{used_today} (Unlimited)"
+        extra_rich = f"<tr><td><b>⚡ Credits</b></td><td><b>{lim_txt}</b></td></tr>"
+        extra_fb = f"⚡ Credits: {lim_txt}\n"
 
     rich = (
         "<p><b>🛍️ SHOPPULSE PRO</b></p>"
-        "<p><b>Smart price &amp; stock alerts · Ajio · Amazon · Flipkart · Myntra</b></p>"
+        "<p><b>Never overpay or miss a restock again.</b></p>"
+        "<p><b>"
+        "• Live prices on Ajio, Amazon, Flipkart &amp; Myntra<br/>"
+        "• Instant price-drop, restock &amp; coupon alerts<br/>"
+        "• Check all colours &amp; sizes in one tap"
+        "</b></p>"
         "<table>"
-        "<tr><th><b>Overview</b></th><th><b>Count</b></th></tr>"
+        "<tr><th><b>Your Dashboard</b></th><th><b>Status</b></th></tr>"
         f"<tr><td><b>📦 Tracking</b></td><td><b>{watch_count}</b></td></tr>"
         f"<tr><td><b>🔔 Active Alerts</b></td><td><b>{alert_count}</b></td></tr>"
         f"{extra_rich}"
         "</table>"
-        "<p><b>Paste any product link to track live price, stock &amp; colours.</b></p>"
+        "<p><b>👇 Share or paste any product link to start!</b></p>"
     )
 
     fb = (
         "<b>🛍️ SHOPPULSE PRO</b>\n"
-        "<b>Smart price &amp; stock alerts</b>\n"
+        "<b>Never overpay or miss a restock again.</b>\n\n"
+        "<blockquote><b>"
+        "• Live prices on Ajio, Amazon, Flipkart &amp; Myntra\n"
+        "• Instant price-drop, restock &amp; coupon alerts\n"
+        "• Check all colours &amp; sizes in one tap"
+        "</b></blockquote>\n"
         f"<blockquote><b>"
         f"📦 Tracking: {watch_count}\n"
         f"🔔 Active Alerts: {alert_count}\n"
         f"{extra_fb}"
         f"</b></blockquote>\n"
-        "<b>Paste any Ajio, Amazon, Flipkart, or Myntra link to track.</b>"
+        "<b>👇 Share or paste any product link to start!</b>"
     )
     return rich, fb, main_menu_keyboard(chat_id, pending_count=pending_count)
 
@@ -707,18 +717,10 @@ def main_menu_text(chat_id: int) -> str:
 
 
 def main_menu_keyboard(chat_id: int = 0, pending_count: int = 0) -> InlineKeyboardMarkup:
-    aj_t, aj_id = _store_btn_label("ajio")
-    am_t, am_id = _store_btn_label("amazon")
-    fk_t, fk_id = _store_btn_label("flipkart")
-    my_t, my_id = _store_btn_label("myntra")
     rows = [
         [styled_btn("➕ Add Product", callback_data="menu:add", style="success")],
         [styled_btn("📋 Watchlist", callback_data="menu:list", style="primary"),
          styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
-        [styled_btn(aj_t, callback_data="store:ajio", style="primary", icon_custom_emoji_id=aj_id),
-         styled_btn(am_t, callback_data="store:amazon", style="primary", icon_custom_emoji_id=am_id)],
-        [styled_btn(fk_t, callback_data="store:flipkart", style="primary", icon_custom_emoji_id=fk_id),
-         styled_btn(my_t, callback_data="store:myntra", style="primary", icon_custom_emoji_id=my_id)],
     ]
     if chat_id and _is_admin(chat_id):
         adm_lbl = f"👑 Admin ({pending_count})" if pending_count > 0 else "👑 Admin Panel"
@@ -727,11 +729,11 @@ def main_menu_keyboard(chat_id: int = 0, pending_count: int = 0) -> InlineKeyboa
             styled_btn("⚙️ Settings", callback_data="menu:settings", style="primary"),
         ])
         rows.append([
-            styled_btn("⚡ Check All Live", callback_data="menu:checknow", style="primary"),
+            styled_btn("⚡ Check All", callback_data="menu:checknow", style="primary"),
             styled_btn("❓ Help", callback_data="menu:help", style="primary"),
         ])
     else:
-        rows.append([styled_btn("❓ Help", callback_data="menu:help", style="primary")])
+        rows.append([styled_btn("❓ How It Works", callback_data="menu:help", style="primary")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -2365,7 +2367,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         m_bar = await update.message.reply_text(
-            "<b>🛍️ ShopPulse Pro Ready</b>",
+            "<b>👋 Welcome! Share or paste any product link anytime.</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=bottom_reply_keyboard(chat_id),
         )
@@ -3002,8 +3004,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 db.close()
             return
 
-    # 2) Single or Bulk Ajio URL Tracking (concurrent up to 3x faster!)
-    urls = extract_all_supported_urls(text)
+    # 2) Single or Bulk Multi-Platform URL Tracking (captures text, captions & Telegram link entities)
+    _ent_urls = []
+    for _ent in list(getattr(update.message, "entities", None) or []) + list(getattr(update.message, "caption_entities", None) or []):
+        if getattr(_ent, "url", None):
+            _ent_urls.append(str(_ent.url))
+    urls = extract_all_supported_urls(text + (" " + " ".join(_ent_urls) if _ent_urls else ""))
     if not urls:
         await update.message.reply_text(
             "<b>Paste any Ajio, Amazon, Flipkart, or Myntra link to track (or /start).</b>",

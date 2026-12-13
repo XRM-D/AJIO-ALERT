@@ -695,6 +695,21 @@ def _extract_coupons_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     return coupons
 
 
+def _variant_in_stock(v: Dict[str, Any]) -> bool:
+    """Checks Ajio stock status first (inStock/lowStock/outOfStock); falls back to quantity only when status is absent."""
+    stock = v.get("stock") if isinstance(v.get("stock"), dict) else {}
+    status = str(stock.get("stockLevelStatus") or v.get("stockStatus") or v.get("status") or "")
+    status = re.sub(r"[^a-z]", "", status.lower())
+    if not v.get("in_stock", v.get("available", v.get("is_available", True))):
+        return False
+    if "outofstock" in status or status in ("oos", "soldout"):
+        return False
+    if status in ("instock", "lowstock", "available"):
+        return True
+    qty = stock.get("stockLevel", v.get("inventory", v.get("quantity")))
+    return True if qty is None else _parse_int(qty) > 0
+
+
 def _extract_sizes_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     sizes: List[Dict[str, Any]] = []
     seen = set()
@@ -727,12 +742,10 @@ def _extract_sizes_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
             if not label or label in seen:
                 continue
             seen.add(label)
-            stock = v.get("stock") if isinstance(v.get("stock"), dict) else {}
-            status = str(stock.get("stockLevelStatus") or v.get("stockStatus") or v.get("status") or "").lower()
-            qty = _parse_int(stock.get("stockLevel", v.get("inventory", v.get("quantity", 1 if "out" not in status else 0))))
-            avail_flag = v.get("in_stock", v.get("available", v.get("is_available", True)))
-            in_stock = bool(avail_flag) and ("out" not in status) and (qty > 0 or status in ("instock", "available", ""))
-            sizes.append({"size": label, "in_stock": in_stock})
+            sizes.append({"size": label, "in_stock": _variant_in_stock(v)})
+    # Free size product: no size list, use product-level stock
+    if not sizes and isinstance(data.get("stock"), dict) and data["stock"]:
+        sizes.append({"size": "Free Size", "in_stock": _variant_in_stock(data)})
     return sizes
 
 
@@ -829,7 +842,7 @@ def _extract_colors_from_json(data: Dict[str, Any], current_sku: str) -> Tuple[s
     colors: List[Dict[str, Any]] = []
     seen_skus = set()
 
-    def _add_opt(code_val: str, color_val: str, url_val: str):
+    def _add_opt(code_val: str, color_val: str, url_val: str, stock_obj: Any = None):
         c_sku = str(code_val or "").strip()
         if not c_sku and url_val:
             c_sku = extract_ajio_sku(url_val)
@@ -842,10 +855,16 @@ def _extract_colors_from_json(data: Dict[str, Any], current_sku: str) -> Tuple[s
             full_url = "https://www.ajio.com" + full_url
         if not full_url.startswith("http"):
             full_url = f"https://www.ajio.com/p/{c_sku}"
+        c_in_stock: Optional[bool] = None
+        if isinstance(stock_obj, dict) and (stock_obj.get("stockLevelStatus") is not None or stock_obj.get("stockLevel") is not None):
+            c_in_stock = _variant_in_stock({"stock": stock_obj})
+        elif isinstance(stock_obj, bool):
+            c_in_stock = stock_obj
         colors.append({
             "color": c_name,
             "sku": c_sku,
             "url": full_url,
+            "in_stock": c_in_stock,
             "selected": (c_sku.lower() == (current_sku or "").lower()),
         })
 
@@ -886,7 +905,7 @@ def _extract_colors_from_json(data: Dict[str, Any], current_sku: str) -> Tuple[s
                             break
             if code.lower() == (current_sku or "").lower() and col_lbl and not current_color:
                 current_color = _format_color_name(col_lbl, code)
-            _add_opt(code, col_lbl, url_v)
+            _add_opt(code, col_lbl, url_v, item.get("stock"))
 
     # 2) Fallback swatches / colorOptions arrays
     for key in ("swatches", "colorOptions", "colorVariants", "similarColorVariants"):
@@ -900,6 +919,7 @@ def _extract_colors_from_json(data: Dict[str, Any], current_sku: str) -> Tuple[s
                 item.get("code") or item.get("sku") or item.get("productCode") or "",
                 item.get("colorGroup") or item.get("color") or item.get("name") or "",
                 item.get("url") or item.get("pdpUrl") or "",
+                item.get("stock") if item.get("stock") is not None else item.get("inStock"),
             )
 
     # Ensure current SKU is first/present if multiple colors found
