@@ -1324,3 +1324,223 @@ async def test_all_proxies_ajio(proxies: List[str], concurrency: int = 10) -> Li
             return await test_single_proxy_ajio(p)
 
     return list(await asyncio.gather(*(_run(p) for p in proxies)))
+
+
+# ==================== EXPERIMENTAL: AJIO LIVE KEYWORD + PRICE-RANGE SEARCH ====================
+def _parse_ajio_search_json(
+    data: Dict[str, Any],
+    min_price: int = 0,
+    max_price: int = 0,
+) -> Dict[str, Any]:
+    """Parses Ajio /api/search JSON response into clean normalized product items with strict price-range filtering."""
+    raw_products = data.get("products") if isinstance(data, dict) else None
+    if not isinstance(raw_products, list):
+        return {"items": [], "total_scanned": 0, "total_on_ajio": 0}
+
+    pagination = data.get("pagination") if isinstance(data.get("pagination"), dict) else {}
+    total_on_ajio = _parse_int(pagination.get("totalResults")) or len(raw_products)
+
+    items: List[Dict[str, Any]] = []
+    seen_skus = set()
+
+    for prod in raw_products:
+        if not isinstance(prod, dict):
+            continue
+        sku = str(prod.get("code") or "").strip()
+        if not sku or sku in seen_skus:
+            continue
+        seen_skus.add(sku)
+
+        fnl = prod.get("fnlColorVariantData") if isinstance(prod.get("fnlColorVariantData"), dict) else {}
+        brand = _clean_html_text(
+            str(fnl.get("brandName") or prod.get("brandName") or prod.get("brandTypeName") or "Ajio")
+        )
+        title = _clean_html_text(str(prod.get("name") or sku))
+
+        pr_obj = prod.get("price") if isinstance(prod.get("price"), dict) else {}
+        mrp_obj = prod.get("wasPriceData") if isinstance(prod.get("wasPriceData"), dict) else {}
+        off_obj = prod.get("offerPrice") if isinstance(prod.get("offerPrice"), dict) else {}
+
+        price = _parse_int(pr_obj.get("value") or pr_obj.get("formattedValue") or prod.get("price"))
+        mrp = _parse_int(mrp_obj.get("value") or mrp_obj.get("formattedValue") or price)
+        if mrp < price:
+            mrp = price
+        offer_price = _parse_int(off_obj.get("value") or off_obj.get("formattedValue") or 0)
+        if not (0 < offer_price < price):
+            offer_price = 0
+
+        if price <= 0:
+            continue
+        if min_price > 0 and price < min_price:
+            continue
+        if max_price > 0 and price > max_price:
+            continue
+
+        disc_pct = _parse_int(prod.get("discountPercent"))
+        if disc_pct <= 0 and mrp > price:
+            disc_pct = int(round(((mrp - price) / mrp) * 100))
+
+        coupon_savings = (price - offer_price) if (0 < offer_price < price) else 0
+        coupon_status = str(prod.get("couponStatus") or "").strip()
+        color = _clean_html_text(str(fnl.get("colorGroup") or fnl.get("color") or prod.get("color") or ""))
+
+        img_url = ""
+        imgs = prod.get("images")
+        if isinstance(imgs, list):
+            for im in imgs:
+                if isinstance(im, dict) and im.get("url"):
+                    img_url = str(im["url"]).strip()
+                    break
+        if not img_url and fnl.get("outfitPictureURL"):
+            img_url = str(fnl["outfitPictureURL"]).strip()
+        if img_url.startswith("//"):
+            img_url = "https:" + img_url
+        elif img_url.startswith("/"):
+            img_url = "https://assets.ajio.com" + img_url
+
+        rel_u = str(prod.get("url") or "").strip()
+        if rel_u.startswith("http"):
+            full_url = rel_u
+        elif rel_u.startswith("/"):
+            full_url = "https://www.ajio.com" + rel_u
+        else:
+            full_url = f"https://www.ajio.com/p/{sku}"
+
+        rating = prod.get("averageRating")
+        rating_str = f"{float(rating):.1f}" if rating not in (None, "", 0, "0") else ""
+        rating_cnt = _parse_int(prod.get("ratingCount"))
+
+        items.append({
+            "sku": sku,
+            "brand": brand,
+            "title": title,
+            "price": price,
+            "mrp": mrp,
+            "discount_pct": disc_pct,
+            "offer_price": offer_price,
+            "coupon_savings": coupon_savings,
+            "coupon_status": coupon_status,
+            "color": color,
+            "image_url": img_url,
+            "url": full_url,
+            "rating": rating_str,
+            "rating_count": rating_cnt,
+        })
+
+    items.sort(key=lambda x: x["price"])
+    return {
+        "items": items,
+        "total_scanned": len(raw_products),
+        "total_on_ajio": total_on_ajio,
+    }
+
+
+async def search_ajio_products(
+    query: str,
+    min_price: int = 0,
+    max_price: int = 0,
+    page_size: int = 45,
+    scraperapi_keys: Optional[List[str]] = None,
+    proxies: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Live-searches Ajio catalog via /api/search with Direct -> Proxy -> ScraperAPI (Standard -> Premium) fallback.
+    Filters strictly to [min_price, max_price] and returns photo, MRP, price, coupon offer price & Ajio URL.
+    """
+    from urllib.parse import urlencode
+
+    q_clean = re.sub(r"\s+", " ", (query or "").strip())
+    if not q_clean:
+        raise ValueError("Empty search query")
+
+    q_params: Dict[str, Any] = {
+        "fields": "SITE",
+        "currentPage": 0,
+        "pageSize": min(45, max(10, int(page_size))),
+        "format": "json",
+        "query": f"{q_clean}:relevance",
+        "sortBy": "prce-asc",
+        "gridColumns": 3,
+        "advfilter": "true",
+        "platform": "Desktop",
+        "is_ads_enable_plp": "false",
+    }
+    if min_price > 0 or max_price > 0:
+        lo = max(0, int(min_price))
+        hi = int(max_price) if max_price > 0 else 999999
+        q_params["facets"] = f"price:{lo}-{hi}"
+
+    search_url = f"https://www.ajio.com/api/search?{urlencode(q_params)}"
+    headers = {
+        "User-Agent": DESKTOP_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-IN,en;q=0.9",
+        "Referer": "https://www.ajio.com/",
+    }
+
+    errors: List[str] = []
+    client = _get_http_client()
+
+    # 1) Direct Ajio API (0 credits)
+    try:
+        r = await client.get(search_url, headers=headers, timeout=18.0)
+        if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
+            js = r.json()
+            if isinstance(js, dict) and isinstance(js.get("products"), list):
+                parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price)
+                parsed["source"] = "ajio_direct_search"
+                parsed["credits_used"] = 0
+                parsed["search_url"] = search_url
+                return parsed
+        errors.append(f"direct: HTTP {r.status_code}")
+    except Exception as exc:
+        errors.append(f"direct: {str(exc)[:60]}")
+
+    # 2) User proxies (0 credits)
+    for px in (proxies or [])[:3]:
+        try:
+            async with httpx.AsyncClient(proxy=px, timeout=16.0, follow_redirects=True) as pclient:
+                r = await pclient.get(search_url, headers=headers)
+            if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
+                js = r.json()
+                if isinstance(js, dict) and isinstance(js.get("products"), list):
+                    parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price)
+                    parsed["source"] = "proxy_ajio_search"
+                    parsed["credits_used"] = 0
+                    parsed["search_url"] = search_url
+                    return parsed
+        except Exception as exc:
+            errors.append(f"proxy: {str(exc)[:40]}")
+
+    # 3) ScraperAPI key rotation (Standard 1 cr -> Premium 10 cr)
+    keys = [k.strip() for k in (scraperapi_keys or []) if k and k.strip()]
+    for key in keys:
+        credits_spent = 0
+        for label, extra in (
+            ("sapi_ajio_search", {"country_code": "in", "device_type": "desktop"}),
+            ("sapi_ajio_search_prem", {"country_code": "in", "device_type": "desktop", "premium": "true"}),
+        ):
+            params = {"api_key": key, "url": search_url, **extra}
+            try:
+                r = await client.get("https://api.scraperapi.com", params=params, timeout=30.0)
+                if r.status_code in (401, 403, 429):
+                    errors.append(f"{label}: HTTP {r.status_code}")
+                    break
+                if r.status_code != 200:
+                    errors.append(f"{label}: HTTP {r.status_code}")
+                    continue
+                credits_spent += _estimate_sapi_credits(params)
+                if "access denied" in (r.text or "")[:800].lower():
+                    errors.append(f"{label}: Akamai")
+                    continue
+                js = r.json()
+                if isinstance(js, dict) and isinstance(js.get("products"), list):
+                    parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price)
+                    parsed["source"] = label
+                    parsed["credits_used"] = credits_spent
+                    parsed["search_url"] = search_url
+                    return parsed
+            except Exception as exc:
+                errors.append(f"{label}: {str(exc)[:50]}")
+
+    raise RuntimeError(f"Ajio search failed ({'; '.join(errors[-3:]) or 'blocked'})")

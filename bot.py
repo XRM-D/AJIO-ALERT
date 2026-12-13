@@ -67,6 +67,7 @@ from scraper import (
     parse_proxy_lines,
     test_all_proxies_ajio,
     remove_cookie_profile,
+    search_ajio_products,
     set_active_cookie_profile,
 )
 
@@ -86,6 +87,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 # Interactive chat input states & runtime monitor telemetry
 PENDING_INPUT: Dict[int, dict] = {}
 _BG_SCRAPE_TASKS: set = set()
+EXP_SEARCH_CACHE: Dict[int, dict] = {}
 SELECTED_COUPON: Dict[tuple, str] = {}
 MONITOR_STATS: Dict[str, Any] = {
     "started_at": datetime.now(timezone.utc),
@@ -746,11 +748,288 @@ def main_menu_keyboard(chat_id: int = 0, pending_count: int = 0) -> InlineKeyboa
             styled_btn("⚡ Refresh All", callback_data="menu:checknow", style="primary"),
         ])
         rows.append([
+            styled_btn("🧪 Experimental", callback_data="exp:home", style="primary"),
             styled_btn("❓ Help", callback_data="menu:help", style="primary"),
         ])
     else:
         rows.append([styled_btn("❓ Help", callback_data="menu:help", style="primary")])
     return InlineKeyboardMarkup(rows)
+
+
+
+
+# ==================== EXPERIMENTAL: OWNER-ONLY AJIO LIVE SEARCH ====================
+def _fmt_exp_range(min_p: int, max_p: int) -> str:
+    if min_p <= 0 and max_p <= 0:
+        return "Any Price"
+    if min_p <= 0 and max_p > 0:
+        return f"Under ₹{max_p:,}"
+    if min_p > 0 and max_p <= 0:
+        return f"Above ₹{min_p:,}"
+    return f"₹{min_p:,} – ₹{max_p:,}"
+
+
+def _parse_price_range_input(raw: str) -> Tuple[Optional[int], Optional[int]]:
+    txt = (raw or "").strip().lower()
+    if txt in ("any", "all", "0", "none"):
+        return 0, 0
+    nums = [int(x) for x in re.findall(r"\d+", txt.replace(",", ""))]
+    if not nums:
+        return None, None
+    if len(nums) == 1:
+        if any(w in txt for w in ("above", "min", "over", ">")):
+            return nums[0], 0
+        return 0, nums[0]
+    lo, hi = nums[0], nums[1]
+    if hi > 0 and lo > hi:
+        lo, hi = hi, lo
+    return lo, hi
+
+
+def _render_exp_home_bundle() -> Tuple[str, str, InlineKeyboardMarkup]:
+    rich = (
+        "<p><b>🧪 EXPERIMENTAL  ·  OWNER LAB</b></p>"
+        "<p><b>Live store keyword + price-range finder. Select a store to scan matching products with photos, prices, coupon offers &amp; direct links.</b></p>"
+    )
+    fb = (
+        "<b>🧪 EXPERIMENTAL  ·  OWNER LAB</b>\n\n"
+        "<b>Live store keyword + price-range finder. Select a store to scan matching products with photos, prices, coupon offers &amp; direct links.</b>"
+    )
+    kb = InlineKeyboardMarkup([
+        [styled_btn("🛍️ Ajio Live Search", callback_data="exp:store:ajio", style="success")],
+        [styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
+    ])
+    return rich, fb, kb
+
+
+def _render_exp_price_bundle(query: str) -> Tuple[str, str, InlineKeyboardMarkup]:
+    q_esc = html.escape(query[:60])
+    rich = (
+        "<p><b>💰 AJIO LIVE SEARCH  ·  STEP 2/2</b></p>"
+        "<table>"
+        "<tr><th><b>Store</b></th><th><b>Search Query</b></th></tr>"
+        f"<tr><td><b>Ajio</b></td><td><b>{q_esc}</b></td></tr>"
+        "</table>"
+        "<p><b>Pick a price range below or type custom range (e.g. 500-1500 or under 1200).</b></p>"
+    )
+    fb = (
+        "<b>💰 AJIO LIVE SEARCH  ·  STEP 2/2</b>\n"
+        f"<b>🔍 Query: {q_esc}</b>\n\n"
+        "<b>Pick a price range below or type custom range (e.g. <code>500-1500</code> or <code>under 1200</code>).</b>"
+    )
+    kb = InlineKeyboardMarkup([
+        [styled_btn("Under ₹999", callback_data="exp:pr:0:999", style="primary"),
+         styled_btn("₹500 – ₹1,500", callback_data="exp:pr:500:1500", style="primary")],
+        [styled_btn("₹1,000 – ₹2,500", callback_data="exp:pr:1000:2500", style="primary"),
+         styled_btn("₹2,500 – ₹5,000", callback_data="exp:pr:2500:5000", style="primary")],
+        [styled_btn("⚡ Any Price", callback_data="exp:pr:0:0", style="success")],
+        [styled_btn("← Change Query", callback_data="exp:store:ajio", style="primary"),
+         styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")],
+    ])
+    return rich, fb, kb
+
+
+def _render_exp_summary_bundle(cache_obj: dict) -> Tuple[str, str, InlineKeyboardMarkup]:
+    query = str(cache_obj.get("query") or "")
+    min_p = int(cache_obj.get("min_p") or 0)
+    max_p = int(cache_obj.get("max_p") or 0)
+    items = cache_obj.get("items") or []
+    scanned = int(cache_obj.get("total_scanned") or len(items))
+    elapsed = float(cache_obj.get("elapsed_sec") or 0.0)
+    rng_txt = _fmt_exp_range(min_p, max_p)
+    n = len(items)
+
+    if n > 0:
+        lo_found = min(it["price"] for it in items)
+        hi_found = max(it["price"] for it in items)
+        price_span = f"₹{lo_found:,} – ₹{hi_found:,}"
+        cpn_cnt = sum(1 for it in items if it.get("coupon_savings", 0) > 0 or it.get("coupon_status"))
+    else:
+        price_span = "—"
+        cpn_cnt = 0
+
+    rich = (
+        "<p><b>🧪 AJIO SEARCH RESULTS</b></p>"
+        "<table>"
+        "<tr><th><b>Detail</b></th><th><b>Info</b></th></tr>"
+        f"<tr><td><b>Query</b></td><td><b>{html.escape(query[:48])}</b></td></tr>"
+        f"<tr><td><b>Price Range</b></td><td><b>{html.escape(rng_txt)}</b></td></tr>"
+        f"<tr><td><b>Matched</b></td><td><b>{n} products (from {scanned} scanned)</b></td></tr>"
+        f"<tr><td><b>Found Prices</b></td><td><b>{price_span}</b></td></tr>"
+        f"<tr><td><b>With Offers</b></td><td><b>🎟️ {cpn_cnt} products</b></td></tr>"
+        "</table>"
+        f"<p><b>⚡ Completed in {elapsed:.1f}s · Tap Show All to load product cards with photos &amp; links.</b></p>"
+    )
+    fb = (
+        "<b>🧪 AJIO SEARCH RESULTS</b>\n"
+        f"<b>🔍 Query: {html.escape(query[:48])}</b>\n"
+        f"<b>💰 Range: {html.escape(rng_txt)}</b>\n"
+        f"<b>📦 Matched: {n} products (from {scanned} scanned · ⚡ {elapsed:.1f}s)</b>\n"
+        f"<b>🎟️ With Offers: {cpn_cnt} products</b>"
+    )
+    rows = []
+    if n > 0:
+        show_n = min(n, 20)
+        lbl_all = f"📦 Show All ({n})" if n <= 20 else f"📦 Show First 20 (of {n})"
+        rows.append([styled_btn(lbl_all, callback_data=f"exp:show:{show_n}:0", style="success")])
+        if n > 5:
+            rows.append([styled_btn("👁️ Show 5 at a Time", callback_data="exp:show:5:0", style="primary")])
+    rows.append([
+        styled_btn("💰 Change Price", callback_data="exp:reprice", style="primary"),
+        styled_btn("🔍 New Search", callback_data="exp:store:ajio", style="primary"),
+    ])
+    rows.append([styled_btn("🏠 Home", callback_data="menu:home", style="primary")])
+    return rich, fb, InlineKeyboardMarkup(rows)
+
+
+async def _run_exp_ajio_search(bot, chat_id: int, query: str, min_p: int, max_p: int, status_msg) -> None:
+    t0 = time.monotonic()
+    frames = [
+        f"<b>⚡ ▰▱▱▱▱ 25% · Searching Ajio for {html.escape(query[:32])}…</b>",
+        "<b>⚡ ▰▰▰▱▱ 65% · Filtering by price range &amp; offers…</b>",
+        "<b>⚡ ▰▰▰▰▱ 90% · Preparing product cards…</b>",
+    ]
+    db = SessionLocal()
+    try:
+        keys = _get_scraperapi_keys(db)
+        proxies = _get_working_proxies(db)
+    finally:
+        db.close()
+
+    try:
+        res = await _run_with_spinner(
+            bot,
+            chat_id,
+            status_msg,
+            frames,
+            search_ajio_products(
+                query=query,
+                min_price=min_p,
+                max_price=max_p,
+                page_size=45,
+                scraperapi_keys=keys,
+                proxies=proxies,
+            ),
+        )
+        elapsed = round(time.monotonic() - t0, 1)
+        cache_obj = {
+            "store": "ajio",
+            "query": query,
+            "min_p": min_p,
+            "max_p": max_p,
+            "items": res.get("items") or [],
+            "total_scanned": res.get("total_scanned") or 0,
+            "total_on_ajio": res.get("total_on_ajio") or 0,
+            "elapsed_sec": elapsed,
+            "credits_used": int(res.get("credits_used") or 0),
+        }
+        EXP_SEARCH_CACHE[chat_id] = cache_obj
+
+        ldb = SessionLocal()
+        try:
+            if cache_obj["credits_used"] > 0:
+                record_user_credits(ldb, chat_id, cache_obj["credits_used"], _ist_today_str())
+            add_activity_log(
+                ldb,
+                event_type="EXP_SEARCH",
+                status="OK",
+                site_url=res.get("search_url", "https://www.ajio.com/api/search"),
+                product_title=f"Ajio Search: {query}"[:120],
+                details=f"Found {len(cache_obj['items'])}/{cache_obj['total_scanned']} ({_fmt_exp_range(min_p, max_p)}) via {res.get('source', 'ajio')}",
+                credits_used=cache_obj["credits_used"],
+            )
+        finally:
+            ldb.close()
+
+        rich_h, fb_h, kb = _render_exp_summary_bundle(cache_obj)
+        await _edit_rich_html(status_msg, rich_h, fb_h, kb)
+    except Exception as exc:
+        logger.warning("Experimental Ajio search failed: %s", exc)
+        await _edit_card(
+            status_msg,
+            f"<b>❌ Ajio Search failed: {html.escape(str(exc)[:200])}</b>",
+            InlineKeyboardMarkup([
+                [styled_btn("🔍 Try Again", callback_data="exp:store:ajio", style="primary"),
+                 styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
+            ]),
+        )
+
+
+async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx: int, count: int) -> None:
+    items = cache_obj.get("items") or []
+    total = len(items)
+    end_idx = min(total, start_idx + max(1, min(count, 20)))
+    batch = items[start_idx:end_idx]
+
+    for offset, it in enumerate(batch):
+        idx = start_idx + offset
+        mrp = int(it.get("mrp") or 0)
+        price = int(it.get("price") or 0)
+        disc = int(it.get("discount_pct") or 0)
+        off_p = int(it.get("offer_price") or 0)
+        c_sav = int(it.get("coupon_savings") or 0)
+        c_stat = str(it.get("coupon_status") or "")
+
+        lines = [f"<b>{idx + 1}/{total} · {html.escape(it['brand'].upper())}</b>"]
+        lines.append(f"<b>{html.escape(it['title'][:75])}</b>")
+        if mrp > price:
+            disc_s = f" ({disc}% OFF)" if disc > 0 else ""
+            lines.append(f"<b>MRP: {_strike_text(f'₹{mrp:,}')}  ·  Price: ₹{price:,}{disc_s}</b>")
+        else:
+            lines.append(f"<b>Price: ₹{price:,}</b>")
+
+        if off_p > 0 and c_sav > 0:
+            lines.append(f"<b>🎟️ Coupon Offer: ₹{off_p:,} (Save ₹{c_sav:,})</b>")
+        elif c_stat and "APPLICABLE" in c_stat.upper():
+            lines.append("<b>🎟️ Coupon Applicable (tap Inspect for codes)</b>")
+
+        meta_parts = []
+        if it.get("color"):
+            meta_parts.append(f"🎨 {html.escape(str(it['color']))}")
+        if it.get("rating"):
+            rc = f" ({it['rating_count']})" if it.get("rating_count") else ""
+            meta_parts.append(f"⭐ {it['rating']}{rc}")
+        if meta_parts:
+            lines.append(f"<b>{'  ·  '.join(meta_parts)}</b>")
+
+        cap = "\n".join(lines)
+        kb = InlineKeyboardMarkup([
+            [styled_btn("🛒 Open on Ajio", url=it["url"], style="success"),
+             styled_btn("🔍 Inspect & Coupons", callback_data=f"exp:insp:{idx}", style="primary")],
+        ])
+
+        img_u = str(it.get("image_url") or "").strip()
+        sent = False
+        if img_u.startswith("http"):
+            try:
+                await bot.send_photo(chat_id=chat_id, photo=img_u, caption=cap, parse_mode=ParseMode.HTML, reply_markup=kb)
+                sent = True
+            except Exception:
+                sent = False
+        if not sent:
+            try:
+                await bot.send_message(chat_id=chat_id, text=cap, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=False)
+            except Exception:
+                pass
+        await asyncio.sleep(0.35)
+
+    # Footer navigation after batch
+    nav_rows = []
+    if end_idx < total:
+        rem = total - end_idx
+        nxt_cnt = min(rem, count if count <= 10 else 20)
+        nav_rows.append([styled_btn(f"📦 Show Next {nxt_cnt} ({rem} left)", callback_data=f"exp:show:{nxt_cnt}:{end_idx}", style="success")])
+    nav_rows.append([
+        styled_btn("💰 Change Price", callback_data="exp:reprice", style="primary"),
+        styled_btn("🔍 New Search", callback_data="exp:store:ajio", style="primary"),
+    ])
+    nav_rows.append([styled_btn("🏠 Home", callback_data="menu:home", style="primary")])
+    await bot.send_message(
+        chat_id=chat_id,
+        text=f"<b>✅ Showed {start_idx + 1}–{end_idx} of {total} Ajio products.</b>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(nav_rows),
+    )
 
 
 # ==================== ADMIN PANEL RENDERERS (ADMIN ONLY) ====================
@@ -2231,16 +2510,18 @@ def _format_alert_coupons_block(p: Product, db=None) -> Tuple[dict, str, str, st
 
 async def _prompt_alert_price_step(reply_fn, chat_id: int, p: Product, edit_aid: int = 0, bot=None, msg=None):
     PENDING_INPUT[chat_id] = {"mode": "alert_price", "product_id": p.id, "edit_aid": edit_aid}
+    below_cur = max(1, int(p.current_price or 1) - 1)
     p10 = max(1, int(round(p.current_price * 0.90)))
     p20 = max(1, int(round(p.current_price * 0.80)))
     prefix = f"al_ep:{edit_aid}" if edit_aid else f"al_p:{p.id}"
     kb = InlineKeyboardMarkup(
         [
-            [styled_btn("Any Price (On Stock)", callback_data=f"{prefix}:0", style="success")],
-            [styled_btn(f"-10% · ₹{p10:,}", callback_data=f"{prefix}:{p10}", style="primary"),
-             styled_btn(f"-20% · ₹{p20:,}", callback_data=f"{prefix}:{p20}", style="primary")],
-            [styled_btn(f"Open on {get_platform_meta(getattr(p, 'platform', 'ajio'))['name']}", url=p.url, style="primary"),
-             styled_btn("Cancel", callback_data="cfg:cancel", style="danger")],
+            [styled_btn(f"📉 Below Live (< ₹{p.current_price:,})", callback_data=f"{prefix}:{below_cur}", style="success")],
+            [styled_btn(f"📉 -10% · ≤ ₹{p10:,}", callback_data=f"{prefix}:{p10}", style="primary"),
+             styled_btn(f"📉 -20% · ≤ ₹{p20:,}", callback_data=f"{prefix}:{p20}", style="primary")],
+            [styled_btn("⚡ Any Price (On Stock)", callback_data=f"{prefix}:0", style="primary")],
+            [styled_btn(f"🛒 Open on {get_platform_meta(getattr(p, 'platform', 'ajio'))['name']}", url=p.url, style="primary"),
+             styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")],
         ]
     )
     _cdb = SessionLocal()
@@ -2264,7 +2545,7 @@ async def _prompt_alert_price_step(reply_fn, chat_id: int, p: Product, edit_aid:
         f"<p><b>{html.escape(pname)}</b></p>"
         f"<table><tr><th><b>Detail</b></th><th><b>Value</b></th></tr>{''.join(t_rows)}</table>"
         f"{coup_rich}"
-        f"<p><b>Pick a target or type custom price (e.g. 450).</b></p>"
+        f"<p><b>Tap Below Live, pick a % drop, or type any amount (e.g. 999 or &lt;1000).</b></p>"
     )
     fb_parts = [f"<b>{hdr}</b>", f"<b>{html.escape(pname)}</b>"]
     if p.mrp and p.mrp > p.current_price:
@@ -2274,7 +2555,7 @@ async def _prompt_alert_price_step(reply_fn, chat_id: int, p: Product, edit_aid:
     fb_parts.append(f"<b>Final Payable: ₹{bill['final_payable']:,}</b>")
     if coup_fb:
         fb_parts.append(coup_fb)
-    fb_parts.append("<b>Pick a target or type custom price (e.g. <code>450</code>).</b>")
+    fb_parts.append("<b>Tap Below Live, pick a % drop, or type any amount (e.g. <code>999</code> or <code>&lt;1000</code>).</b>")
     fb = "\n".join(fb_parts)
 
     if bot is not None and msg is not None:
@@ -2920,6 +3201,37 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         state_obj = PENDING_INPUT.pop(chat_id)
         mode = state_obj.get("mode")
 
+        if mode == "exp_query":
+            if not _is_admin(chat_id):
+                return
+            q_str = re.sub(r"\s+", " ", text).strip()
+            if len(q_str) < 2:
+                PENDING_INPUT[chat_id] = state_obj
+                await update.message.reply_text("<b>❌ Enter a valid search keyword (e.g. <code>PERFORMAX jacket for men</code>).</b>", parse_mode=ParseMode.HTML)
+                return
+            PENDING_INPUT[chat_id] = {"mode": "exp_price", "store": state_obj.get("store", "ajio"), "query": q_str}
+            r_h, f_h, kb_p = _render_exp_price_bundle(q_str)
+            await _send_rich_html(context.bot, chat_id, r_h, f_h, reply_markup=kb_p)
+            return
+
+        if mode == "exp_price":
+            if not _is_admin(chat_id):
+                return
+            lo, hi = _parse_price_range_input(text)
+            if lo is None:
+                PENDING_INPUT[chat_id] = state_obj
+                await update.message.reply_text("<b>❌ Enter a valid price range (e.g. <code>500-1500</code>, <code>under 1200</code>, or <code>any</code>).</b>", parse_mode=ParseMode.HTML)
+                return
+            q_str = state_obj.get("query", "")
+            s_msg = await update.message.reply_text(
+                f"<b>⚡ ▰▱▱▱▱ 20% · Searching Ajio for {html.escape(q_str[:32])}…</b>",
+                parse_mode=ParseMode.HTML,
+            )
+            _t = asyncio.create_task(_run_exp_ajio_search(context.bot, chat_id, q_str, lo, hi, s_msg))
+            _BG_SCRAPE_TASKS.add(_t)
+            _t.add_done_callback(_BG_SCRAPE_TASKS.discard)
+            return
+
         if mode == "proxy_add":
             db = SessionLocal()
             try:
@@ -3018,9 +3330,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             digits = re.sub(r"[^\d]", "", text)
             if not digits:
                 PENDING_INPUT[chat_id] = state_obj
-                await update.message.reply_text("<b>❌ Enter a valid price (e.g. <code>450</code>) or /cancel.</b>", parse_mode=ParseMode.HTML)
+                await update.message.reply_text("<b>❌ Enter a valid price (e.g. <code>999</code> or <code>&lt;1000</code>) or /cancel.</b>", parse_mode=ParseMode.HTML)
                 return
             target = int(digits)
+            if re.search(r"^(?:<|below|under|less\s+than)", text.strip(), re.I) and target > 1:
+                target = target - 1
             pid = state_obj["product_id"]
             edit_aid = state_obj.get("edit_aid", 0)
             db = SessionLocal()
@@ -3672,6 +3986,99 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 btns.append([styled_btn("📋 All Stores", callback_data="menu:list", style="primary"), styled_btn("🏠 Home", callback_data="menu:home", style="primary")])
                 rich_s = f"<p><b>{pm['icon']} {pm['name'].upper()} WATCHLIST · {len(matched)} ITEM(S)</b></p><table>{''.join(t_rows)}</table>"
                 await _navigate_rich(context.bot, chat_id, q.message, rich_s, "\n".join(fb_lines), InlineKeyboardMarkup(btns))
+
+        elif action == "exp":
+            if not _is_admin(chat_id):
+                await q.answer("Owner only feature.", show_alert=True)
+                return
+            sub = parts[1] if len(parts) > 1 else "home"
+            if sub == "home":
+                PENDING_INPUT.pop(chat_id, None)
+                r_h, f_h, kb_e = _render_exp_home_bundle()
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_e)
+            elif sub == "store":
+                st_name = parts[2] if len(parts) > 2 else "ajio"
+                PENDING_INPUT[chat_id] = {"mode": "exp_query", "store": st_name}
+                r_h = (
+                    "<p><b>🔍 AJIO LIVE SEARCH  ·  STEP 1/2</b></p>"
+                    "<p><b>Type the product keyword you want to search on Ajio.</b></p>"
+                    "<p><b>Example: <code>PERFORMAX jacket for men</code></b></p>"
+                )
+                f_h = (
+                    "<b>🔍 AJIO LIVE SEARCH  ·  STEP 1/2</b>\n\n"
+                    "<b>Type the product keyword you want to search on Ajio.</b>\n"
+                    "<b>Example: <code>PERFORMAX jacket for men</code></b>"
+                )
+                kb_q = InlineKeyboardMarkup([
+                    [styled_btn("← Back", callback_data="exp:home", style="primary"),
+                     styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")],
+                ])
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_q)
+            elif sub == "pr":
+                st_obj = PENDING_INPUT.pop(chat_id, None) or {}
+                q_str = st_obj.get("query") or (EXP_SEARCH_CACHE.get(chat_id) or {}).get("query") or ""
+                if not q_str:
+                    r_h, f_h, kb_e = _render_exp_home_bundle()
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_e)
+                else:
+                    lo = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+                    hi = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+                    s_msg = await q.message.reply_text(
+                        f"<b>⚡ ▰▱▱▱▱ 20% · Searching Ajio for {html.escape(q_str[:32])}…</b>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    _t = asyncio.create_task(_run_exp_ajio_search(context.bot, chat_id, q_str, lo, hi, s_msg))
+                    _BG_SCRAPE_TASKS.add(_t)
+                    _t.add_done_callback(_BG_SCRAPE_TASKS.discard)
+            elif sub == "reprice":
+                q_str = (EXP_SEARCH_CACHE.get(chat_id) or {}).get("query") or ""
+                if q_str:
+                    PENDING_INPUT[chat_id] = {"mode": "exp_price", "store": "ajio", "query": q_str}
+                    r_h, f_h, kb_p = _render_exp_price_bundle(q_str)
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_p)
+                else:
+                    r_h, f_h, kb_e = _render_exp_home_bundle()
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_e)
+            elif sub == "show":
+                cache_obj = EXP_SEARCH_CACHE.get(chat_id)
+                if not cache_obj or not cache_obj.get("items"):
+                    await q.answer("Search expired — run a new search.", show_alert=True)
+                else:
+                    cnt = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 5
+                    st_i = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+                    _t = asyncio.create_task(_send_exp_product_batch(context.bot, chat_id, cache_obj, st_i, cnt))
+                    _BG_SCRAPE_TASKS.add(_t)
+                    _t.add_done_callback(_BG_SCRAPE_TASKS.discard)
+            elif sub == "insp":
+                cache_obj = EXP_SEARCH_CACHE.get(chat_id) or {}
+                items = cache_obj.get("items") or []
+                idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
+                if 0 <= idx < len(items):
+                    it = items[idx]
+                    wait_m = await q.message.reply_text(
+                        f"<b>⚡ Inspecting {html.escape(it['brand'])} live (sizes, coupons &amp; colours)…</b>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    async def _bg_insp(target_url: str, wm):
+                        t0_i = time.monotonic()
+                        idb = SessionLocal()
+                        try:
+                            p_obj = await upsert_and_scrape_product(idb, target_url, chat_id=chat_id, trigger="EXP_INSPECT")
+                            sel = SELECTED_COUPON.get((chat_id, p_obj.id), "")
+                            await _send_product_card(
+                                context.bot, chat_id, p_obj, idb,
+                                selected_coupon=sel, delete_msg=wm, keep_prev=True,
+                                scrape_sec=round(time.monotonic() - t0_i, 1),
+                            )
+                        except Exception as exc_i:
+                            await _edit_card(wm, f"<b>❌ Inspect failed: {html.escape(str(exc_i)[:180])}</b>")
+                        finally:
+                            idb.close()
+                    _t = asyncio.create_task(_bg_insp(it["url"], wait_m))
+                    _BG_SCRAPE_TASKS.add(_t)
+                    _t.add_done_callback(_BG_SCRAPE_TASKS.discard)
+                else:
+                    await q.answer("Search expired — run a new search.", show_alert=True)
 
         elif action == "open":
             p = db.query(Product).filter(Product.id == int(parts[1])).first()
