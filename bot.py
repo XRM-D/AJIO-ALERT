@@ -40,7 +40,7 @@ from database import (
     init_db,
     set_setting,
 )
-from multi_scraper import detect_platform, extract_all_supported_urls, fetch_any_product, get_platform_meta
+from multi_scraper import detect_platform, extract_all_supported_urls, extract_share_title_hint, fetch_any_product, get_platform_meta
 from scraper import (
     DEFAULT_DELIVERY_FEE,
     DEFAULT_FREE_DELIVERY_MIN,
@@ -394,10 +394,10 @@ def start_monitor_ticker(app: Application) -> None:
 
 
 # ==================== CORE SCRAPE & FORMATTERS ====================
-async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None, trigger: str = "TRACK") -> Product:
+async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None, trigger: str = "TRACK", title_hint: str = "") -> Product:
     sapi_keys = _get_scraperapi_keys(db)
     try:
-        scraped = await fetch_any_product(url, scraperapi_keys=sapi_keys, proxies=_get_proxies(db))
+        scraped = await fetch_any_product(url, scraperapi_keys=sapi_keys, proxies=_get_proxies(db), title_hint=title_hint)
     except Exception as exc:
         add_activity_log(
             db,
@@ -2576,11 +2576,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     sem = asyncio.Semaphore(3)
 
+    share_hint = extract_share_title_hint(text) if len(urls) == 1 else ""
+
     async def _scrape_one(u: str):
         async with sem:
             local_db = SessionLocal()
             try:
-                p_obj = await upsert_and_scrape_product(local_db, u, chat_id=chat_id)
+                p_obj = await upsert_and_scrape_product(local_db, u, chat_id=chat_id, title_hint=share_hint)
                 return p_obj.id, None
             except Exception as exc:
                 return None, (u, str(exc))

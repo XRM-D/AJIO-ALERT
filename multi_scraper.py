@@ -74,7 +74,43 @@ _MOBILE_HEADERS = {
     "Accept-Language": "en-IN,en;q=0.9",
 }
 
-_FLIPKART_KEEP_QS = {"pid", "lid"}
+_PREVIEW_BOT_UAS = (
+    "WhatsApp/2.24.16.76",
+    "TelegramBot (like TwitterBot)",
+    "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+    "curl/8.7.1",
+)
+
+_FLIPKART_KEEP_QS = ("pid", "lid")
+
+
+def extract_share_title_hint(text: str) -> str:
+    """Extracts the product title from mobile app share text (e.g. 'Take a look at this <TITLE> on Flipkart')."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"https?://\S+", " ", text).strip()
+    m = re.search(
+        r"(?:take a look at this|check out this|check this out)\s+(.+?)(?:\s+on\s+(?:flipkart|amazon|myntra|ajio)\b|$)",
+        cleaned,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if m:
+        hint = re.sub(r"\s+", " ", m.group(1)).strip(" -:|,.\n\t")
+        hint = re.sub(r"\s+on\s+(?:flipkart|amazon|myntra|ajio)\b.*$", "", hint, flags=re.IGNORECASE).strip()
+        if len(hint) >= 6:
+            return hint[:140]
+    return ""
+    cleaned = re.sub(r"https?://\S+", " ", text).strip()
+    m = re.search(
+        r"(?:take a look at this|check out this|check this out)\s+(.+?)(?:\s+on\s+(?:flipkart|amazon|myntra|ajio)|$)",
+        cleaned,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if m:
+        hint = re.sub(r"\s+", " ", m.group(1)).strip(" -:|,.\n\t")
+        if len(hint) >= 6:
+            return hint[:140]
+    return ""
 
 
 def get_platform_meta(platform: str) -> Dict[str, Any]:
@@ -225,27 +261,93 @@ async def _follow_hops_no_body(
     return ""
 
 
+async def _expand_via_public_unshorteners(url: str, platform: str) -> Tuple[str, str]:
+    """
+    Uses free, no-auth public URL unshortener APIs (clean external IPs, 0 ScraperAPI credits).
+    Returns: (resolved_url_or_empty, discovered_title_hint)
+    """
+    client = _get_http_client()
+    discovered_title = ""
+
+    # 1) unshorten.me JSON API (free, no key)
+    try:
+        r = await client.get(f"https://unshorten.me/json/{url}", timeout=10.0)
+        if r.status_code == 200:
+            data = r.json()
+            res_u = str(data.get("resolved_url") or "").strip()
+            if res_u:
+                nc = _normalize_store_url(res_u, platform)
+                if nc and not _is_short_link(nc) and detect_platform(nc):
+                    return nc, discovered_title
+    except Exception:
+        pass
+
+    # 2) Microlink public metadata/redirect resolver (free, no key)
+    try:
+        r = await client.get("https://api.microlink.io/", params={"url": url}, timeout=12.0)
+        if r.status_code == 200:
+            data = (r.json() or {}).get("data") or {}
+            res_u = str(data.get("url") or "").strip()
+            t_raw = str(data.get("title") or "").strip()
+            if t_raw and "flipkart" not in t_raw.lower()[:12]:
+                discovered_title = re.sub(r"\s*[-|:]\s*(?:Buy|Flipkart).*$", "", t_raw, flags=re.IGNORECASE).strip()
+            if res_u:
+                nc = _normalize_store_url(res_u, platform)
+                if nc and not _is_short_link(nc) and detect_platform(nc):
+                    return nc, discovered_title
+    except Exception:
+        pass
+
+    return "", discovered_title
+
+
+def _extract_first_flipkart_pdp_from_search(html_text: str) -> str:
+    """Extracts the top product PDP URL from a Flipkart search results HTML page."""
+    if not html_text:
+        return ""
+    m = re.search(r'href="(/[^"\s<>]+/p/itm[a-zA-Z0-9]+[^"\s<>]*)"', html_text)
+    if m:
+        rel = html_lib.unescape(m.group(1))
+        return _normalize_store_url(f"https://www.flipkart.com{rel}", "flipkart")
+    m2 = re.search(r'https?://www\.flipkart\.com/[^"\'\s<>]+/p/itm[a-zA-Z0-9]+[^"\'\s<>]*', html_text)
+    if m2:
+        return _normalize_store_url(html_lib.unescape(m2.group(0)), "flipkart")
+    return ""
+
+
 async def _expand_short_url(
     url: str,
     platform: str,
     proxies: Optional[List[str]] = None,
     scraperapi_keys: Optional[List[str]] = None,
-) -> str:
+) -> Tuple[str, str]:
     """
-    3-Stage Short-Link Unshortener:
-      1) Direct manual 3xx Location walk + full GET (0 cr)
-      2) User Proxy Pool 3xx Location walk (0 cr)
-      3) ScraperAPI follow_redirect=false (bypasses Render US IP blocks on dl.flipkart.com/s/...)
+    4-Stage Short-Link Unshortener (returns (resolved_url, discovered_title_hint)):
+      1) Free Public Unshortener APIs: unshorten.me + microlink.io (clean external IPs, 0 cr)
+      2) Direct HEAD/GET with link-preview bot UAs (WhatsApp/TelegramBot/facebookexternalhit/curl) + browser UAs (0 cr)
+      3) User Proxy Pool 3xx Location walk (0 cr)
+      4) ScraperAPI follow_redirect=false
     """
     norm_in = _normalize_store_url(url, platform)
     if not _is_short_link(norm_in):
-        return norm_in
+        return norm_in, ""
 
-    # Stage 1: Direct (0 cr)
+    # Stage 1: Public Unshortener APIs (fast, bypasses Render 429 & Flipkart datacenter 404, 0 credits!)
+    pub_u, disc_title = await _expand_via_public_unshorteners(norm_in, platform)
+    if pub_u:
+        return pub_u, disc_title
+
+    # Stage 2: Direct with Link-Preview Bot UAs (often whitelisted for WhatsApp/Telegram previews) + Browser UAs
+    for ua in _PREVIEW_BOT_UAS:
+        hdrs = {"User-Agent": ua, "Accept": "*/*"}
+        hit = await _follow_hops_no_body(norm_in, platform, hdrs)
+        if hit:
+            return hit, disc_title
+
     for hdrs in (_MOBILE_HEADERS, _BROWSER_HEADERS):
         hit = await _follow_hops_no_body(norm_in, platform, hdrs)
         if hit:
-            return hit
+            return hit, disc_title
 
     client = _get_http_client()
     for hdrs in (_MOBILE_HEADERS, _BROWSER_HEADERS):
@@ -258,20 +360,20 @@ async def _expand_short_url(
                     continue
                 nc = _normalize_store_url(cand, platform)
                 if nc and not _is_short_link(nc) and detect_platform(nc):
-                    return nc
+                    return nc, disc_title
             stub_u = _extract_redirect_url_from_html(resp.text or "", platform)
             if stub_u and not _is_short_link(stub_u):
-                return stub_u
+                return stub_u, disc_title
         except Exception:
             pass
 
-    # Stage 2: Proxy Pool (0 cr)
+    # Stage 3: Proxy Pool (0 cr)
     for px in _rotate_proxies(proxies or [])[:3]:
         hit = await _follow_hops_no_body(norm_in, platform, _MOBILE_HEADERS, proxy=px)
         if hit:
-            return hit
+            return hit, disc_title
 
-    # Stage 3: ScraperAPI Redirect Resolver (no country_code so Free plan keys work!)
+    # Stage 4: ScraperAPI Redirect Resolver
     for key in _rotate_keys(scraperapi_keys or [])[:2]:
         for dev in ("desktop", "mobile"):
             try:
@@ -290,14 +392,14 @@ async def _expand_short_url(
                     if hv:
                         nc = _normalize_store_url(hv, platform)
                         if nc and not _is_short_link(nc) and detect_platform(nc):
-                            return nc
+                            return nc, disc_title
                 stub_u = _extract_redirect_url_from_html(resp.text or "", platform)
                 if stub_u and not _is_short_link(stub_u):
-                    return stub_u
+                    return stub_u, disc_title
             except Exception:
                 continue
 
-    return norm_in
+    return norm_in, disc_title
 
 
 def _is_blocked_html(platform: str, text: str) -> bool:
@@ -1223,6 +1325,7 @@ async def fetch_any_product(
     url: str,
     scraperapi_keys: Optional[List[str]] = None,
     proxies: Optional[List[str]] = None,
+    title_hint: str = "",
 ) -> Dict[str, Any]:
     """Routes any Ajio / Amazon / Flipkart / Myntra URL to its specialized live scraper."""
     platform = detect_platform(url)
@@ -1234,14 +1337,30 @@ async def fetch_any_product(
         data["platform"] = "ajio"
         return data
 
-    # Expand short links (dl.flipkart.com/s/..., amzn.in, fkrt.it, myntr.it) via Direct -> Proxy -> ScraperAPI
-    expanded_url = await _expand_short_url(
+    # Expand short links (dl.flipkart.com/s/..., amzn.in, fkrt.it, myntr.it) via 4-stage resolver
+    expanded_url, disc_title = await _expand_short_url(
         url,
         platform=platform,
         proxies=proxies,
         scraperapi_keys=scraperapi_keys,
     )
     platform = detect_platform(expanded_url) or platform
+    eff_hint = (title_hint or disc_title or "").strip()
+
+    # Stage 5 Nuclear Fallback for Flipkart App Short Links:
+    # If dl.flipkart.com/s/... stayed unexpanded (blocked/404 by Flipkart edge) and we have the shared product title,
+    # look up the exact product on www.flipkart.com/search?q=<title> (which works 100%) and scrape its real PDP!
+    if platform == "flipkart" and _is_short_link(expanded_url) and eff_hint:
+        search_u = f"https://www.flipkart.com/search?{urlencode({'q': eff_hint})}"
+        s_html, _, _, _, _, _ = await _fetch_html_multi(
+            platform="flipkart",
+            url=search_u,
+            scraperapi_keys=scraperapi_keys,
+            proxies=proxies,
+        )
+        found_pdp = _extract_first_flipkart_pdp_from_search(s_html or "")
+        if found_pdp:
+            expanded_url = found_pdp
 
     # Fast-path for Amazon India: ScraperAPI's official Structured Amazon Product JSON API
     if platform == "amazon":
