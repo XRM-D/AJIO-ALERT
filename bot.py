@@ -667,7 +667,7 @@ def start_monitor_ticker(app: Application) -> None:
 
 
 # ==================== CORE SCRAPE & FORMATTERS ====================
-async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None, trigger: str = "TRACK", title_hint: str = "") -> Product:
+async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None, trigger: str = "TRACK", title_hint: str = "", product_id: Optional[int] = None) -> Product:
     sapi_keys = _get_scraperapi_keys(db)
     try:
         scraped = await fetch_any_product(url, scraperapi_keys=sapi_keys, proxies=_get_proxies(db), title_hint=title_hint)
@@ -703,7 +703,15 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
         platform_fee_cfg=eff_plat,
     )
 
-    prod = db.query(Product).filter(Product.sku == sku).first()
+    prod = None
+    if product_id is not None:
+        prod = db.query(Product).filter(Product.id == product_id).first()
+    if not prod:
+        prod = db.query(Product).filter(Product.sku == sku).first()
+    if not prod:
+        _url_cands = list({u for u in (final_url, url) if u})
+        if _url_cands:
+            prod = db.query(Product).filter(Product.url.in_(_url_cands)).first()
     if not prod:
         prod = Product(
             sku=sku,
@@ -5156,7 +5164,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "<b>↻ ▰▰▰▱▱ Checking latest price &amp; stock...</b>",
                     "<b>↻ ▰▰▰▰▱ Updating Order Bill...</b>",
                 ]
-                p = await _run_with_spinner(context.bot, chat_id, q.message if not getattr(q.message, "photo", None) else None, _rf_frames, upsert_and_scrape_product(db, p.url, chat_id=chat_id, trigger="REFRESH"))
+                p = await _run_with_spinner(context.bot, chat_id, q.message if not getattr(q.message, "photo", None) else None, _rf_frames, upsert_and_scrape_product(db, p.url, chat_id=chat_id, trigger="REFRESH", product_id=p.id))
                 sel = SELECTED_COUPON.get((chat_id, p.id), "")
                 al = _get_user_alert(db, chat_id, p.id)
                 _rc = json.loads(p.coupons_json or "[]")
@@ -5581,7 +5589,7 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
         async with sem:
             ldb = SessionLocal()
             try:
-                prod = await upsert_and_scrape_product(ldb, url, trigger=trig_name)
+                prod = await upsert_and_scrape_product(ldb, url, trigger=trig_name, product_id=pid)
                 checked += 1
                 MONITOR_STATS["total_ok"] += 1
 
@@ -5590,7 +5598,8 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                 in_stock_raw = [str(s.get("size") or "").strip() for s in sizes if s.get("in_stock") and str(s.get("size") or "").strip()]
                 in_stock_norm = {x.upper().replace(":", "")[:12] for x in in_stock_raw}
                 avail_preview = ", ".join(in_stock_raw[:6]) if in_stock_raw else "None"
-                alerts = ldb.query(Alert).filter(Alert.product_id == prod.id, Alert.is_active == True).all()
+                _target_pids = list({pid, prod.id})
+                alerts = ldb.query(Alert).filter(Alert.product_id.in_(_target_pids), Alert.is_active == True).all()
 
                 verdicts: List[str] = []
                 for al in alerts:
@@ -5604,7 +5613,8 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
 
                     reason = ""
                     skip_why = ""
-                    if al.alert_type == "combo":
+                    _atype = (al.alert_type or "combo").strip().lower()
+                    if _atype not in ("price", "restock"):
                         price_ok = (not al.target_price or al.target_price <= 0) or (prod.current_price <= al.target_price)
                         size_ok = (not tgt_sz_norm) or (tgt_sz_norm == "ALL") or (tgt_sz_norm in in_stock_norm)
                         if price_ok and size_ok:
@@ -5618,12 +5628,12 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                             if not price_ok:
                                 why_parts.append(f"Price ₹{prod.current_price:,} > Target ₹{al.target_price:,}")
                             skip_why = "⏭️ No Alert: " + " & ".join(why_parts)
-                    elif al.alert_type == "price":
+                    elif _atype == "price":
                         if al.target_price and prod.current_price <= al.target_price:
                             reason = f"<b>📉 PRICE DROP ALERT! Now ₹{prod.current_price:,} (Target ≤ ₹{al.target_price:,})</b>"
                         else:
                             skip_why = f"⏭️ No Alert: Price ₹{prod.current_price:,} > Target ₹{al.target_price:,}"
-                    elif al.alert_type == "restock":
+                    elif _atype == "restock":
                         if tgt_sz_norm and tgt_sz_norm in in_stock_norm:
                             reason = f"<b>👟 SIZE BACK IN STOCK! Size {html.escape(tgt_sz_raw)} available at ₹{prod.current_price:,}</b>"
                         else:
