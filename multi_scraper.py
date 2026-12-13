@@ -158,6 +158,7 @@ def _normalize_store_url(url: str, platform: str) -> str:
     u = (url or "").strip()
     if not u:
         return u
+    u = re.sub(r"^https?://", lambda m: m.group(0).lower(), u, flags=re.IGNORECASE)
 
     if platform == "flipkart":
         # Convert dl.flipkart.com/dl/... or m.flipkart.com/... to www.flipkart.com/...
@@ -217,11 +218,12 @@ def _extract_redirect_url_from_html(html_text: str, platform: str) -> str:
         patterns = [
             r'https?://(?:www\.)?myntra\.com/[^"\'\s<>\\]*/\d{5,12}(?:/buy)?[^"\'\s<>\\]*',
         ]
-    for pat in patterns:
-        m = re.search(pat, html_text, re.IGNORECASE)
-        if m:
-            found = html_lib.unescape(unquote(m.group(0))).rstrip("\\\"'")
-            return _normalize_store_url(found, platform)
+    for blob in (html_text, unquote(html_text)):
+        for pat in patterns:
+            m = re.search(pat, blob, re.IGNORECASE)
+            if m:
+                found = html_lib.unescape(unquote(m.group(0))).split(";")[0].rstrip("\\\"'&")
+                return _normalize_store_url(found, platform)
     return ""
 
 
@@ -308,6 +310,10 @@ def _extract_first_flipkart_pdp_from_search(html_text: str) -> str:
     m = re.search(r'href="(/[^"\s<>]+/p/itm[a-zA-Z0-9]+[^"\s<>]*)"', html_text)
     if m:
         rel = html_lib.unescape(m.group(1))
+        return _normalize_store_url(f"https://www.flipkart.com{rel}", "flipkart")
+    m_js = re.search(r'"(?:baseUrl|url)"\s*:\s*"(/[^"\\]+/p/itm[a-zA-Z0-9]+[^"\\]*)"', html_text)
+    if m_js:
+        rel = html_lib.unescape(m_js.group(1))
         return _normalize_store_url(f"https://www.flipkart.com{rel}", "flipkart")
     m2 = re.search(r'https?://www\.flipkart\.com/[^"\'\s<>]+/p/itm[a-zA-Z0-9]+[^"\'\s<>]*', html_text)
     if m2:

@@ -1986,6 +1986,14 @@ def _render_single_alert_manager(a: Alert) -> Tuple[str, InlineKeyboardMarkup]:
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     try:
+        _sdb = SessionLocal()
+        try:
+            set_setting(_sdb, "owner_chat_id", str(chat_id))
+        finally:
+            _sdb.close()
+    except Exception:
+        pass
+    try:
         m_bar = await update.message.reply_text("<b>⚡ ShopPulse Pro Ready</b>", parse_mode=ParseMode.HTML, reply_markup=bottom_reply_keyboard())
         _track_ui_msg(chat_id, m_bar.message_id)
     except Exception:
@@ -3472,11 +3480,73 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
     return checked
 
 
+async def _notify_new_deploy(bot) -> None:
+    """Sends a clean Telegram notification whenever a new Render deploy goes live (deduped by commit/deploy ID)."""
+    commit = (os.getenv("RENDER_GIT_COMMIT") or "").strip()
+    deploy_id = (os.getenv("RENDER_DEPLOY_ID") or "").strip()
+    build_key = deploy_id or commit or ""
+    short_build = commit[:7] if commit else (deploy_id[:10] if deploy_id else "Live")
+    db_mode = "PostgreSQL DB" if os.getenv("DATABASE_URL", "").startswith(("postgres://", "postgresql://")) else "SQLite DB"
+    now_ist = datetime.now(IST).strftime("%I:%M %p IST · %d %b")
+
+    db = SessionLocal()
+    try:
+        if build_key:
+            prev_build = get_setting_str(db, "last_deployed_build", "")
+            if prev_build == build_key:
+                return
+            set_setting(db, "last_deployed_build", build_key)
+
+        target_chat = ADMIN_TELEGRAM_ID if ADMIN_TELEGRAM_ID > 0 else 0
+        if not target_chat:
+            saved_id = get_setting_str(db, "owner_chat_id", "").strip()
+            if saved_id.lstrip("-").isdigit():
+                target_chat = int(saved_id)
+        if not target_chat:
+            w = db.query(UserWatch).order_by(UserWatch.id.desc()).first()
+            if w:
+                target_chat = int(w.chat_id)
+        if not target_chat:
+            al = db.query(Alert).order_by(Alert.id.desc()).first()
+            if al:
+                target_chat = int(al.chat_id)
+        if not target_chat:
+            return
+    finally:
+        db.close()
+
+    rich_h = (
+        f"<p><b>🚀 NEW CODE DEPLOYED · SHOPPULSE PRO</b></p>"
+        f"<table>"
+        f"<tr><th><b>Status</b></th><th><b>Details</b></th></tr>"
+        f"<tr><td><b>🟢 Bot</b></td><td><b>Live &amp; Running</b></td></tr>"
+        f"<tr><td><b>📦 Build</b></td><td><b>{html.escape(short_build)}</b></td></tr>"
+        f"<tr><td><b>🗄️ Storage</b></td><td><b>{html.escape(db_mode)}</b></td></tr>"
+        f"<tr><td><b>🕒 Deployed</b></td><td><b>{html.escape(now_ist)}</b></td></tr>"
+        f"</table>"
+    )
+    fb_h = (
+        f"<b>🚀 NEW CODE DEPLOYED · SHOPPULSE PRO</b>\n"
+        f"<blockquote>"
+        f"<b>🟢 Bot: Live &amp; Running</b>\n"
+        f"<b>📦 Build: <code>{html.escape(short_build)}</code></b>\n"
+        f"<b>🗄️ Storage: {html.escape(db_mode)}</b>\n"
+        f"<b>🕒 Deployed: {html.escape(now_ist)}</b>"
+        f"</blockquote>"
+    )
+    kb = InlineKeyboardMarkup([[styled_btn("🏠 Open Home", callback_data="menu:home", style="success")]])
+    try:
+        await _send_rich_html(bot, target_chat, rich_h, fb_h, reply_markup=kb, clean_prev=False, track_ui=False)
+        logger.info("Sent new deploy notification to chat %s (build=%s)", target_chat, short_build)
+    except Exception as exc:
+        logger.warning("Deploy notify skipped: %s", exc)
+
+
 async def post_init(app: Application) -> None:
-    """Registers clean slash commands in Telegram's / menu button."""
+    """Registers clean slash commands in Telegram's / menu button and sends new-deploy alert."""
     await app.bot.set_my_commands(
         [
-            BotCommand("start", "Open AjioPulse Pro Dashboard"),
+            BotCommand("start", "Open ShopPulse Pro Dashboard"),
             BotCommand("list", "My Tracked Watchlist"),
             BotCommand("alerts", "Manage Alerts (Price, Size, Time)"),
             BotCommand("status", "Live Monitor Health"),
@@ -3492,6 +3562,7 @@ async def post_init(app: Application) -> None:
         ]
     )
     logger.info("Registered Telegram bot slash commands.")
+    await _notify_new_deploy(app.bot)
 
 
 def main():
