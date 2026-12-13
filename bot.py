@@ -969,41 +969,116 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
     end_idx = min(total, start_idx + max(1, min(count, 20)))
     batch = items[start_idx:end_idx]
 
-    for offset, it in enumerate(batch):
+    # Parallel live enrichment (sizes, real Qty=1 highest-discount coupon, ₹23 fee, clean colour & colour count)
+    prep_msg = None
+    try:
+        prep_msg = await bot.send_message(
+            chat_id=chat_id,
+            text=f"<b>⚡ Loading live sizes &amp; real active coupons for {len(batch)} product(s)…</b>",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        pass
+
+    edb = SessionLocal()
+    try:
+        keys = _get_scraperapi_keys(edb)
+        proxies = _get_proxies(edb)
+        d_cfg, free_min_cfg, p_cfg = _plat_fees(edb, "ajio", "https://www.ajio.com/")
+    finally:
+        edb.close()
+
+    sem = asyncio.Semaphore(5)
+
+    async def _enrich_one(it: dict) -> dict:
+        if it.get("_enriched"):
+            return it
+        async with sem:
+            try:
+                live = await asyncio.wait_for(
+                    fetch_ajio_product(it["url"], scraperapi_keys=keys, proxies=proxies),
+                    timeout=18.0,
+                )
+                if isinstance(live, dict) and int(live.get("current_price") or 0) > 0:
+                    live_price = int(live["current_price"])
+                    live_coupons = live.get("coupons") or []
+                    live_sizes = live.get("sizes") or []
+                    live_colors = live.get("colors") or []
+                    bill = calculate_final_bill(live_price, live_coupons, d_cfg, free_min_cfg, p_cfg)
+                    it["price"] = live_price
+                    it["best_coupon_code"] = bill.get("best_coupon_code", "")
+                    it["best_coupon_savings"] = int(bill.get("best_coupon_savings") or 0)
+                    it["platform_fee"] = int(bill.get("platform_fee") or p_cfg)
+                    it["final_payable"] = int(bill.get("final_payable") or (live_price + p_cfg))
+                    it["in_stock_sizes"] = [str(s.get("size")) for s in live_sizes if s.get("in_stock") and s.get("size")]
+                    it["all_sizes_count"] = len(live_sizes)
+                    clean_c = str(live.get("color") or it.get("color") or "").strip()
+                    if "_" in clean_c and clean_c.split("_", 1)[0].isdigit():
+                        clean_c = clean_c.split("_", 1)[1].replace("-", " ").title()
+                    it["color"] = clean_c
+                    it["colors_count"] = len(live_colors)
+                    if live.get("image_url"):
+                        it["image_url"] = _upgrade_ajio_image_hd(live["image_url"])
+                    it["_enriched"] = True
+            except Exception:
+                pass
+        return it
+
+    enriched_batch = await asyncio.gather(*(_enrich_one(it) for it in batch))
+    if prep_msg:
+        try:
+            await prep_msg.delete()
+        except Exception:
+            pass
+
+    for offset, it in enumerate(enriched_batch):
         idx = start_idx + offset
-        mrp = int(it.get("mrp") or 0)
         price = int(it.get("price") or 0)
-        disc = int(it.get("discount_pct") or 0)
-        off_p = int(it.get("offer_price") or 0)
-        c_sav = int(it.get("coupon_savings") or 0)
-        c_stat = str(it.get("coupon_status") or "")
+        plat_fee = int(it.get("platform_fee") if it.get("platform_fee") is not None else p_cfg)
+        c_code = str(it.get("best_coupon_code") or "").strip()
+        c_sav = int(it.get("best_coupon_savings") or 0)
 
-        lines = [f"<b>{idx + 1}/{total} · {html.escape(it['brand'].upper())}</b>"]
-        lines.append(f"<b>{html.escape(it['title'][:75])}</b>")
-        if mrp > price:
-            disc_s = f" ({disc}% OFF)" if disc > 0 else ""
-            lines.append(f"<b>MRP: {_strike_text(f'₹{mrp:,}')}  ·  Price: ₹{price:,}{disc_s}</b>")
+        if it.get("_enriched"):
+            final_pay = int(it.get("final_payable") or (max(0, price - c_sav) + plat_fee))
         else:
-            lines.append(f"<b>Price: ₹{price:,}</b>")
+            off_p = int(it.get("offer_price") or 0)
+            c_sav = int(it.get("coupon_savings") or 0)
+            final_pay = (off_p + plat_fee) if (0 < off_p < price) else (price + plat_fee)
 
-        if off_p > 0 and c_sav > 0:
-            lines.append(f"<b>🎟️ Coupon Offer: ₹{off_p:,} (Save ₹{c_sav:,})</b>")
-        elif c_stat and "APPLICABLE" in c_stat.upper():
-            lines.append("<b>🎟️ Coupon Applicable (tap Inspect for codes)</b>")
+        # Clean Colour (never raw 704415592_yellow)
+        col_txt = str(it.get("color") or "").strip()
+        if "_" in col_txt and col_txt.split("_", 1)[0].isdigit():
+            col_txt = col_txt.split("_", 1)[1].replace("-", " ").strip().title()
+        col_cnt = int(it.get("colors_count") or 0)
+        extra_col = f" (+{col_cnt - 1} more)" if col_cnt > 1 else ""
 
-        meta_parts = []
-        if it.get("color"):
-            meta_parts.append(f"🎨 {html.escape(str(it['color']))}")
-        if it.get("rating"):
-            rc = f" ({it['rating_count']})" if it.get("rating_count") else ""
-            meta_parts.append(f"⭐ {it['rating']}{rc}")
-        if meta_parts:
-            lines.append(f"<b>{'  ·  '.join(meta_parts)}</b>")
+        # Option A: Clean Receipt Style with Airy Spacing (No MRP, Real Platform Fee ₹23)
+        rec_lines = [f"<b>Price:  ₹{price:,}</b>"]
+        if c_code and c_sav > 0:
+            rec_lines.append(f"<b>Coupon:  <code>{html.escape(c_code)}</code> (-₹{c_sav:,})</b>")
+        elif c_sav > 0:
+            rec_lines.append(f"<b>Coupon:  Save ₹{c_sav:,}</b>")
+        if plat_fee > 0:
+            rec_lines.append(f"<b>Platform Fee:  ₹{plat_fee:,}</b>")
+        rec_lines.append(f"<b>Final Payable:  ₹{final_pay:,} ✅</b>")
 
-        cap = "\n".join(lines)
+        in_sz = it.get("in_stock_sizes") or []
+        if it.get("_enriched"):
+            sz_line = f"<b>🟢 Sizes:  {html.escape(', '.join(in_sz[:8]))}</b>" if in_sz else "<b>🔴 Sizes:  Out of Stock</b>"
+        else:
+            sz_line = "<b>👟 Sizes:  Tap Full Card to check</b>"
+
+        col_line = f"<b>🎨 Colour:  {html.escape(col_txt or 'Default')}{extra_col}</b>"
+
+        cap = (
+            f"<b>⚡ {html.escape(it['brand'].upper())} · {html.escape(it['title'][:58])}  [{idx + 1}/{total}]</b>\n\n"
+            f"<blockquote>" + "\n".join(rec_lines) + "</blockquote>\n\n"
+            f"{sz_line}\n"
+            f"{col_line}"
+        )
         kb = InlineKeyboardMarkup([
             [styled_btn("🛒 Open on Ajio", url=it["url"], style="success"),
-             styled_btn("🔍 Inspect & Coupons", callback_data=f"exp:insp:{idx}", style="primary")],
+             styled_btn("🔍 Full Card", callback_data=f"exp:insp:{idx}", style="primary")],
         ])
 
         img_u = str(it.get("image_url") or "").strip()
@@ -1021,7 +1096,6 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
                 pass
         await asyncio.sleep(0.35)
 
-    # Footer navigation after batch
     nav_rows = []
     if end_idx < total:
         rem = total - end_idx
@@ -1683,7 +1757,7 @@ def _get_user_alert(db, chat_id: Optional[int], product_id: int) -> Optional[Ale
     )
 
 
-def format_product_card(p: Product, db=None, selected_coupon: str = "", active_alert: Optional[Alert] = None) -> str:
+def format_product_card(p: Product, db=None, selected_coupon: str = "", active_alert: Optional[Alert] = None, scrape_sec: float = 0.0) -> str:
     sizes = json.loads(p.sizes_json or "[]")
     coupons = json.loads(p.coupons_json or "[]")
     is_oos = is_product_out_of_stock(sizes)
@@ -1715,7 +1789,7 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
             f"<b>👟 Sold Out Sizes: {html.escape(out_txt)}</b>\n"
             f"{al_line}"
             f"</blockquote>\n"
-            f"<b>🕒 Checked: {checked_ist}</b>"
+            f"<b>🕒 {checked_ist}{f'  ·  ⚡ {scrape_sec:.1f}s' if scrape_sec > 0 else ''}</b>"
         )
 
     # 2) IN-STOCK CARD WITH CLEAN 24-CHAR BOLD RECEIPT
@@ -1783,7 +1857,7 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         f"{size_line}\n\n"
         f"{receipt_block}\n"
         f"{al_badge}"
-        f"<b>🕒 Checked: {checked_ist}</b>"
+        f"<b>🕒 {checked_ist}{f'  ·  ⚡ {scrape_sec:.1f}s' if scrape_sec > 0 else ''}</b>"
     )
 
 
@@ -2212,7 +2286,7 @@ async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon:
                 scrape_sec = float(_m_dur.group(1))
             except Exception:
                 pass
-    fallback_html = format_product_card(p, db=db, selected_coupon=selected_coupon, active_alert=al)
+    fallback_html = format_product_card(p, db=db, selected_coupon=selected_coupon, active_alert=al, scrape_sec=scrape_sec)
     rich_html = format_product_card_rich(p, db=db, selected_coupon=selected_coupon, active_alert=al, scrape_sec=scrape_sec)
     _c_list = json.loads(p.coupons_json or "[]")
     _d_c, _fm_c, _p_c = _plat_fees(db, getattr(p, "platform", ""), getattr(p, "url", ""))
@@ -2220,9 +2294,7 @@ async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon:
     _best_code = _b_c.get("best_coupon_code", "") if _b_c.get("best_coupon_savings", 0) > 0 else ""
     kb = product_keyboard(p, active_alert=al, coupon_code=_best_code)
     eff_plat = getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio"
-    pm = get_platform_meta(eff_plat)
     img = _upgrade_ajio_image_hd(p.image_url or "") if eff_plat == "ajio" else (p.image_url or "")
-    col_s = f" [{p.color}]" if getattr(p, "color", "") else ""
     if not keep_prev:
         await _cleanup_ui_msgs(bot, chat_id)
     if delete_msg:
@@ -2230,18 +2302,20 @@ async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon:
             await delete_msg.delete()
         except Exception:
             pass
-    if img.startswith("http"):
+    if img.startswith("http") and len(fallback_html) <= 1020:
         try:
             ph = await bot.send_photo(
                 chat_id=chat_id,
                 photo=img,
-                caption=f"<b>{pm['icon']} {html.escape(p.brand.upper())}{html.escape(col_s)} — {html.escape(p.title[:80])}</b>",
+                caption=fallback_html,
                 parse_mode=ParseMode.HTML,
+                reply_markup=kb,
             )
             if not keep_prev:
                 _track_ui_msg(chat_id, ph.message_id)
+            return
         except Exception as exc:
-            logger.debug("send_photo skipped: %s", exc)
+            logger.debug("Unified send_photo failed, falling back to rich text card: %s", exc)
     await _send_rich_html(bot, chat_id, rich_html, fallback_html, reply_markup=kb, clean_prev=False, track_ui=not keep_prev)
 
 
@@ -2295,11 +2369,16 @@ async def _navigate_rich(
     reply_markup: Optional[InlineKeyboardMarkup] = None,
 ) -> None:
     """Instant in-place screen navigation (~3x faster than delete+send) with background cleanup of stale photos/cards."""
-    if msg is not None and not getattr(msg, "photo", None):
-        _track_ui_msg(chat_id, msg.message_id)
-        _cleanup_ui_bg(bot, chat_id, keep_msg_id=msg.message_id)
-        await _edit_rich_html(msg, rich_html, fallback_html, reply_markup)
-        return
+    if msg is not None:
+        if getattr(msg, "photo", None):
+            if fallback_html and len(fallback_html) <= 1020:
+                await _edit_card(msg, fallback_html, reply_markup)
+                return
+        else:
+            _track_ui_msg(chat_id, msg.message_id)
+            _cleanup_ui_bg(bot, chat_id, keep_msg_id=msg.message_id)
+            await _edit_rich_html(msg, rich_html, fallback_html, reply_markup)
+            return
     await _send_rich_html(bot, chat_id, rich_html, fallback_html, reply_markup=reply_markup)
 
 

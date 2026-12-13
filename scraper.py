@@ -1382,7 +1382,10 @@ def _parse_ajio_search_json(
 
         coupon_savings = (price - offer_price) if (0 < offer_price < price) else 0
         coupon_status = str(prod.get("couponStatus") or "").strip()
-        color = _clean_html_text(str(fnl.get("colorGroup") or fnl.get("color") or prod.get("color") or ""))
+        raw_col = _clean_html_text(str(fnl.get("color") or prod.get("color") or fnl.get("colorGroup") or ""))
+        if "_" in raw_col and raw_col.split("_", 1)[0].isdigit():
+            raw_col = raw_col.split("_", 1)[1]
+        color = raw_col.replace("-", " ").strip().title() if raw_col else ""
 
         img_url = ""
         imgs = prod.get("images")
