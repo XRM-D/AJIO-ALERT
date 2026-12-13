@@ -1102,96 +1102,270 @@ def _extract_color_from_specs_or_title(soup, title: str = "") -> str:
     return ""
 
 
-async def verify_myntra_cart_coupons(
-    style_id: str,
-    selling_price: int,
-    existing_coupons: List[Dict[str, Any]],
-    proxies: Optional[List[str]] = None,
-    scraperapi_keys: Optional[List[str]] = None,
-) -> List[Dict[str, Any]]:
-    """
-    3-Layer Myntra Coupon & Cart-Check Engine (mirrors Ajio's root-fix):
-    1) Live Myntra public offers/coupons gateway (0 cr, short 6s timeout)
-    2) Structured window.__myx PDP offers/coupons enrichment
-    3) _KNOWN_MYNTRA_COUPON_RULES exact min_purchase + clear human-readable explanations
-    """
-    merged: List[Dict[str, Any]] = [dict(c) for c in (existing_coupons or [])]
-    by_code: Dict[str, Dict[str, Any]] = {str(c.get("code") or "").upper(): c for c in merged if c.get("code")}
+def _extract_myntra_coupons_from_json(payload: Any, selling_price: int) -> List[Dict[str, Any]]:
+    """Recursively extracts real Myntra coupon objects from gateway JSON (excluding SERVICEONPDP & bank/card offers)."""
+    found: List[Dict[str, Any]] = []
+    seen: set = set()
+    _FAKE_PREF = ("SERVICE", "INTERNAL", "TEST", "DEFAULT", "DUMMY", "SAMPLE", "SYSTEM", "DEBUG", "BANK_")
+    _FAKE_EXACT = {"SERVICEONPDP", "NULL", "NONE", "OFFER", "COUPON", "CODE", "MYNTRA_OFFER", "BANK_OFFER"}
+    _BANK_WORDS = ("credit card", "debit card", "kotak bank", "hdfc bank", "icici bank", "sbi card", "axis bank", "instant bank discount", "emi offer")
 
-    # Layer 1: Live Myntra Gateway Offer/Coupon API (0 credits, fast timeout)
-    if style_id and str(style_id).isdigit() and selling_price > 0:
-        client = _get_http_client()
-        gw_urls = [
-            f"https://www.myntra.com/gateway/v2/product/{style_id}/best-price",
-            f"https://www.myntra.com/gateway/v2/product/{style_id}/offers",
-            f"https://www.myntra.com/gateway/v2/checkout/coupons?styleId={style_id}",
-        ]
-        gw_headers = {
-            "User-Agent": _BROWSER_HEADERS["User-Agent"],
-            "Accept": "application/json",
-            "Referer": f"https://www.myntra.com/{style_id}/buy",
-            "X-Requested-With": "XMLHttpRequest",
-        }
-        for gu in gw_urls:
-            try:
-                resp = await client.get(gu, headers=gw_headers, timeout=3.0)
-                if resp.status_code != 200 or not resp.text.strip().startswith(("{", "[")):
-                    continue
-                payload = resp.json()
-                raw_items: List[Dict[str, Any]] = []
-                if isinstance(payload, dict):
-                    for k in ("coupons", "applicableCoupons", "offers", "bestPriceCoupons", "data"):
-                        v = payload.get(k)
-                        if isinstance(v, list):
-                            raw_items.extend(x for x in v if isinstance(x, dict))
-                        elif isinstance(v, dict):
-                            for sk in ("coupons", "offers", "applicableCoupons"):
-                                sv = v.get(sk)
-                                if isinstance(sv, list):
-                                    raw_items.extend(x for x in sv if isinstance(x, dict))
-                for it in raw_items[:15]:
-                    cc = str(it.get("couponCode") or it.get("code") or "").strip().upper()
-                    if not cc or len(cc) < 4 or cc.startswith(("SERVICE", "INTERNAL", "TEST", "BANK_")) or cc in ("NULL", "NONE", "OFFER", "COUPON"):
-                        continue
-                    desc = _clean_html_text(str(it.get("description") or it.get("title") or it.get("message") or ""))
-                    min_p = _parse_int(it.get("minOrderValue") or it.get("minimumOrder") or it.get("minPurchase") or it.get("minCartValue"))
-                    sav = _parse_int(it.get("discount") or it.get("couponDiscount") or it.get("maxDiscount") or it.get("saving"))
-                    bp = _parse_int(it.get("bestPrice") or it.get("discountedPrice"))
+    def _walk(node: Any, depth: int = 0) -> None:
+        if depth > 9 or node is None:
+            return
+        if isinstance(node, list):
+            for x in node[:30]:
+                _walk(x, depth + 1)
+            return
+        if not isinstance(node, dict):
+            return
+        raw_cc = str(
+            node.get("couponCode")
+            or node.get("coupon_code")
+            or node.get("code")
+            or ""
+        ).strip().upper()
+        if raw_cc and 4 <= len(raw_cc) <= 24 and re.fullmatch(r"[A-Z0-9_-]+", raw_cc):
+            if raw_cc not in _FAKE_EXACT and not any(raw_cc.startswith(p) for p in _FAKE_PREF):
+                desc = _clean_html_text(
+                    " ".join(
+                        str(node.get(k) or "").strip()
+                        for k in ("title", "description", "subtitle", "message", "offerText", "couponDescriptionText")
+                        if isinstance(node.get(k), str) and node.get(k).strip()
+                    )
+                )
+                dl = desc.lower()
+                is_bank = bool(node.get("isBankOffer") or node.get("bankOffer")) or any(w in dl for w in _BANK_WORDS)
+                if not is_bank and raw_cc not in seen:
+                    min_p = _parse_int(
+                        node.get("minOrderValue")
+                        or node.get("minimumOrder")
+                        or node.get("minPurchase")
+                        or node.get("minCartValue")
+                        or node.get("minOrder")
+                    )
+                    sav = _parse_int(
+                        node.get("couponDiscount")
+                        or node.get("discountAmount")
+                        or node.get("discount")
+                        or node.get("maxDiscount")
+                        or node.get("saving")
+                        or node.get("savings")
+                    )
+                    bp = _parse_int(
+                        node.get("bestPrice")
+                        or node.get("best_price")
+                        or node.get("discountedPrice")
+                        or node.get("effectivePrice")
+                    )
+                    if sav <= 0 and desc:
+                        m_fd = re.search(r"(?:rs\.?|₹)\s*([1-9][0-9,]{1,4})\s*off", desc, re.IGNORECASE)
+                        if m_fd:
+                            sav = _parse_int(m_fd.group(1))
+                    if min_p <= 0 and desc:
+                        m_mo = re.search(r"(?:above|min(?:imum)?\s*(?:order|purchase)?(?:\s*of)?)\s*(?:rs\.?|₹)\s*([1-9][0-9,]{1,5})", desc, re.IGNORECASE)
+                        if m_mo:
+                            min_p = _parse_int(m_mo.group(1))
                     if sav <= 0 and 0 < bp < selling_price:
                         sav = selling_price - bp
-                    elig = it.get("applicable")
+                    elig = node.get("applicable")
                     if elig is None:
                         elig = (min_p <= 0 or selling_price >= min_p) and sav > 0
                     elig_b = bool(elig)
                     shortfall = max(0, min_p - selling_price) if (not elig_b and min_p > selling_price) else 0
                     if not desc:
                         if sav > 0 and min_p > 0:
-                            desc = f"Flat ₹{sav:,} off on minimum purchase of ₹{min_p:,}"
+                            desc = f"Flat ₹{sav:,} off on orders above ₹{min_p:,}"
                         elif sav > 0:
-                            desc = f"Flat ₹{sav:,} off on checkout"
+                            desc = f"Flat ₹{sav:,} off at checkout"
                         else:
-                            desc = f"Myntra coupon {cc}"
-                    entry = {
-                        "code": cc,
+                            desc = f"Myntra coupon {raw_cc}"
+                    seen.add(raw_cc)
+                    found.append({
+                        "code": raw_cc,
                         "description": desc[:150],
-                        "flat_discount": sav if sav > 0 else 0,
-                        "max_saving": sav if sav > 0 else 0,
+                        "flat_discount": sav if 0 < sav < selling_price else 0,
+                        "max_saving": sav if 0 < sav < selling_price else 0,
                         "best_price": bp if 0 < bp < selling_price else 0,
-                        "min_purchase": min_p,
+                        "min_purchase": min_p if min_p > 0 else 0,
                         "cart_verified": True,
                         "cart_eligible": elig_b,
-                        "cart_savings": sav if elig_b else 0,
+                        "cart_savings": sav if (elig_b and 0 < sav < selling_price) else 0,
                         "cart_shortfall": shortfall,
-                    }
-                    if cc in by_code:
-                        by_code[cc].update({k: v for k, v in entry.items() if v or k in ("cart_verified", "cart_eligible")})
-                    else:
-                        by_code[cc] = entry
-                        merged.append(entry)
-            except Exception:
+                    })
+        for k, v in node.items():
+            if str(k).lower() in ("bankoffers", "bank_offers", "cardoffers", "emioffers"):
                 continue
+            if isinstance(v, (dict, list)):
+                _walk(v, depth + 1)
 
-    # Layer 2 & 3: Enrich every Myntra coupon with _KNOWN_MYNTRA_COUPON_RULES + clean explanation text
+    _walk(payload)
+    return found
+
+
+def _extract_myntra_megadeal_from_html(html_text: str, selling_price: int) -> List[Dict[str, Any]]:
+    """Extracts real coupons from rendered Myntra Mega Deal / Best Price DOM text."""
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    if not html_text:
+        return out
+    vis = _clean_html_text(BeautifulSoup(html_text, "html.parser").get_text(" ", strip=True))
+    patterns = [
+        re.compile(
+            r"Coupon\s+([A-Z0-9]{4,22})\s*(?:₹|Rs\.?)\s*([1-9][0-9,]{1,4})\s*off(?:[^₹\n]{0,65}?(?:above|min(?:imum)?\s*(?:order|purchase)?(?:\s*of)?)\s*(?:₹|Rs\.?)\s*([1-9][0-9,]{1,5}))?",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"Coupon\s*Discount\s*[:\-]?\s*(?:₹|Rs\.?)\s*([1-9][0-9,]{1,4})\s*off.{0,90}?Coupon\s*code\s*[:\-]?\s*([A-Z0-9]{4,22})",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"(?:Use\s*code|Coupon\s*code)\s*[:\-]?\s*([A-Z0-9]{4,22}).{0,70}?(?:₹|Rs\.?)\s*([1-9][0-9,]{1,4})\s*off(?:.{0,65}?(?:above|min(?:imum)?\s*(?:order|purchase)?(?:\s*of)?)\s*(?:₹|Rs\.?)\s*([1-9][0-9,]{1,5}))?",
+            re.IGNORECASE,
+        ),
+    ]
+    _FAKE = {"SERVICEONPDP", "CODE", "OFFER", "DISCOUNT", "APPLICABLE", "AVAILABLE", "COUPON", "NONE", "NULL"}
+    for idx, pat in enumerate(patterns):
+        for m in pat.finditer(vis):
+            if idx == 1:
+                amt = _parse_int(m.group(1))
+                code = m.group(2).upper()
+                min_o = 0
+            else:
+                code = m.group(1).upper()
+                amt = _parse_int(m.group(2))
+                min_o = _parse_int(m.group(3)) if (len(m.groups()) >= 3 and m.group(3)) else 0
+            if not code or code in _FAKE or code.startswith(("SERVICE", "INTERNAL", "TEST", "BANK_")) or code in seen:
+                continue
+            if amt <= 0 or amt >= selling_price:
+                continue
+            seen.add(code)
+            desc = f"Flat ₹{amt:,} off" + (f" on orders above ₹{min_o:,}" if min_o > 0 else "")
+            elig_b = (min_o <= 0 or selling_price >= min_o)
+            out.append({
+                "code": code,
+                "description": desc,
+                "flat_discount": amt,
+                "max_saving": amt,
+                "best_price": max(0, selling_price - amt),
+                "min_purchase": min_o,
+                "cart_verified": True,
+                "cart_eligible": elig_b,
+                "cart_savings": amt if elig_b else 0,
+                "cart_shortfall": max(0, min_o - selling_price) if not elig_b else 0,
+            })
+    return out
+
+
+async def verify_myntra_cart_coupons(
+    style_id: str,
+    selling_price: int,
+    existing_coupons: List[Dict[str, Any]],
+    proxies: Optional[List[str]] = None,
+    scraperapi_keys: Optional[List[str]] = None,
+    has_service_on_pdp: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    3-Stage Myntra Live Coupon Engine (excludes bank/card & SERVICEONPDP):
+    Stage 1: Direct Myntra gateway JSON with session cookie warm-up (0 cr)
+    Stage 2: ScraperAPI Premium JSON gateway (/best-price & /offers) when direct is blocked
+    Stage 3: Mobile rendered Mega-Deal DOM fallback ONLY when SERVICEONPDP was flagged and Stages 1-2 returned 0
+    """
+    merged: List[Dict[str, Any]] = [dict(c) for c in (existing_coupons or [])]
+    by_code: Dict[str, Dict[str, Any]] = {str(c.get("code") or "").upper(): c for c in merged if c.get("code")}
+
+    def _merge_entries(entries: List[Dict[str, Any]]) -> int:
+        added = 0
+        for entry in entries:
+            cc = str(entry.get("code") or "").upper()
+            if not cc:
+                continue
+            if cc in by_code:
+                by_code[cc].update({k: v for k, v in entry.items() if v or k in ("cart_verified", "cart_eligible")})
+            else:
+                by_code[cc] = entry
+                merged.append(entry)
+                added += 1
+        return added
+
+    if style_id and str(style_id).isdigit() and selling_price > 0:
+        gw_urls = [
+            f"https://www.myntra.com/gateway/v2/product/{style_id}/best-price",
+            f"https://www.myntra.com/gateway/v2/product/{style_id}/offers",
+            f"https://www.myntra.com/gateway/v4/product/{style_id}",
+        ]
+        gw_headers = {
+            "User-Agent": _BROWSER_HEADERS["User-Agent"],
+            "Accept": "application/json, text/plain, */*",
+            "Referer": f"https://www.myntra.com/{style_id}/buy",
+            "X-Requested-With": "XMLHttpRequest",
+            "x-meta-app": "channel=web",
+            "x-myntraweb": "Yes",
+        }
+
+        found_live = False
+        try:
+            async with httpx.AsyncClient(headers=gw_headers, follow_redirects=True, timeout=4.0) as sess:
+                try:
+                    await sess.get("https://www.myntra.com/", timeout=2.5)
+                except Exception:
+                    pass
+                for gu in gw_urls:
+                    try:
+                        resp = await sess.get(gu, timeout=3.5)
+                        if resp.status_code == 200 and resp.text.strip().startswith(("{", "[")):
+                            extracted = _extract_myntra_coupons_from_json(resp.json(), selling_price)
+                            if extracted:
+                                _merge_entries(extracted)
+                                found_live = True
+                                break
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
+        keys = [k.strip() for k in (scraperapi_keys or []) if k and k.strip()]
+        healthy_keys = [k for k in keys if _KEY_LAST_REMAINING.get(k, 1) > 0] or keys
+        if not found_live and not merged and healthy_keys:
+            client = _get_http_client()
+            key = healthy_keys[0]
+            for gu in gw_urls[:2]:
+                try:
+                    params = {
+                        "api_key": key,
+                        "url": gu,
+                        "premium": "true",
+                        "keep_headers": "true",
+                    }
+                    resp = await client.get("https://api.scraperapi.com", params=params, headers=gw_headers, timeout=14.0)
+                    if resp.status_code == 200 and resp.text.strip().startswith(("{", "[")):
+                        extracted = _extract_myntra_coupons_from_json(resp.json(), selling_price)
+                        if extracted:
+                            _merge_entries(extracted)
+                            found_live = True
+                            break
+                except Exception:
+                    continue
+
+        if not found_live and not merged and has_service_on_pdp and healthy_keys:
+            client = _get_http_client()
+            key = healthy_keys[0]
+            try:
+                params = {
+                    "api_key": key,
+                    "url": f"https://www.myntra.com/{style_id}/buy",
+                    "premium": "true",
+                    "render": "true",
+                    "device_type": "mobile",
+                }
+                resp = await client.get("https://api.scraperapi.com", params=params, timeout=32.0)
+                if resp.status_code == 200 and resp.text:
+                    md_entries = _extract_myntra_megadeal_from_html(resp.text, selling_price)
+                    if md_entries:
+                        _merge_entries(md_entries)
+            except Exception:
+                pass
+
     for c in merged:
         cc = str(c.get("code") or "").upper()
         rule = _KNOWN_MYNTRA_COUPON_RULES.get(cc)
@@ -1206,7 +1380,6 @@ async def verify_myntra_cart_coupons(
                 c["max_discount"] = rule["max_discount"]
             if len(str(c.get("description") or "")) < 18:
                 c["description"] = rule["description"]
-        # Ensure clean explanation text always exists
         if len(str(c.get("description") or "")) < 10:
             fd = _parse_int(c.get("flat_discount") or c.get("max_saving"))
             mp = _parse_int(c.get("min_purchase"))
@@ -1216,7 +1389,7 @@ async def verify_myntra_cart_coupons(
                 c["description"] = f"Save ₹{fd:,} at Myntra checkout"
             elif mp > 0:
                 c["description"] = f"Applicable on orders above ₹{mp:,}"
-    # Final hygiene: never return internal SERVICEONPDP or bank/card offers in Myntra coupons
+
     clean_out = []
     for c in merged:
         cc = str(c.get("code") or "").strip().upper()
@@ -1227,7 +1400,6 @@ async def verify_myntra_cart_coupons(
             continue
         clean_out.append(c)
     return clean_out
-
 
 def parse_amazon_html(html_text: str, url: str, source: str = "amazon", credits_used: int = 0, credit_note: str = "") -> Optional[Dict[str, Any]]:
     soup = BeautifulSoup(html_text, "html.parser")
@@ -2466,6 +2638,7 @@ async def fetch_any_product(
                     parsed.get("coupons") or [],
                     proxies=proxies,
                     scraperapi_keys=scraperapi_keys,
+                    has_service_on_pdp=("SERVICEONPDP" in (html_text or "").upper()),
                 )
             except Exception as _mc_exc:
                 logger.debug("Myntra coupon verify skipped: %s", _mc_exc)
