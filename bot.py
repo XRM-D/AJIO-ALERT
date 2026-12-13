@@ -88,6 +88,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 PENDING_INPUT: Dict[int, dict] = {}
 _BG_SCRAPE_TASKS: set = set()
 EXP_SEARCH_CACHE: Dict[int, dict] = {}
+EXP_STOP_FLAGS: Dict[int, bool] = {}
 SELECTED_COUPON: Dict[tuple, str] = {}
 MONITOR_STATS: Dict[str, Any] = {
     "started_at": datetime.now(timezone.utc),
@@ -818,10 +819,10 @@ def _render_exp_price_bundle(query: str) -> Tuple[str, str, InlineKeyboardMarkup
         "<b>Pick a price range below or type custom range (e.g. <code>500-1500</code> or <code>under 1200</code>).</b>"
     )
     kb = InlineKeyboardMarkup([
-        [styled_btn("Under ₹999", callback_data="exp:pr:0:999", style="primary"),
-         styled_btn("₹500 – ₹1,500", callback_data="exp:pr:500:1500", style="primary")],
-        [styled_btn("₹1,000 – ₹2,500", callback_data="exp:pr:1000:2500", style="primary"),
-         styled_btn("₹2,500 – ₹5,000", callback_data="exp:pr:2500:5000", style="primary")],
+        [styled_btn("Under ₹400", callback_data="exp:pr:0:400", style="primary"),
+         styled_btn("Under ₹500", callback_data="exp:pr:0:500", style="primary")],
+        [styled_btn("Under ₹1,000", callback_data="exp:pr:0:1000", style="primary"),
+         styled_btn("Under ₹1,500", callback_data="exp:pr:0:1500", style="primary")],
         [styled_btn("⚡ Any Price", callback_data="exp:pr:0:0", style="success")],
         [styled_btn("← Change Query", callback_data="exp:store:ajio", style="primary"),
          styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")],
@@ -870,12 +871,18 @@ def _render_exp_summary_bundle(cache_obj: dict) -> Tuple[str, str, InlineKeyboar
         f"<b>🎟️ With Offers: {cpn_cnt} products</b>"
     )
     rows = []
+    sort_mode = str(cache_obj.get("sort_mode") or "price")
     if n > 0:
         show_n = min(n, 20)
-        lbl_all = f"📦 Show All ({n})" if n <= 20 else f"📦 Show First 20 (of {n})"
+        lbl_all = f"⚡ Stream All ({n})" if n <= 20 else f"⚡ Stream First 20 (of {n})"
         rows.append([styled_btn(lbl_all, callback_data=f"exp:show:{show_n}:0", style="success")])
+        row_s = []
         if n > 5:
-            rows.append([styled_btn("👁️ Show 5 at a Time", callback_data="exp:show:5:0", style="primary")])
+            row_s.append(styled_btn("👁️ Stream 5", callback_data="exp:show:5:0", style="primary"))
+        next_sort = "disc" if sort_mode == "price" else "price"
+        sort_lbl = "🔥 Sort: Max Off" if sort_mode == "price" else "💰 Sort: Low Price"
+        row_s.append(styled_btn(sort_lbl, callback_data=f"exp:sort:{next_sort}", style="primary"))
+        rows.append(row_s)
     rows.append([
         styled_btn("💰 Change Price", callback_data="exp:reprice", style="primary"),
         styled_btn("🔍 New Search", callback_data="exp:store:ajio", style="primary"),
@@ -964,18 +971,20 @@ async def _run_exp_ajio_search(bot, chat_id: int, query: str, min_p: int, max_p:
 
 
 async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx: int, count: int) -> None:
+    t0_batch = time.monotonic()
+    EXP_STOP_FLAGS[chat_id] = False
     items = cache_obj.get("items") or []
     total = len(items)
     end_idx = min(total, start_idx + max(1, min(count, 20)))
-    batch = items[start_idx:end_idx]
+    batch = list(enumerate(items[start_idx:end_idx], start=start_idx))
 
-    # Parallel live enrichment (sizes, real Qty=1 highest-discount coupon, ₹23 fee, clean colour & colour count)
     prep_msg = None
     try:
         prep_msg = await bot.send_message(
             chat_id=chat_id,
-            text=f"<b>⚡ Loading live sizes &amp; real active coupons for {len(batch)} product(s)…</b>",
+            text=f"<b>⚡ Streaming {len(batch)} product(s) live as they load (sizes + highest active coupon)…</b>",
             parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[styled_btn("⏹️ Stop Stream", callback_data="exp:stop", style="danger")]]),
         )
     except Exception:
         pass
@@ -988,51 +997,57 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
     finally:
         edb.close()
 
-    sem = asyncio.Semaphore(5)
+    sem = asyncio.Semaphore(8)
+    send_lock = asyncio.Lock()
+    sent_count = 0
+    prep_deleted = False
 
-    async def _enrich_one(it: dict) -> dict:
+    async def _enrich_with_retry(idx: int, it: dict) -> Tuple[int, dict]:
         if it.get("_enriched"):
-            return it
+            return idx, it
         async with sem:
-            try:
-                live = await asyncio.wait_for(
-                    fetch_ajio_product(it["url"], scraperapi_keys=keys, proxies=proxies),
-                    timeout=18.0,
-                )
-                if isinstance(live, dict) and int(live.get("current_price") or 0) > 0:
-                    live_price = int(live["current_price"])
-                    live_coupons = live.get("coupons") or []
-                    live_sizes = live.get("sizes") or []
-                    live_colors = live.get("colors") or []
-                    bill = calculate_final_bill(live_price, live_coupons, d_cfg, free_min_cfg, p_cfg)
-                    it["price"] = live_price
-                    it["best_coupon_code"] = bill.get("best_coupon_code", "")
-                    it["best_coupon_savings"] = int(bill.get("best_coupon_savings") or 0)
-                    it["platform_fee"] = int(bill.get("platform_fee") or p_cfg)
-                    it["final_payable"] = int(bill.get("final_payable") or (live_price + p_cfg))
-                    it["in_stock_sizes"] = [str(s.get("size")) for s in live_sizes if s.get("in_stock") and s.get("size")]
-                    it["all_sizes_count"] = len(live_sizes)
-                    clean_c = str(live.get("color") or it.get("color") or "").strip()
-                    if "_" in clean_c and clean_c.split("_", 1)[0].isdigit():
-                        clean_c = clean_c.split("_", 1)[1].replace("-", " ").title()
-                    it["color"] = clean_c
-                    it["colors_count"] = len(live_colors)
-                    if live.get("image_url"):
-                        it["image_url"] = _upgrade_ajio_image_hd(live["image_url"])
-                    it["_enriched"] = True
-            except Exception:
-                pass
-        return it
+            if EXP_STOP_FLAGS.get(chat_id):
+                return idx, it
+            for attempt in range(2):
+                try:
+                    live = await asyncio.wait_for(
+                        fetch_ajio_product(it["url"], scraperapi_keys=keys, proxies=proxies),
+                        timeout=14.0 if attempt == 0 else 18.0,
+                    )
+                    if isinstance(live, dict) and int(live.get("current_price") or 0) > 0:
+                        live_price = int(live["current_price"])
+                        live_coupons = live.get("coupons") or []
+                        live_sizes = live.get("sizes") or []
+                        live_colors = live.get("colors") or []
+                        bill = calculate_final_bill(live_price, live_coupons, d_cfg, free_min_cfg, p_cfg)
+                        it["price"] = live_price
+                        it["best_coupon_code"] = bill.get("best_coupon_code", "")
+                        it["best_coupon_savings"] = int(bill.get("best_coupon_savings") or 0)
+                        it["platform_fee"] = int(bill.get("platform_fee") or p_cfg)
+                        it["final_payable"] = int(bill.get("final_payable") or (live_price + p_cfg))
+                        it["in_stock_sizes"] = [str(s.get("size")) for s in live_sizes if s.get("in_stock") and s.get("size")]
+                        it["all_sizes_count"] = len(live_sizes)
+                        clean_c = str(live.get("color") or it.get("color") or "").strip()
+                        if not clean_c and "_" in str(it.get("sku") or ""):
+                            clean_c = str(it["sku"]).split("_", 1)[1]
+                        if "_" in clean_c and clean_c.split("_", 1)[0].isdigit():
+                            clean_c = clean_c.split("_", 1)[1]
+                        it["color"] = clean_c.replace("-", " ").strip().title() if clean_c else ""
+                        it["colors_count"] = len(live_colors)
+                        if live.get("image_url"):
+                            it["image_url"] = _upgrade_ajio_image_hd(live["image_url"])
+                        it["_enriched"] = True
+                        break
+                except Exception:
+                    if attempt == 0:
+                        await asyncio.sleep(0.4)
+        return idx, it
 
-    enriched_batch = await asyncio.gather(*(_enrich_one(it) for it in batch))
-    if prep_msg:
-        try:
-            await prep_msg.delete()
-        except Exception:
-            pass
+    async def _deliver_card(idx: int, it: dict) -> None:
+        nonlocal sent_count, prep_deleted
+        if EXP_STOP_FLAGS.get(chat_id):
+            return
 
-    for offset, it in enumerate(enriched_batch):
-        idx = start_idx + offset
         price = int(it.get("price") or 0)
         plat_fee = int(it.get("platform_fee") if it.get("platform_fee") is not None else p_cfg)
         c_code = str(it.get("best_coupon_code") or "").strip()
@@ -1045,14 +1060,15 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
             c_sav = int(it.get("coupon_savings") or 0)
             final_pay = (off_p + plat_fee) if (0 < off_p < price) else (price + plat_fee)
 
-        # Clean Colour (never raw 704415592_yellow)
         col_txt = str(it.get("color") or "").strip()
+        if not col_txt and "_" in str(it.get("sku") or ""):
+            col_txt = str(it["sku"]).split("_", 1)[1]
         if "_" in col_txt and col_txt.split("_", 1)[0].isdigit():
-            col_txt = col_txt.split("_", 1)[1].replace("-", " ").strip().title()
+            col_txt = col_txt.split("_", 1)[1]
+        col_txt = col_txt.replace("-", " ").strip().title() if col_txt else "Default"
         col_cnt = int(it.get("colors_count") or 0)
         extra_col = f" (+{col_cnt - 1} more)" if col_cnt > 1 else ""
 
-        # Option A: Clean Receipt Style with Airy Spacing (No MRP, Real Platform Fee ₹23)
         rec_lines = [f"<b>Price:  ₹{price:,}</b>"]
         if c_code and c_sav > 0:
             rec_lines.append(f"<b>Coupon:  <code>{html.escape(c_code)}</code> (-₹{c_sav:,})</b>")
@@ -1068,7 +1084,7 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
         else:
             sz_line = "<b>👟 Sizes:  Tap Full Card to check</b>"
 
-        col_line = f"<b>🎨 Colour:  {html.escape(col_txt or 'Default')}{extra_col}</b>"
+        col_line = f"<b>🎨 Colour:  {html.escape(col_txt)}{extra_col}</b>"
 
         cap = (
             f"<b>⚡ {html.escape(it['brand'].upper())} · {html.escape(it['title'][:58])}  [{idx + 1}/{total}]</b>\n\n"
@@ -1082,33 +1098,73 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
         ])
 
         img_u = str(it.get("image_url") or "").strip()
-        sent = False
-        if img_u.startswith("http"):
-            try:
-                await bot.send_photo(chat_id=chat_id, photo=img_u, caption=cap, parse_mode=ParseMode.HTML, reply_markup=kb)
-                sent = True
-            except Exception:
-                sent = False
-        if not sent:
-            try:
-                await bot.send_message(chat_id=chat_id, text=cap, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=False)
-            except Exception:
-                pass
-        await asyncio.sleep(0.35)
+        async with send_lock:
+            if EXP_STOP_FLAGS.get(chat_id):
+                return
+            if prep_msg and not prep_deleted:
+                prep_deleted = True
+                try:
+                    await prep_msg.delete()
+                except Exception:
+                    pass
+            sent = False
+            if img_u.startswith("http"):
+                try:
+                    await bot.send_photo(chat_id=chat_id, photo=img_u, caption=cap, parse_mode=ParseMode.HTML, reply_markup=kb)
+                    sent = True
+                except Exception:
+                    # Fallback: download photo bytes directly when Telegram rejects remote URL/CDN
+                    try:
+                        r_img = await _get_http_client().get(img_u, timeout=8.0)
+                        if r_img.status_code == 200 and len(r_img.content) > 1000:
+                            await bot.send_photo(chat_id=chat_id, photo=r_img.content, caption=cap, parse_mode=ParseMode.HTML, reply_markup=kb)
+                            sent = True
+                    except Exception:
+                        sent = False
+            if not sent:
+                try:
+                    await bot.send_message(chat_id=chat_id, text=cap, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=False)
+                except Exception:
+                    pass
+            sent_count += 1
+            await asyncio.sleep(0.25)
 
+    # REAL-TIME STREAMING: As each product finishes enriching, send it immediately!
+    tasks = [asyncio.create_task(_enrich_with_retry(idx, it)) for idx, it in batch]
+    for fut in asyncio.as_completed(tasks):
+        try:
+            idx_done, it_done = await fut
+            if not EXP_STOP_FLAGS.get(chat_id):
+                await _deliver_card(idx_done, it_done)
+        except Exception:
+            pass
+
+    if prep_msg and not prep_deleted:
+        try:
+            await prep_msg.delete()
+        except Exception:
+            pass
+
+    elapsed_b = round(time.monotonic() - t0_batch, 1)
+    stopped = bool(EXP_STOP_FLAGS.get(chat_id))
     nav_rows = []
-    if end_idx < total:
+    if not stopped and end_idx < total:
         rem = total - end_idx
         nxt_cnt = min(rem, count if count <= 10 else 20)
-        nav_rows.append([styled_btn(f"📦 Show Next {nxt_cnt} ({rem} left)", callback_data=f"exp:show:{nxt_cnt}:{end_idx}", style="success")])
+        nav_rows.append([styled_btn(f"⚡ Stream Next {nxt_cnt} ({rem} left)", callback_data=f"exp:show:{nxt_cnt}:{end_idx}", style="success")])
     nav_rows.append([
         styled_btn("💰 Change Price", callback_data="exp:reprice", style="primary"),
         styled_btn("🔍 New Search", callback_data="exp:store:ajio", style="primary"),
     ])
     nav_rows.append([styled_btn("🏠 Home", callback_data="menu:home", style="primary")])
+    status_txt = (
+        f"<b>⏹️ Stopped after {sent_count} product(s) · ⚡ {elapsed_b:.1f}s</b>"
+        if stopped
+        else f"<b>✅ Loaded {sent_count} product(s) ({start_idx + 1}–{end_idx} of {total}) · ⚡ {elapsed_b:.1f}s</b>"
+    )
     await bot.send_message(
         chat_id=chat_id,
-        text=f"<b>✅ Showed {start_idx + 1}–{end_idx} of {total} Ajio products.</b>",
+        text=status_txt,
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup(nav_rows),
     )
@@ -4126,6 +4182,20 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 else:
                     r_h, f_h, kb_e = _render_exp_home_bundle()
                     await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_e)
+            elif sub == "stop":
+                EXP_STOP_FLAGS[chat_id] = True
+                await q.answer("Stopping stream…")
+            elif sub == "sort":
+                cache_obj = EXP_SEARCH_CACHE.get(chat_id)
+                if cache_obj and cache_obj.get("items"):
+                    sm = parts[2] if len(parts) > 2 else "price"
+                    cache_obj["sort_mode"] = sm
+                    if sm == "disc":
+                        cache_obj["items"].sort(key=lambda x: (-int(x.get("discount_pct") or 0), int(x.get("price") or 0)))
+                    else:
+                        cache_obj["items"].sort(key=lambda x: int(x.get("price") or 0))
+                    r_h, f_h, kb_s = _render_exp_summary_bundle(cache_obj)
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_s)
             elif sub == "show":
                 cache_obj = EXP_SEARCH_CACHE.get(chat_id)
                 if not cache_obj or not cache_obj.get("items"):

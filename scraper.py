@@ -1327,10 +1327,59 @@ async def test_all_proxies_ajio(proxies: List[str], concurrency: int = 10) -> Li
 
 
 # ==================== EXPERIMENTAL: AJIO LIVE KEYWORD + PRICE-RANGE SEARCH ====================
+_SEARCH_STOPWORDS = {
+    "for", "men", "mens", "man", "women", "womens", "woman", "boys", "girls", "kids",
+    "of", "in", "on", "the", "a", "an", "and", "with", "under", "above", "below", "rs", "inr",
+}
+
+def _matches_strict_query(query: str, brand: str, title: str, color: str, brick: str) -> bool:
+    """Enforces strict keyword relevance: e.g. 'Netplay shirt' excludes 'T-Shirt'/'Polo'/'Sweatshirt'."""
+    q_low = (query or "").strip().lower()
+    if not q_low:
+        return True
+    hay = f" {brand} {title} {color} {brick} ".lower()
+    tokens = [t for t in re.findall(r"[a-z0-9]+", q_low) if len(t) >= 2 and t not in _SEARCH_STOPWORDS]
+    if not tokens:
+        return True
+
+    # Category conflict guards (e.g. searching 'shirt' must NOT match 't-shirt', 'tshirt', 'polo', 'sweatshirt')
+    wants_shirt = any(t in ("shirt", "shirts") for t in tokens)
+    wants_tshirt = any(t in ("tshirt", "tshirts", "tee", "tees", "polo", "sweatshirt") for t in tokens) or bool(re.search(r"\bt[\s-]?shirts?\b", q_low))
+    if wants_tshirt:
+        if not re.search(r"\b(?:t[\s-]?shirts?|tees?|polos?|sweatshirts?)\b", hay):
+            return False
+    elif wants_shirt:
+        if re.search(r"\b(?:t[\s-]?shirts?|tees?|polos?|sweatshirts?|hoodies?)\b", hay):
+            return False
+        if not re.search(r"(?<![a-z\-])\bshirts?\b", hay):
+            return False
+
+    wants_jacket = any(t in ("jacket", "jackets") for t in tokens)
+    if wants_jacket and not wants_tshirt:
+        if re.search(r"\b(?:t[\s-]?shirts?|tees?|polos?)\b", hay) and not re.search(r"\bjackets?\b", hay):
+            return False
+
+    wants_jeans = any(t in ("jean", "jeans") for t in tokens)
+    if wants_jeans and not re.search(r"\b(?:jeans?|denims?)\b", hay):
+        return False
+
+    wants_shoes = any(t in ("shoe", "shoes", "sneaker", "sneakers") for t in tokens)
+    if wants_shoes and re.search(r"\b(?:socks?|laces?|insoles?)\b", hay) and not re.search(r"\b(?:shoes?|sneakers?|trainers?|runners?)\b", hay):
+        return False
+
+    # Every non-filler keyword must match as a word/stem in brand + title + color + brick
+    for tok in tokens:
+        stem = tok[:-1] if (len(tok) > 3 and tok.endswith("s")) else tok
+        if not re.search(rf"(?<![a-z0-9]){re.escape(stem)}[a-z0-9]*", hay):
+            return False
+    return True
+
+
 def _parse_ajio_search_json(
     data: Dict[str, Any],
     min_price: int = 0,
     max_price: int = 0,
+    query: str = "",
 ) -> Dict[str, Any]:
     """Parses Ajio /api/search JSON response into clean normalized product items with strict price-range filtering."""
     raw_products = data.get("products") if isinstance(data, dict) else None
@@ -1380,26 +1429,44 @@ def _parse_ajio_search_json(
         if disc_pct <= 0 and mrp > price:
             disc_pct = int(round(((mrp - price) / mrp) * 100))
 
-        coupon_savings = (price - offer_price) if (0 < offer_price < price) else 0
-        coupon_status = str(prod.get("couponStatus") or "").strip()
+        brick_txt = _clean_html_text(str(prod.get("brickNameText") or prod.get("brickName") or prod.get("verticalNameText") or ""))
         raw_col = _clean_html_text(str(fnl.get("color") or prod.get("color") or fnl.get("colorGroup") or ""))
+        if not raw_col and "_" in sku:
+            raw_col = sku.split("_", 1)[1]
         if "_" in raw_col and raw_col.split("_", 1)[0].isdigit():
             raw_col = raw_col.split("_", 1)[1]
         color = raw_col.replace("-", " ").strip().title() if raw_col else ""
 
+        if query and not _matches_strict_query(query, brand, title, color, brick_txt):
+            continue
+
+        coupon_savings = (price - offer_price) if (0 < offer_price < price) else 0
+        coupon_status = str(prod.get("couponStatus") or "").strip()
+
         img_url = ""
-        imgs = prod.get("images")
-        if isinstance(imgs, list):
-            for im in imgs:
-                if isinstance(im, dict) and im.get("url"):
-                    img_url = str(im["url"]).strip()
-                    break
+        for img_list in (prod.get("images"), prod.get("extraImages")):
+            if isinstance(img_list, list):
+                for im in img_list:
+                    if isinstance(im, dict) and im.get("url"):
+                        img_url = str(im["url"]).strip()
+                        break
+                    elif isinstance(im, dict) and isinstance(im.get("images"), list):
+                        for sub_im in im["images"]:
+                            if isinstance(sub_im, dict) and sub_im.get("url"):
+                                img_url = str(sub_im["url"]).strip()
+                                break
+                    if img_url:
+                        break
+            if img_url:
+                break
         if not img_url and fnl.get("outfitPictureURL"):
             img_url = str(fnl["outfitPictureURL"]).strip()
         if img_url.startswith("//"):
             img_url = "https:" + img_url
         elif img_url.startswith("/"):
             img_url = "https://assets.ajio.com" + img_url
+        if img_url.startswith("http"):
+            img_url = _upgrade_ajio_image_hd(img_url)
 
         rel_u = str(prod.get("url") or "").strip()
         if rel_u.startswith("http"):
@@ -1516,7 +1583,7 @@ async def search_ajio_products(
                     continue
                 js = r.json()
                 if isinstance(js, dict) and isinstance(js.get("products"), list):
-                    parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price)
+                    parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
                     parsed["source"] = label
                     parsed["credits_used"] = credits_spent
                     parsed["search_url"] = search_url
@@ -1530,7 +1597,7 @@ async def search_ajio_products(
         if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
             js = r.json()
             if isinstance(js, dict) and isinstance(js.get("products"), list):
-                parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price)
+                parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
                 parsed["source"] = "ajio_direct_search"
                 parsed["credits_used"] = 0
                 parsed["search_url"] = search_url
@@ -1547,7 +1614,7 @@ async def search_ajio_products(
             if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                 js = r.json()
                 if isinstance(js, dict) and isinstance(js.get("products"), list):
-                    parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price)
+                    parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
                     parsed["source"] = "proxy_ajio_search"
                     parsed["credits_used"] = 0
                     parsed["search_url"] = search_url
