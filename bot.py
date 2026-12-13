@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, Update, WebAppInfo
 from telegram.constants import ChatAction, ParseMode
 from telegram.ext import (
     Application,
@@ -118,10 +118,13 @@ def styled_btn(
     style: Optional[str] = None,
     copy_text: Optional[str] = None,
     icon_custom_emoji_id: Optional[str] = None,
+    web_app_url: Optional[str] = None,
 ) -> InlineKeyboardButton:
     kwargs: Dict[str, Any] = {"text": text}
     api_kw: Dict[str, Any] = {}
-    if copy_text is not None:
+    if web_app_url is not None:
+        kwargs["web_app"] = WebAppInfo(url=str(web_app_url))
+    elif copy_text is not None:
         api_kw["copy_text"] = {"text": str(copy_text)}
     elif callback_data is not None:
         kwargs["callback_data"] = callback_data
@@ -1821,10 +1824,14 @@ def settings_menu_text() -> str:
     return fb
 
 
+SCRAPERAPI_DASHBOARD_URL = "https://dashboard.scraperapi.com"
+
+
 def settings_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [styled_btn("🚀 API Keys & Credits", callback_data="cfg:api_menu", style="success")],
+            [styled_btn("🚀 API Keys & Credits", callback_data="cfg:api_menu", style="success"),
+             styled_btn("🌐 Scraper", callback_data="cfg:scraper_web", style="success")],
             [styled_btn("🌐 Proxy Pool", callback_data="cfg:px_menu", style="primary"),
              styled_btn("🍪 Ajio Cookies", callback_data="cfg:cookie_menu", style="primary")],
             [styled_btn("⏱️ Check Speed", callback_data="menu:speed", style="primary"),
@@ -1832,6 +1839,25 @@ def settings_menu_keyboard() -> InlineKeyboardMarkup:
             [styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ]
     )
+
+
+def _render_scraper_webview_bundle() -> Tuple[str, str, InlineKeyboardMarkup]:
+    rich = (
+        "<p><b>🌐 SCRAPERAPI WEBVIEW</b></p>"
+        "<p><b>Open the ScraperAPI dashboard directly inside Telegram WebView, or paste any https:// link here to open it in WebView.</b></p>"
+    )
+    fb = (
+        "<b>🌐 SCRAPERAPI WEBVIEW</b>\n\n"
+        "<b>Open the ScraperAPI dashboard directly inside Telegram WebView, or paste any <code>https://</code> link here to open it in WebView.</b>"
+    )
+    kb = InlineKeyboardMarkup([
+        [styled_btn("🌐 Open ScraperAPI Dashboard", web_app_url=SCRAPERAPI_DASHBOARD_URL, style="success")],
+        [styled_btn("＋ Add API Key(s)", callback_data="cfg:api_add", style="primary"),
+         styled_btn("🚀 Key Pool", callback_data="cfg:api_menu", style="primary")],
+        [styled_btn("← Settings", callback_data="menu:settings", style="primary"),
+         styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
+    ])
+    return rich, fb, kb
 
 
 async def _render_api_manager_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
@@ -3849,6 +3875,29 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _send_rich_html(context.bot, chat_id, hdr_r + rich_h, hdr_f + fb_h, reply_markup=kb)
             return
 
+        if mode == "scraper_webview_link":
+            if not _is_admin(chat_id):
+                return
+            PENDING_INPUT[chat_id] = state_obj
+            m_link = re.search(r"https://[^\s<>\"']+", text)
+            if m_link:
+                link_u = m_link.group(0).rstrip(".,);]")
+                kb_link = InlineKeyboardMarkup([
+                    [styled_btn("🌐 Open Link in WebView", web_app_url=link_u, style="success")],
+                    [styled_btn("🌐 Open ScraperAPI Dashboard", web_app_url=SCRAPERAPI_DASHBOARD_URL, style="primary")],
+                    [styled_btn("＋ Add API Key(s)", callback_data="cfg:api_add", style="primary"),
+                     styled_btn("← Settings", callback_data="menu:settings", style="primary")],
+                ])
+                await update.message.reply_text(
+                    "<b>🌐 Tap below to open this link inside Telegram WebView:</b>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb_link,
+                )
+            else:
+                r_h, f_h, kb_sw = _render_scraper_webview_bundle()
+                await _send_rich_html(context.bot, chat_id, r_h, f_h, reply_markup=kb_sw)
+            return
+
         if mode == "scraperapi_add":
             raw_keys = [k.strip() for k in re.split(r"[\s,;]+", text) if len(k.strip()) >= 12]
             if not raw_keys:
@@ -4307,7 +4356,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
                 return
 
-            if sub == "api_menu":
+            if sub == "scraper_web":
+                PENDING_INPUT[chat_id] = {"mode": "scraper_webview_link"}
+                r_h, f_h, kb_sw = _render_scraper_webview_bundle()
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_sw)
+            elif sub == "api_menu":
                 frames = [
                     "<b>🚀 ▰▱▱▱▱ Connecting to ScraperAPI...</b>",
                     "<b>🚀 ▰▰▰▱▱ Checking live key balances...</b>",
