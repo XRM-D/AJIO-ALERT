@@ -47,6 +47,7 @@ from database import (
 )
 from multi_scraper import compare_product_across_stores, detect_platform, extract_all_supported_urls, extract_share_title_hint, fetch_any_product, get_platform_meta
 from scraper import (
+    _KEY_LAST_REMAINING,
     DEFAULT_DELIVERY_FEE,
     DEFAULT_FREE_DELIVERY_MIN,
     DEFAULT_PLATFORM_FEE,
@@ -2317,13 +2318,16 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
 
     body = "\n\n".join(entry_blocks) if entry_blocks else "<b>No log entries yet. Paste any store link or tap Check All Live.</b>"
 
+    _sapi_k_all = _get_scraperapi_keys(SessionLocal()) if False else []
+    _pool_rem_sum = sum(v for v in _KEY_LAST_REMAINING.values() if isinstance(v, int) and v >= 0)
+    _pool_txt = f"  |  Pool Left: {_pool_rem_sum:,} cr" if _pool_rem_sum > 0 else ""
     text = (
-        f"<b>📜 BOT ACTIVITY LOGS  ·  {mode_label}</b>\n"
+        f"<b>📜 BOT ACTIVITY LOGS  ·  {mode_label}</b>\n\n"
         f"<blockquote><b>"
-        f"💳 Credits Today (IST): {credits_today} cr  |  Total: {credits_total} cr\n"
-        f"📦 Latest Check: {latest_line}\n"
-        f"📊 Logs: {len(all_rows)}  (✅ {ok_cnt} · 🔔 {alert_cnt} · ❌ {err_cnt})"
-        f"</b></blockquote>\n"
+        f"💳 Used Today: -{credits_today:,} cr  |  Total: -{credits_total:,} cr{_pool_txt}\n"
+        f"📦 Latest Task: {latest_line}\n"
+        f"📊 Tasks: {len(all_rows)}  (✅ {ok_cnt} · 🔔 {alert_cnt} · ❌ {err_cnt})"
+        f"</b></blockquote>\n\n"
         f"<blockquote>{body}</blockquote>"
     )
     if len(text) > 3950:
@@ -2344,12 +2348,13 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
         nav_row.append(styled_btn("Next ▶", callback_data=f"logs:{filter_mode}:{page + 1}", style="primary"))
 
     # Build compact 1-tap clipboard snapshot (strictly <= 250 chars for Telegram CopyTextButton limit)
-    _cp_lines = [f"DMRX ALERT Logs | Today: {credits_today}cr"]
+    _cp_lines = [f"DMRX Logs | Today: -{credits_today}cr | Left: {_pool_rem_sum:,}cr" if _pool_rem_sum > 0 else f"DMRX Logs | Today: -{credits_today}cr"]
     for _r in chunk[:4]:
         _ts = _fmt_ist_time(_r.created_at).replace(" IST", "")
-        _pt = (_r.product_title or _r.event_type or "Log").split("—")[0].strip()[:18]
-        _det = re.sub(r"\s+", " ", (_r.details or "")).strip()[:36]
-        _cp_lines.append(f"{_ts} {_pt}: {_det}")
+        _pt = (_r.product_title or _r.event_type or "Log").split("—")[0].strip()[:14]
+        _cr_t = f"-{int(_r.credits_used or 0)}cr" if int(_r.credits_used or 0) > 0 else "0cr"
+        _det = re.sub(r"\s+", " ", (_r.details or "")).strip()[:26]
+        _cp_lines.append(f"{_ts} {_pt} ({_cr_t}): {_det}")
     _copy_payload = "\n".join(_cp_lines)[:250].strip() or "DMRX ALERT Logs: No entries yet"
 
     kb = InlineKeyboardMarkup(
@@ -2425,7 +2430,7 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         oos_body.append("")
         oos_body.append(al_line)
         return (
-            f"<b>{pm['emoji']} {html.escape(p.brand.upper())} — {html.escape(title_clean)}</b>\n\n"
+            f"<b>{pm['icon']} {html.escape(p.brand.upper())} — {html.escape(title_clean)}</b>\n\n"
             f"{col_line}"
             f"{price_line}\n\n"
             f"<blockquote>" + "\n".join(oos_body) + f"</blockquote>\n\n"
@@ -2502,7 +2507,7 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         price_hdr = f"<b>💰 Price: ₹{p.current_price:,}</b>"
     al_part = f"\n{al_badge}" if al_badge else ""
     return (
-        f"<b>{pm['emoji']} {html.escape(p.brand.upper())} — {html.escape(title_clean)}</b>\n\n"
+        f"<b>{pm['icon']} {html.escape(p.brand.upper())} — {html.escape(title_clean)}</b>\n\n"
         f"{col_line}"
         f"{price_hdr}\n\n"
         f"{size_line}\n\n"
@@ -2755,9 +2760,11 @@ def _render_logs_rich_bundle(filter_mode: str = "all", page: int = 0) -> Tuple[s
         all_rows = db.query(ActivityLog).order_by(ActivityLog.id.desc()).all()
 
         credits_today = 0
+        credits_total = 0
         latest_left = ""
         for r in all_rows:
             cr = int(r.credits_used or 0)
+            credits_total += cr
             dt = r.created_at
             if dt:
                 if dt.tzinfo is None:
@@ -2854,11 +2861,11 @@ def _render_logs_rich_bundle(filter_mode: str = "all", page: int = 0) -> Tuple[s
             m_rem = re.search(r"Left:\s*([0-9,]+)", det)
             cr_val = int(r.credits_used or 0)
             if cr_val > 0 and m_rem:
-                cr_cell = f"-{cr_val} ({m_rem.group(1)})"
+                cr_cell = f"-{cr_val} cr (Left {m_rem.group(1)})"
             elif cr_val > 0:
                 cr_cell = f"-{cr_val} cr"
             else:
-                cr_cell = "0 cr"
+                cr_cell = "0 cr (Free)"
 
             t_rows.append(
                 f"<tr>"
@@ -2871,7 +2878,8 @@ def _render_logs_rich_bundle(filter_mode: str = "all", page: int = 0) -> Tuple[s
     finally:
         db.close()
 
-    left_str = f"  |  Left: {latest_left}" if latest_left else ""
+    _pool_sum = sum(v for v in _KEY_LAST_REMAINING.values() if isinstance(v, int) and v >= 0)
+    left_str = f"  |  🏦 Pool Left: {_pool_sum:,} cr" if _pool_sum > 0 else (f"  |  Left: {latest_left}" if latest_left else "")
     if len(t_rows) == 1:
         table_html = "<p><b>No log entries yet. Paste any store link to start.</b></p>"
     else:
@@ -2879,8 +2887,8 @@ def _render_logs_rich_bundle(filter_mode: str = "all", page: int = 0) -> Tuple[s
 
     rich_html = (
         f"<p><b>📜 BOT LOGS  ·  {mode_label}</b></p>"
-        f"<p><b>💳 Today Used: {credits_today} cr{left_str}</b></p>"
-        f"<p><b>📦 Latest: {latest_line}</b></p>"
+        f"<p><b>💳 Used Today: -{credits_today:,} cr  |  Total: -{credits_total:,} cr{left_str}</b></p>"
+        f"<p><b>📦 Latest Task: {latest_line}</b></p>"
         f"{table_html}"
     )
     return rich_html, fallback_html, kb
@@ -3466,7 +3474,7 @@ def format_alert_notification_card(p: Product, al: Alert, badge_line: str, db=No
     title_clean = _clean_display_title(p.brand, p.title, max_len=65)
     cap = (
         f"{badge_line}\n\n"
-        f"<b>{pm['emoji']} {html.escape(p.brand.upper())} — {html.escape(title_clean)}</b>\n\n"
+        f"<b>{pm['icon']} {html.escape(p.brand.upper())} — {html.escape(title_clean)}</b>\n\n"
         f"{al_col_line}"
         f"{price_line}\n\n"
         f"{size_line}\n\n"
