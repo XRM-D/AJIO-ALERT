@@ -496,6 +496,10 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
     code_up = code.upper()
     desc = _clean_html_text(str(coupon.get("description") or ""))
     cart_verified = bool(coupon.get("cart_verified"))
+    is_bank_offer = bool(coupon.get("is_bank_offer")) or any(
+        w in (code_up + " " + desc.upper())
+        for w in ("BANK", "HDFC", "ICICI", "SBI", "AXIS", "KOTAK", "CREDIT CARD", "DEBIT CARD", "CASHBACK", "UPI OFFER")
+    )
     known = _KNOWN_AJIO_COUPON_RULES.get(code_up, {})
 
     desc_min = _extract_min_purchase(desc)
@@ -532,6 +536,7 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
             "savings": 0,
             "is_new_user": is_new_user,
             "cart_verified": cart_verified,
+            "is_bank_offer": is_bank_offer,
         }
 
     if not eligible:
@@ -546,6 +551,7 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
             "savings": 0,
             "is_new_user": is_new_user,
             "cart_verified": cart_verified,
+            "is_bank_offer": is_bank_offer,
         }
 
     # Live Ajio Guest Cart exact savings takes highest precedence when verified
@@ -563,6 +569,7 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
                 "savings": c_sav,
                 "is_new_user": is_new_user,
                 "cart_verified": True,
+                "is_bank_offer": is_bank_offer,
             }
 
     savings = 0
@@ -572,11 +579,14 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
     if int(selling_price * 0.25) <= bp < selling_price:
         savings = selling_price - bp
 
-    # 2) Explicit percent_discount or description % off
+    # 2) Explicit percent_discount or description % off (respecting max_discount cap)
+    _max_cap = _parse_int(coupon.get("max_discount") or coupon.get("max_saving"))
     if savings == 0:
         direct_pct = _parse_int(coupon.get("percent_discount"))
         if 0 < direct_pct <= 70:
             savings = min(int(round(selling_price * (direct_pct / 100.0))), selling_price)
+            if 0 < _max_cap < savings:
+                savings = _max_cap
 
     if savings == 0:
         pct_match = re.search(r"(\d{1,2})\s*%\s*off", desc, re.I)
@@ -634,6 +644,7 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
         "savings": savings,
         "is_new_user": is_new_user,
         "cart_verified": cart_verified,
+        "is_bank_offer": is_bank_offer,
     }
 
 
