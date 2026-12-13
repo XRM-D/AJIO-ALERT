@@ -804,23 +804,31 @@ def _render_exp_home_bundle() -> Tuple[str, str, InlineKeyboardMarkup]:
 
 
 def _normalize_size_token(s: str) -> str:
-    t = re.sub(r"[^a-z0-9]", "", (s or "").strip().lower())
-    if t.startswith("uk") and len(t) > 2 and t[2:].isdigit():
-        return t[2:]
+    t = re.sub(r"[^a-z0-9.]", "", (s or "").strip().lower()).strip(".")
+    for pref in ("uk", "ind", "in", "us"):
+        if t.startswith(pref) and len(t) > len(pref) and t[len(pref)].isdigit():
+            t = t[len(pref):]
+            break
+    if t.endswith(".0"):
+        t = t[:-2]
     return t
 
 
 def _parse_size_filter_input(raw: str) -> str:
+    """Parses comma OR space-separated sizes cleanly while preserving 'UK 8', 'US 9', '2-3Y', '8.5'."""
     txt = re.sub(r"\s+", " ", (raw or "").strip())
     if not txt or txt.lower() in ("any", "all", "skip", "any size", "all sizes"):
         return ""
-    parts = [p.strip().upper() for p in re.split(r"[,/|]+", txt) if p.strip()]
+    # Protect 'UK 8' / 'US 9' / 'IND 8' / 'EU 42' pairs before splitting on spaces
+    protected = re.sub(r"\b(UK|US|IND|IN|EU)\s+(\d+(?:\.\d+)?)\b", r"\1_\2", txt, flags=re.I)
+    raw_parts = [p.strip() for p in re.split(r"[\s,/|]+", protected) if p.strip()]
     clean: List[str] = []
     seen = set()
-    for p in parts[:6]:
-        if len(p) <= 10 and p not in seen:
-            seen.add(p)
-            clean.append(p)
+    for p in raw_parts[:8]:
+        lbl = p.replace("_", " ").upper()
+        if len(lbl) <= 12 and lbl not in seen:
+            seen.add(lbl)
+            clean.append(lbl)
     return ", ".join(clean)
 
 
@@ -828,12 +836,38 @@ def _size_matches_filter(in_stock_sizes: List[str], size_filter: str) -> bool:
     sf = (size_filter or "").strip()
     if not sf:
         return True
-    wanted = {_normalize_size_token(x) for x in re.split(r"[,/|]+", sf) if x.strip()}
+    parsed_sf = _parse_size_filter_input(sf)
+    if not parsed_sf:
+        return True
+    wanted = {_normalize_size_token(x) for x in parsed_sf.split(",") if x.strip()}
     wanted.discard("")
     if not wanted:
         return True
     avail = {_normalize_size_token(s) for s in (in_stock_sizes or []) if s}
     return bool(wanted & avail)
+
+
+def _detect_exp_size_category(query: str) -> str:
+    """Detects footwear / waist / kids / apparel from the user's Ajio search query."""
+    q = f" {(query or '').lower()} "
+    if re.search(
+        r"\b(?:shoe|shoes|sneaker|sneakers|trainer|trainers|runner|runners|loafer|loafers|boot|boots|"
+        r"sandal|sandals|slipper|slippers|flip[\s-]?flop|flipflops|slider|sliders|clog|clogs|crocs|"
+        r"footwear|heel|heels|flat|flats|jutti|mojari|chappal|cleat|cleats|oxford|derby|brogue)\b",
+        q,
+    ):
+        return "footwear"
+    if re.search(
+        r"\b(?:kid|kids|boy|boys|girl|girls|toddler|infant|baby|junior)\b",
+        q,
+    ):
+        return "kids"
+    if re.search(
+        r"\b(?:jean|jeans|trouser|trousers|pant|pants|chino|chinos|short|shorts|cargo|cargos|denim|capri)\b",
+        q,
+    ):
+        return "waist"
+    return "apparel"
 
 
 def _render_exp_price_bundle(query: str) -> Tuple[str, str, InlineKeyboardMarkup]:
@@ -866,32 +900,54 @@ def _render_exp_price_bundle(query: str) -> Tuple[str, str, InlineKeyboardMarkup
 def _render_exp_size_bundle(query: str, min_p: int, max_p: int) -> Tuple[str, str, InlineKeyboardMarkup]:
     q_esc = html.escape(query[:55])
     rng_esc = html.escape(_fmt_exp_range(min_p, max_p))
+    cat = _detect_exp_size_category(query)
+
+    if cat == "footwear":
+        btn_pairs = [("UK 6", "UK 7"), ("UK 8", "UK 9"), ("UK 10", "UK 11")]
+        hint_rich = "Pick your footwear size below or type custom (e.g. 8, 9 10, UK 7.5)."
+        hint_fb = "Pick your footwear size below or type custom (e.g. <code>8</code>, <code>9 10</code>, <code>UK 7.5</code>)."
+        cat_icon = "👟"
+    elif cat == "waist":
+        btn_pairs = [("28", "30"), ("32", "34"), ("36", "38")]
+        hint_rich = "Pick your waist size below or type custom (e.g. 30 32, 34, or M L)."
+        hint_fb = "Pick your waist size below or type custom (e.g. <code>30 32</code>, <code>34</code>, or <code>M L</code>)."
+        cat_icon = "👖"
+    elif cat == "kids":
+        btn_pairs = [("2-3Y", "4-5Y"), ("6-7Y", "8-9Y"), ("10-11Y", "12-13Y")]
+        hint_rich = "Pick kids size below or type custom (e.g. 4-5Y, 6-7Y, 8-9Y)."
+        hint_fb = "Pick kids size below or type custom (e.g. <code>4-5Y</code>, <code>6-7Y</code>, <code>8-9Y</code>)."
+        cat_icon = "🧒"
+    else:
+        btn_pairs = [("XS", "S"), ("M", "L"), ("XL", "XXL")]
+        hint_rich = "Pick your apparel size below or type custom (e.g. M L, 39, 40, 42)."
+        hint_fb = "Pick your apparel size below or type custom (e.g. <code>M L</code>, <code>39</code>, <code>40</code>, <code>42</code>)."
+        cat_icon = "👕"
+
     rich = (
-        "<p><b>📏 AJIO LIVE SEARCH  ·  STEP 3/3</b></p>"
+        f"<p><b>{cat_icon} AJIO LIVE SEARCH  ·  STEP 3/3</b></p>"
         "<table>"
         "<tr><th><b>Query</b></th><th><b>Price Range</b></th></tr>"
         f"<tr><td><b>{q_esc}</b></td><td><b>{rng_esc}</b></td></tr>"
         "</table>"
-        "<p><b>Pick your size below or type custom size (e.g. 28, 30, 32, UK 8, or M, L).</b></p>"
+        f"<p><b>{hint_rich}</b></p>"
     )
     fb = (
-        "<b>📏 AJIO LIVE SEARCH  ·  STEP 3/3</b>\n"
+        f"<b>{cat_icon} AJIO LIVE SEARCH  ·  STEP 3/3</b>\n"
         f"<b>🔍 Query: {q_esc}</b>\n"
         f"<b>💰 Price: {rng_esc}</b>\n\n"
-        "<b>Pick your size below or type custom size (e.g. <code>30</code>, <code>32</code>, <code>UK 8</code>, or <code>M, L</code>).</b>"
+        f"<b>{hint_fb}</b>"
     )
-    kb = InlineKeyboardMarkup([
-        [styled_btn("XS", callback_data="exp:sz:XS", style="primary"),
-         styled_btn("S", callback_data="exp:sz:S", style="primary")],
-        [styled_btn("M", callback_data="exp:sz:M", style="primary"),
-         styled_btn("L", callback_data="exp:sz:L", style="primary")],
-        [styled_btn("XL", callback_data="exp:sz:XL", style="primary"),
-         styled_btn("XXL", callback_data="exp:sz:XXL", style="primary")],
-        [styled_btn("⚡ Any Size", callback_data="exp:sz:ANY", style="success")],
-        [styled_btn("← Change Price", callback_data="exp:reprice", style="primary"),
-         styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")],
+    rows = [
+        [styled_btn(a, callback_data=f"exp:sz:{a}", style="primary"),
+         styled_btn(b, callback_data=f"exp:sz:{b}", style="primary")]
+        for a, b in btn_pairs
+    ]
+    rows.append([styled_btn("⚡ Any Size", callback_data="exp:sz:ANY", style="success")])
+    rows.append([
+        styled_btn("← Change Price", callback_data="exp:reprice", style="primary"),
+        styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger"),
     ])
-    return rich, fb, kb
+    return rich, fb, InlineKeyboardMarkup(rows)
 
 
 def _render_exp_summary_bundle(cache_obj: dict) -> Tuple[str, str, InlineKeyboardMarkup]:

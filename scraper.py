@@ -1639,7 +1639,7 @@ async def test_all_proxies_ajio(proxies: List[str], concurrency: int = 10) -> Li
 
 # ==================== EXPERIMENTAL: AJIO LIVE KEYWORD + PRICE-RANGE SEARCH ====================
 _SEARCH_STOPWORDS = {
-    "for", "men", "mens", "man", "women", "womens", "woman", "boys", "girls", "kids",
+    "for", "foe", "fro", "fr", "men", "mens", "man", "women", "womens", "woman", "boys", "girls", "kids",
     "of", "in", "on", "the", "a", "an", "and", "with", "under", "above", "below", "rs", "inr",
 }
 
@@ -1680,6 +1680,10 @@ def _matches_strict_query(query: str, brand: str, title: str, color: str, brick:
 
     # Every non-filler keyword must match as a word/stem in brand + title + color + brick
     for tok in tokens:
+        if tok in ("shoe", "shoes"):
+            if not re.search(r"\b(?:shoes?|sneakers?|trainers?|runners?|loafers?|boots?|footwear|cleats?|sliders?|sandals?)\b", hay):
+                return False
+            continue
         stem = tok[:-1] if (len(tok) > 3 and tok.endswith("s")) else tok
         if not re.search(rf"(?<![a-z0-9]){re.escape(stem)}[a-z0-9]*", hay):
             return False
