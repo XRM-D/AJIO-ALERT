@@ -651,62 +651,42 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
 
 
 def main_menu_rich_bundle(chat_id: int) -> Tuple[str, str, InlineKeyboardMarkup]:
-    """Premium Product-Style Home Dashboard: Clear value prop + compact stats + zero store-button clutter."""
+    """Minimal, Executive Home Screen: Zero technical clutter, clean KPI summary."""
     admin_flag = _is_admin(chat_id)
     db = SessionLocal()
     try:
         watch_count = db.query(UserWatch).filter(UserWatch.chat_id == chat_id).count()
         alert_count = db.query(Alert).filter(Alert.chat_id == chat_id, Alert.is_active == True).count()
         pending_count = db.query(BotUser).filter(BotUser.status == "pending").count() if admin_flag else 0
-        sapi_keys = _get_scraperapi_keys(db) if admin_flag else []
-        px_list = _get_proxies(db) if admin_flag else []
         _, used_today, daily_lim = check_user_credit_limit(db, chat_id, admin_flag, _ist_today_str())
     finally:
         db.close()
 
-    if admin_flag:
-        eng_badge = f"🟢 {len(sapi_keys)} Keys · Active" if (sapi_keys or px_list) else "🟡 Setup Needed"
-        extra_rich = f"<tr><td><b>Engine</b></td><td><b>{eng_badge}</b></td></tr>"
-        extra_fb = f"Engine: {eng_badge}\n"
-        if pending_count > 0:
-            extra_rich += f"<tr><td><b>Requests</b></td><td><b>⏳ {pending_count} pending</b></td></tr>"
-            extra_fb += f"Pending Requests: ⏳ {pending_count}\n"
-    else:
-        lim_txt = f"{used_today} / {daily_lim} today" if daily_lim > 0 else f"{used_today} (Unlimited)"
-        extra_rich = f"<tr><td><b>⚡ Credits</b></td><td><b>{lim_txt}</b></td></tr>"
-        extra_fb = f"⚡ Credits: {lim_txt}\n"
+    extra_rich = ""
+    extra_fb = ""
+    if admin_flag and pending_count > 0:
+        extra_rich = f"<tr><td><b>⏳ Pending Users</b></td><td><b>{pending_count}</b></td></tr>"
+        extra_fb = f"⏳ Pending Users: {pending_count}\n"
+    elif not admin_flag and daily_lim > 0:
+        extra_rich = f"<tr><td><b>⚡ Credits Today</b></td><td><b>{used_today} / {daily_lim}</b></td></tr>"
+        extra_fb = f"⚡ Credits Today: {used_today} / {daily_lim}\n"
 
     rich = (
-        "<p><b>🛍️ SHOPPULSE PRO</b></p>"
-        "<p><b>Never overpay or miss a restock again.</b></p>"
-        "<p><b>"
-        "• Live prices on Ajio, Amazon, Flipkart &amp; Myntra<br/>"
-        "• Instant price-drop, restock &amp; coupon alerts<br/>"
-        "• Check all colours &amp; sizes in one tap"
-        "</b></p>"
+        "<p><b>🛍️ ShopPulse Pro</b></p>"
+        "<p><b>Smart price &amp; stock alerts</b></p>"
         "<table>"
-        "<tr><th><b>Your Dashboard</b></th><th><b>Status</b></th></tr>"
         f"<tr><td><b>📦 Tracking</b></td><td><b>{watch_count}</b></td></tr>"
         f"<tr><td><b>🔔 Active Alerts</b></td><td><b>{alert_count}</b></td></tr>"
         f"{extra_rich}"
         "</table>"
-        "<p><b>👇 Share or paste any product link to start!</b></p>"
     )
 
     fb = (
-        "<b>🛍️ SHOPPULSE PRO</b>\n"
-        "<b>Never overpay or miss a restock again.</b>\n\n"
-        "<blockquote><b>"
-        "• Live prices on Ajio, Amazon, Flipkart &amp; Myntra\n"
-        "• Instant price-drop, restock &amp; coupon alerts\n"
-        "• Check all colours &amp; sizes in one tap"
-        "</b></blockquote>\n"
-        f"<blockquote><b>"
-        f"📦 Tracking: {watch_count}\n"
-        f"🔔 Active Alerts: {alert_count}\n"
-        f"{extra_fb}"
-        f"</b></blockquote>\n"
-        "<b>👇 Share or paste any product link to start!</b>"
+        "<b>🛍️ ShopPulse Pro</b>\n"
+        "<b>Smart price &amp; stock alerts</b>\n\n"
+        f"<b>📦 Tracking: {watch_count}</b>\n"
+        f"<b>🔔 Active Alerts: {alert_count}</b>"
+        + (f"\n<b>{extra_fb.strip()}</b>" if extra_fb else "")
     )
     return rich, fb, main_menu_keyboard(chat_id, pending_count=pending_count)
 
@@ -1679,10 +1659,10 @@ def format_product_card_rich(
 
     rows = [
         "<tr><th><b>Detail</b></th><th><b>Info</b></th></tr>",
-        f"<tr><td><b>Price</b></td><td><b>₹{bill['selling_price']:,}{disc_txt}</b></td></tr>",
     ]
     if p.mrp and p.mrp > bill["selling_price"]:
         rows.append(f"<tr><td><b>MRP</b></td><td><b><s>{_strike_text(f'₹{p.mrp:,}')}</s></b></td></tr>")
+    rows.append(f"<tr><td><b>Price</b></td><td><b>₹{bill['selling_price']:,}{disc_txt}</b></td></tr>")
     rows.append(f"<tr><td><b>Stock</b></td><td><b>{html.escape(stock_val)}</b></td></tr>")
     if oos:
         rows.append(f"<tr><td><b>Sold Out</b></td><td><b>⚪ {html.escape(', '.join(oos[:8]))}</b></td></tr>")
@@ -2365,17 +2345,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ok = await _ensure_access(chat_id, update.effective_user, context, reply_fn=update.message.reply_text, is_start=True)
     if not ok:
         return
-    try:
-        m_bar = await update.message.reply_text(
-            "<b>👋 Welcome! Share or paste any product link anytime.</b>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=bottom_reply_keyboard(chat_id),
-        )
-        _track_ui_msg(chat_id, m_bar.message_id)
-    except Exception:
-        pass
     rich_h, fb_h, kb = main_menu_rich_bundle(chat_id)
-    await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb, clean_prev=False)
+    await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb, clean_prev=True)
 
 
 async def cmd_setlogo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3137,10 +3108,15 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
                 )
             )
         elif not ev["eligible"]:
-            lines.append(f"<b>• 🔒 <code>{esc_code}</code> — Min ₹{ev['min_purchase']:,} (Not Applicable)</b>")
+            mq = int(ev.get("min_qty") or 1)
+            if mq > 1:
+                why = f"Buy {mq} items"
+            else:
+                why = f"Min ₹{ev['min_purchase']:,}"
+            lines.append(f"<b>• 🔒 <code>{esc_code}</code> — {why} (Not for 1 item)</b>")
             coupon_btns.append(
                 styled_btn(
-                    f"🔒 {code} (Min ₹{ev['min_purchase']:,})",
+                    f"🔒 {code} ({why})",
                     callback_data=f"apply_c:{p.id}:{code[:20]}",
                     style="danger",
                 )

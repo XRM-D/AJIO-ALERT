@@ -458,24 +458,43 @@ def _extract_min_purchase(desc: str) -> int:
     return _parse_int(m.group(1)) if m else 0
 
 
+def _extract_min_qty(code: str, desc: str) -> int:
+    """Detects multi-item / combo coupons (e.g. 'Buy 2 get 10% off', 'Buy 3 get 15% off', 'Add 2 more', 'B2G1')."""
+    txt = f"{code} {desc}"
+    m_buy = re.search(r"\bbuy\s*([2-9])\b", txt, re.I)
+    if m_buy:
+        return int(m_buy.group(1))
+    m_add = re.search(r"\badd\s*([1-9])\s*more\b", txt, re.I)
+    if m_add:
+        return int(m_add.group(1)) + 1
+    m_bg = re.search(r"\bB([2-9])G\d\b", txt, re.I)
+    if m_bg:
+        return int(m_bg.group(1))
+    if re.search(r"\b(?:combo|bundle)\b", code, re.I) and not re.search(r"\b1\s*item\b", desc, re.I):
+        return 2
+    return 1
+
+
 def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Accurately evaluates a single scraped Ajio coupon against selling_price.
-    Returns: {code, description, min_purchase, is_free_deliv, eligible, savings, is_new_user}
+    Accurately evaluates a single scraped coupon for Qty=1 against selling_price.
+    Filters out multi-item combo offers (Buy 2 / Buy 3) and min-purchase locked coupons, matching real Cart eligibility.
     """
     code = str(coupon.get("code") or "OFFER").strip()
     desc = _clean_html_text(str(coupon.get("description") or ""))
     min_req = _extract_min_purchase(desc)
+    min_qty = _extract_min_qty(code, desc)
     is_free_deliv = _is_free_delivery_coupon(code, desc)
     is_new_user = bool(re.search(r"(?:NEW\d+|\d+NEW|FIRST|WELCOME)", code, re.I)) or "first order" in desc.lower()
 
-    eligible = (min_req == 0) or (selling_price >= min_req)
+    eligible = (min_qty <= 1) and ((min_req == 0) or (selling_price >= min_req))
 
     if is_free_deliv:
         return {
             "code": code,
             "description": desc,
             "min_purchase": min_req,
+            "min_qty": min_qty,
             "is_free_deliv": True,
             "eligible": eligible,
             "savings": 0,
@@ -487,6 +506,7 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
             "code": code,
             "description": desc,
             "min_purchase": min_req,
+            "min_qty": min_qty,
             "is_free_deliv": False,
             "eligible": False,
             "savings": 0,
@@ -495,42 +515,57 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
 
     savings = 0
 
-    # 1) Direct structured numeric fields (Myntra / Amazon / Flipkart / Ajio)
-    direct_flat = _parse_int(coupon.get("flat_discount") or coupon.get("max_saving"))
-    if direct_flat > 0 and direct_flat < selling_price:
-        savings = direct_flat
+    # 1) Exact best_price (price AFTER coupon, e.g. Ajio maxSavingPrice / Myntra bestPrice)
+    bp = _parse_int(coupon.get("best_price"))
+    if int(selling_price * 0.25) <= bp < selling_price:
+        savings = selling_price - bp
 
-    if savings == 0:
-        bp = _parse_int(coupon.get("best_price"))
-        if int(selling_price * 0.20) <= bp < selling_price:
-            savings = selling_price - bp
-
+    # 2) Explicit percent_discount or description % off
     if savings == 0:
         direct_pct = _parse_int(coupon.get("percent_discount"))
-        if 0 < direct_pct <= 90:
+        if 0 < direct_pct <= 70:
             savings = min(int(round(selling_price * (direct_pct / 100.0))), selling_price)
 
     if savings == 0:
         pct_match = re.search(r"(\d{1,2})\s*%\s*off", desc, re.I)
         if pct_match:
             pct = int(pct_match.group(1))
-            disc = int(round(selling_price * (pct / 100.0)))
-            cap_match = re.search(r"(?:up\s*to|upto|max(?:imum)?)\s*(?:rs\.?|₹)?\s*([\d,]+)", desc, re.I)
-            if cap_match:
-                cap = _parse_int(cap_match.group(1))
-                if cap > 0:
-                    disc = min(disc, cap)
-            savings = min(disc, selling_price)
+            if 0 < pct <= 75:
+                disc = int(round(selling_price * (pct / 100.0)))
+                cap_match = re.search(r"(?:up\s*to|upto|max(?:imum)?)\s*(?:rs\.?|₹)?\s*([\d,]+)", desc, re.I)
+                if cap_match:
+                    cap = _parse_int(cap_match.group(1))
+                    if cap > 0:
+                        disc = min(disc, cap)
+                savings = min(disc, selling_price)
 
+    # 3) Explicit flat Rs off in description
     if savings == 0:
         flat_match = re.search(r"(?:flat|save|get|extra)?\s*(?:rs\.?|₹)\s*([\d,]+)(?:\.\d+)?\s*off", desc, re.I)
         if flat_match:
-            savings = min(_parse_int(flat_match.group(1)), selling_price)
+            val = _parse_int(flat_match.group(1))
+            if 0 < val < selling_price:
+                savings = val
+
+    # 4) Structured flat_discount (with guard against legacy Ajio maxSavingPrice stored as max_saving)
+    if savings == 0:
+        direct_flat = _parse_int(coupon.get("flat_discount"))
+        if 0 < direct_flat <= int(selling_price * 0.70):
+            savings = direct_flat
+        else:
+            legacy_ms = _parse_int(coupon.get("max_saving"))
+            if 0 < legacy_ms < selling_price:
+                # If legacy max_saving is > 60% of selling_price, it is Ajio's maxSavingPrice (discounted final price)
+                if legacy_ms > int(selling_price * 0.60):
+                    savings = selling_price - legacy_ms
+                else:
+                    savings = legacy_ms
 
     return {
         "code": code,
         "description": desc,
         "min_purchase": min_req,
+        "min_qty": min_qty,
         "is_free_deliv": False,
         "eligible": True,
         "savings": savings,
@@ -679,8 +714,13 @@ def _extract_coupons_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
                         or ""
                     )
                     desc = _clean_html_text(raw_desc)
-                    best_price = _parse_int(item.get("bestPrice") or item.get("offerPrice") or item.get("best_price"))
-                    max_saving = _parse_int(item.get("maxSavingPrice") or item.get("voucherValue") or item.get("discountValue"))
+                    best_price = _parse_int(
+                        item.get("bestPrice")
+                        or item.get("offerPrice")
+                        or item.get("best_price")
+                        or item.get("maxSavingPrice")
+                    )
+                    max_saving = _parse_int(item.get("voucherValue") or item.get("discountValue"))
                     dedup = code or desc[:32]
                     if (code or desc) and dedup not in seen:
                         seen.add(dedup)
