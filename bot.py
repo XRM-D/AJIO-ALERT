@@ -1841,23 +1841,113 @@ def settings_menu_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def _render_scraper_webview_bundle() -> Tuple[str, str, InlineKeyboardMarkup]:
+def _get_webview_url(db) -> str:
+    u = get_setting_str(db, "scraper_webview_url", "").strip()
+    return u if u.startswith("https://") else SCRAPERAPI_DASHBOARD_URL
+
+
+def _set_webview_url(db, url: str) -> str:
+    u = (url or "").strip()
+    if not u.startswith("https://"):
+        u = SCRAPERAPI_DASHBOARD_URL
+    set_setting(db, "scraper_webview_url", u)
+    return u
+
+
+def _get_webview_bookmarks(db) -> List[Dict[str, str]]:
+    raw = get_setting_str(db, "scraper_webview_bookmarks_json", "")
+    if raw:
+        try:
+            arr = json.loads(raw)
+            if isinstance(arr, list):
+                return [x for x in arr if isinstance(x, dict) and str(x.get("url", "")).startswith("https://")][:6]
+        except Exception:
+            pass
+    return []
+
+
+def _add_webview_bookmark(db, label: str, url: str) -> None:
+    u = (url or "").strip()
+    if not u.startswith("https://"):
+        return
+    bms = _get_webview_bookmarks(db)
+    bms = [b for b in bms if b.get("url") != u]
+    clean_lbl = re.sub(r"\s+", " ", (label or "").strip())[:18]
+    if not clean_lbl:
+        host = re.sub(r"^https?://(?:www\.)?", "", u).split("/")[0]
+        clean_lbl = host[:18] or "Link"
+    bms.insert(0, {"label": clean_lbl, "url": u})
+    set_setting(db, "scraper_webview_bookmarks_json", json.dumps(bms[:6]))
+
+
+def _render_scraper_webview_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
+    active_u = _get_webview_url(db)
+    bms = _get_webview_bookmarks(db)
+    short_u = active_u if len(active_u) <= 46 else active_u[:43] + "…"
+    is_def = (active_u.rstrip("/") == SCRAPERAPI_DASHBOARD_URL.rstrip("/"))
+    open_lbl = "🌐 Open ScraperAPI Dashboard" if is_def else "🌐 Open Saved WebView"
+
     rich = (
-        "<p><b>🌐 SCRAPERAPI WEBVIEW</b></p>"
-        "<p><b>Open the ScraperAPI dashboard directly inside Telegram WebView, or paste any https:// link here to open it in WebView.</b></p>"
+        "<p><b>🌐 SCRAPER WEBVIEW HUB</b></p>"
+        "<table>"
+        "<tr><th><b>Active Link</b></th></tr>"
+        f"<tr><td><b><code>{html.escape(short_u)}</code></b></td></tr>"
+        "</table>"
+        "<p><b>Tap Open WebView, tap 🔗 Link to change default URL, or paste any https:// link here to open instantly.</b></p>"
     )
     fb = (
-        "<b>🌐 SCRAPERAPI WEBVIEW</b>\n\n"
-        "<b>Open the ScraperAPI dashboard directly inside Telegram WebView, or paste any <code>https://</code> link here to open it in WebView.</b>"
+        "<b>🌐 SCRAPER WEBVIEW HUB</b>\n"
+        f"<b>🔗 Active: <code>{html.escape(short_u)}</code></b>\n\n"
+        "<b>Tap Open WebView, tap 🔗 Link to change URL, or paste any <code>https://</code> link here to open instantly.</b>"
     )
-    kb = InlineKeyboardMarkup([
-        [styled_btn("🌐 Open ScraperAPI Dashboard", web_app_url=SCRAPERAPI_DASHBOARD_URL, style="success")],
+    rows = [
+        [styled_btn(open_lbl, web_app_url=active_u, style="success")],
         [styled_btn("＋ Add API Key(s)", callback_data="cfg:api_add", style="primary"),
-         styled_btn("🚀 Key Pool", callback_data="cfg:api_menu", style="primary")],
-        [styled_btn("← Settings", callback_data="menu:settings", style="primary"),
-         styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
+         styled_btn("🔗 Link", callback_data="cfg:wv_link", style="primary")],
+    ]
+    # Extra saved quick-open WebView shortcuts (excluding the active URL so there's no duplicate)
+    extra_bms = [b for b in bms if b.get("url") != active_u][:4]
+    if not is_def and all(b.get("url", "").rstrip("/") != SCRAPERAPI_DASHBOARD_URL.rstrip("/") for b in extra_bms):
+        extra_bms.append({"label": "ScraperAPI", "url": SCRAPERAPI_DASHBOARD_URL})
+    for i in range(0, len(extra_bms), 2):
+        pair = [
+            styled_btn(f"⚡ {b['label']}", web_app_url=b["url"], style="primary")
+            for b in extra_bms[i : i + 2]
+        ]
+        rows.append(pair)
+    rows.append([
+        styled_btn("← Settings", callback_data="menu:settings", style="primary"),
+        styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
     ])
-    return rich, fb, kb
+    return rich, fb, InlineKeyboardMarkup(rows)
+
+
+def _render_wv_link_editor_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
+    active_u = _get_webview_url(db)
+    bms = _get_webview_bookmarks(db)
+    rich = (
+        "<p><b>🔗 SET WEBVIEW LINK</b></p>"
+        "<table>"
+        "<tr><th><b>Current Saved Link</b></th></tr>"
+        f"<tr><td><b><code>{html.escape(active_u[:52])}</code></b></td></tr>"
+        "</table>"
+        "<p><b>Send any https:// URL to set &amp; open it in WebView (or Name | https://... to save a named shortcut).</b></p>"
+    )
+    fb = (
+        "<b>🔗 SET WEBVIEW LINK</b>\n"
+        f"<b>Current: <code>{html.escape(active_u[:52])}</code></b>\n\n"
+        "<b>Send any <code>https://</code> URL to set &amp; open it in WebView (or <code>Name | https://...</code>).</b>"
+    )
+    rows = [
+        [styled_btn("🔄 Default (ScraperAPI)", callback_data="cfg:wv_reset", style="primary")],
+    ]
+    if bms:
+        rows[0].append(styled_btn("🗑️ Clear Saved Links", callback_data="cfg:wv_clr_bm", style="danger"))
+    rows.append([
+        styled_btn("← Back", callback_data="cfg:scraper_web", style="primary"),
+        styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger"),
+    ])
+    return rich, fb, InlineKeyboardMarkup(rows)
 
 
 async def _render_api_manager_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
@@ -3875,43 +3965,99 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _send_rich_html(context.bot, chat_id, hdr_r + rich_h, hdr_f + fb_h, reply_markup=kb)
             return
 
+        if mode == "wv_set_link":
+            if not _is_admin(chat_id):
+                return
+            m_link = re.search(r"https://[^\s<>\"']+", text)
+            if not m_link:
+                PENDING_INPUT[chat_id] = state_obj
+                await update.message.reply_text(
+                    "<b>❌ Send a valid <code>https://</code> link (e.g. <code>https://dashboard.scraperapi.com</code> or <code>MySite | https://...</code>).</b>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            link_u = m_link.group(0).rstrip(".,);]")
+            lbl_part = text.split("|", 1)[0].strip() if "|" in text else ""
+            if lbl_part.startswith("http"):
+                lbl_part = ""
+            db = SessionLocal()
+            try:
+                _set_webview_url(db, link_u)
+                _add_webview_bookmark(db, lbl_part, link_u)
+                r_h, f_h, kb_sw = _render_scraper_webview_bundle(db)
+            finally:
+                db.close()
+            PENDING_INPUT[chat_id] = {"mode": "scraper_webview_link"}
+            hdr_r = "<p><b>✅ WebView link saved!</b></p>"
+            hdr_f = "<b>✅ WebView link saved!</b>\n\n"
+            await _send_rich_html(context.bot, chat_id, hdr_r + r_h, hdr_f + f_h, reply_markup=kb_sw)
+            return
+
         if mode == "scraper_webview_link":
             if not _is_admin(chat_id):
                 return
             PENDING_INPUT[chat_id] = state_obj
             m_link = re.search(r"https://[^\s<>\"']+", text)
-            if m_link:
-                link_u = m_link.group(0).rstrip(".,);]")
-                kb_link = InlineKeyboardMarkup([
-                    [styled_btn("🌐 Open Link in WebView", web_app_url=link_u, style="success")],
-                    [styled_btn("🌐 Open ScraperAPI Dashboard", web_app_url=SCRAPERAPI_DASHBOARD_URL, style="primary")],
-                    [styled_btn("＋ Add API Key(s)", callback_data="cfg:api_add", style="primary"),
-                     styled_btn("← Settings", callback_data="menu:settings", style="primary")],
-                ])
-                await update.message.reply_text(
-                    "<b>🌐 Tap below to open this link inside Telegram WebView:</b>",
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=kb_link,
-                )
-            else:
-                r_h, f_h, kb_sw = _render_scraper_webview_bundle()
-                await _send_rich_html(context.bot, chat_id, r_h, f_h, reply_markup=kb_sw)
+            db = SessionLocal()
+            try:
+                active_u = _get_webview_url(db)
+                if m_link:
+                    link_u = m_link.group(0).rstrip(".,);]")
+                    kb_link = InlineKeyboardMarkup([
+                        [styled_btn("🌐 Open Link in WebView", web_app_url=link_u, style="success")],
+                        [styled_btn("🌐 Open Saved WebView", web_app_url=active_u, style="primary"),
+                         styled_btn("🔗 Change Link", callback_data="cfg:wv_link", style="primary")],
+                        [styled_btn("＋ Add API Key(s)", callback_data="cfg:api_add", style="primary"),
+                         styled_btn("← Settings", callback_data="menu:settings", style="primary")],
+                    ])
+                    await update.message.reply_text(
+                        "<b>🌐 Tap below to open this link inside Telegram WebView:</b>",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=kb_link,
+                    )
+                else:
+                    r_h, f_h, kb_sw = _render_scraper_webview_bundle(db)
+                    await _send_rich_html(context.bot, chat_id, r_h, f_h, reply_markup=kb_sw)
+            finally:
+                db.close()
             return
 
         if mode == "scraperapi_add":
-            raw_keys = [k.strip() for k in re.split(r"[\s,;]+", text) if len(k.strip()) >= 12]
-            if not raw_keys:
-                PENDING_INPUT[chat_id] = state_obj
-                await update.message.reply_text("<b>❌ Paste a valid ScraperAPI key (or /cancel).</b>", parse_mode=ParseMode.HTML)
+            if not _is_admin(chat_id):
                 return
-            wait = await update.message.reply_text(f"<b>🧪 Adding &amp; verifying {len(raw_keys)} key(s)...</b>", parse_mode=ParseMode.HTML)
+            # Stay in rapid-add mode so owner can keep sending keys one after another!
+            PENDING_INPUT[chat_id] = {"mode": "scraperapi_add"}
+            raw_keys = [k.strip() for k in re.split(r"[\s,;]+", text) if len(k.strip()) >= 12 and not k.strip().startswith("http")]
+            if not raw_keys:
+                await update.message.reply_text(
+                    "<b>❌ Paste a valid ScraperAPI key (or tap ✅ Done).</b>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup([[styled_btn("✅ Done", callback_data="cfg:api_done", style="primary")]]),
+                )
+                return
             db = SessionLocal()
             try:
-                _, added_cnt = _add_scraperapi_keys(db, raw_keys)
-                mgr_text, kb = await _render_api_manager(db)
+                merged_keys, added_cnt = _add_scraperapi_keys(db, raw_keys)
+                total_k = len(merged_keys)
+                active_u = _get_webview_url(db)
             finally:
                 db.close()
-            await _edit_card(wait, f"<b>✅ {added_cnt} new API key(s) added!</b>\n\n" + mgr_text, kb)
+            last_m = mask_api_key(raw_keys[-1])
+            msg_ok = (
+                f"<b>✅ Added {added_cnt} key(s) (<code>{html.escape(last_m)}</code> · Total: {total_k}/{MAX_API_KEYS})</b>\n"
+                "<b>Send next key directly, or tap ✅ Done when finished.</b>"
+                if added_cnt > 0
+                else f"<b>ℹ️ Key already in pool (Total: {total_k}/{MAX_API_KEYS}) — send next key or tap ✅ Done.</b>"
+            )
+            await update.message.reply_text(
+                msg_ok,
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([
+                    [styled_btn("🌐 Open WebView", web_app_url=active_u, style="success")],
+                    [styled_btn("✅ Done (View Pool)", callback_data="cfg:api_done", style="primary"),
+                     styled_btn("❌ Stop", callback_data="cfg:cancel", style="danger")],
+                ]),
+            )
             return
 
         if mode == "fees":
@@ -4358,8 +4504,26 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             if sub == "scraper_web":
                 PENDING_INPUT[chat_id] = {"mode": "scraper_webview_link"}
-                r_h, f_h, kb_sw = _render_scraper_webview_bundle()
+                r_h, f_h, kb_sw = _render_scraper_webview_bundle(db)
                 await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_sw)
+            elif sub == "wv_link":
+                PENDING_INPUT[chat_id] = {"mode": "wv_set_link"}
+                r_h, f_h, kb_wl = _render_wv_link_editor_bundle(db)
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_wl)
+            elif sub == "wv_reset":
+                _set_webview_url(db, SCRAPERAPI_DASHBOARD_URL)
+                PENDING_INPUT[chat_id] = {"mode": "scraper_webview_link"}
+                r_h, f_h, kb_sw = _render_scraper_webview_bundle(db)
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_sw)
+            elif sub == "wv_clr_bm":
+                set_setting(db, "scraper_webview_bookmarks_json", "[]")
+                PENDING_INPUT[chat_id] = {"mode": "wv_set_link"}
+                r_h, f_h, kb_wl = _render_wv_link_editor_bundle(db)
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_wl)
+            elif sub == "api_done":
+                PENDING_INPUT.pop(chat_id, None)
+                r_h, f_h, kb_am = await _render_api_manager_bundle(db)
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_am)
             elif sub == "api_menu":
                 frames = [
                     "<b>🚀 ▰▱▱▱▱ Connecting to ScraperAPI...</b>",
@@ -4381,10 +4545,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await _edit_rich_html(wait, rich_h, fb_h, kb)
             elif sub == "api_add":
                 PENDING_INPUT[chat_id] = {"mode": "scraperapi_add"}
+                active_u = _get_webview_url(db)
                 await q.message.reply_text(
-                    f"<b>🚀 Paste your ScraperAPI key(s) (one per line · max {MAX_API_KEYS}):</b>",
+                    f"<b>🚀 Rapid-Add API Keys Mode ON (max {MAX_API_KEYS}):</b>\n"
+                    "<b>Send keys one by one (or multiple lines) — every key auto-saves until you tap ✅ Done.</b>",
                     parse_mode=ParseMode.HTML,
-                    reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
+                    reply_markup=InlineKeyboardMarkup([
+                        [styled_btn("🌐 Open WebView", web_app_url=active_u, style="success")],
+                        [styled_btn("✅ Done", callback_data="cfg:api_done", style="primary"),
+                         styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")],
+                    ]),
                 )
             elif sub == "api_del":
                 idx = int(parts[2])
