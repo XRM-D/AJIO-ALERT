@@ -2382,6 +2382,17 @@ def _get_user_alert(db, chat_id: Optional[int], product_id: int) -> Optional[Ale
     )
 
 
+def _clean_display_title(brand: str, title: str, max_len: int = 65) -> str:
+    """Strips redundant leading brand name (e.g. 'EVOFOX — EVOFOX One S' -> 'One S') and trims cleanly."""
+    t = str(title or "").strip()
+    b = str(brand or "").strip()
+    if b and t.lower().startswith(b.lower()):
+        rest = t[len(b):].lstrip(" -–—:|,")
+        if len(rest) >= 4:
+            t = rest
+    return t[:max_len]
+
+
 def format_product_card(p: Product, db=None, selected_coupon: str = "", active_alert: Optional[Alert] = None, scrape_sec: float = 0.0) -> str:
     sizes = json.loads(p.sizes_json or "[]")
     coupons = json.loads(p.coupons_json or "[]")
