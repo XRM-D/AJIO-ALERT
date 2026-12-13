@@ -1,20 +1,22 @@
 """
-ShopPulse Pro — Production Multi-Platform Scraper Engine (v2.0)
+ShopPulse Pro — Production Multi-Platform Scraper Engine (v3.0)
 Supports: Ajio · Amazon India · Flipkart · Myntra
-- Smart short-link resolver (dl.flipkart.com/s/..., amzn.in, fkrt.it, myntr.it, ajiio.in)
-- Amazon Official ScraperAPI Structured JSON Endpoint + HTML fallback
-- Flipkart 4-layer parser (JSON-LD + __INITIAL_STATE__ + OG/Canonical + Regex) + Mobile/Render bypass
-- Myntra __myx JSON + Colours + Sizes + JSON-LD fallback
-- Proxy-first (0 credits) -> Direct -> ScraperAPI Desktop (1 cr) -> ScraperAPI Mobile (1 cr) -> JS Render
+
+Architecture & Anti-Bot Strategy:
+- Ajio: Official internal JSON API (/api/p/{sku}) via scraper.py
+- Amazon India: ScraperAPI Official Structured Amazon Product JSON API (tld=in, Free-plan compatible) + HTML fallback
+- Flipkart: 3-stage short-link unshortener (dl.flipkart.com/s/... -> dl.flipkart.com/dl/... -> www.flipkart.com/.../p/...)
+  + Free-plan-compatible ScraperAPI cascade (1-cr standard + retry_404 -> 10-cr residential premium=true -> JS render)
+  + 5-layer parser (JSON-LD + 2026 __INITIAL_STATE__ psi/multiWidgetState via raw_decode + OG + HTML/Regex)
+- Myntra: Server-rendered window.__myx (pdpData) via raw_decode + JSON-LD fallback
 """
-import asyncio
 import hashlib
 import html as html_lib
 import json
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, urlencode, unquote, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -72,6 +74,8 @@ _MOBILE_HEADERS = {
     "Accept-Language": "en-IN,en;q=0.9",
 }
 
+_FLIPKART_KEEP_QS = {"pid", "lid"}
+
 
 def get_platform_meta(platform: str) -> Dict[str, Any]:
     return PLATFORM_META.get((platform or "ajio").lower(), PLATFORM_META["ajio"])
@@ -110,71 +114,190 @@ def extract_all_supported_urls(text: str) -> List[str]:
     return out[:25]
 
 
+def _normalize_store_url(url: str, platform: str) -> str:
+    """
+    Normalizes mobile/deep-link store URLs into clean canonical web URLs.
+    Critical for Flipkart: dl.flipkart.com/dl/<slug>/p/itm... -> www.flipkart.com/<slug>/p/itm...
+    """
+    u = (url or "").strip()
+    if not u:
+        return u
+
+    if platform == "flipkart":
+        # Convert dl.flipkart.com/dl/... or m.flipkart.com/... to www.flipkart.com/...
+        m_dl = re.match(r"^https?://dl\.flipkart\.com/dl/(.+)$", u, re.IGNORECASE)
+        if m_dl:
+            u = f"https://www.flipkart.com/{m_dl.group(1)}"
+        else:
+            m_mob = re.match(r"^https?://m\.flipkart\.com/(.+)$", u, re.IGNORECASE)
+            if m_mob:
+                u = f"https://www.flipkart.com/{m_mob.group(1)}"
+
+        parsed = urlparse(u)
+        if "flipkart.com" in parsed.netloc.lower() and not _is_short_link(u):
+            qs = parse_qs(parsed.query)
+            kept = {k: qs[k][0] for k in _FLIPKART_KEEP_QS if k in qs and qs[k]}
+            new_q = urlencode(kept) if kept else ""
+            u = urlunparse(("https", "www.flipkart.com", parsed.path, "", new_q, ""))
+        return u
+
+    if platform == "amazon":
+        m_asin = re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})", u, re.IGNORECASE)
+        if m_asin:
+            return f"https://www.amazon.in/dp/{m_asin.group(1).upper()}"
+        return u
+
+    return u
+
+
+def _is_short_link(url: str) -> bool:
+    p = urlparse(url or "")
+    host = (p.netloc or "").lower()
+    path = (p.path or "").lower()
+    if host == "dl.flipkart.com":
+        # dl.flipkart.com/s/... is a true short link; dl.flipkart.com/dl/... is a normalizable deep link
+        return path.startswith("/s/") or "/p/" not in path
+    return any(
+        d in host
+        for d in ("fkrt.", "amzn.in", "amzn.to", "a.co", "myntr.it", "myntra.app.link")
+    )
+
+
 def _extract_redirect_url_from_html(html_text: str, platform: str) -> str:
     """Extracts a real full PDP URL from short-link HTML redirect stubs (meta refresh / JS / canonical / intent)."""
     if not html_text:
         return ""
-    patterns = []
+    patterns: List[str] = []
     if platform == "flipkart":
         patterns = [
-            r'https?://(?:www\.|m\.)?flipkart\.com/[^"\'\s<>]+/p/itm[a-zA-Z0-9]+[^"\'\s<>]*',
-            r'https?://(?:www\.|m\.)?flipkart\.com/[^"\'\s<>]*pid=[A-Z0-9]+[^"\'\s<>]*',
+            r'https?://(?:www\.|m\.|dl\.)?flipkart\.com/(?:dl/)?[^"\'\s<>\\]+/p/itm[a-zA-Z0-9]+[^"\'\s<>\\]*',
+            r'https?://(?:www\.|m\.|dl\.)?flipkart\.com/[^"\'\s<>\\]*pid=[A-Z0-9]+[^"\'\s<>\\]*',
         ]
     elif platform == "amazon":
         patterns = [
-            r'https?://(?:www\.|m\.)?amazon\.in/[^"\'\s<>]*/(?:dp|gp/product)/[A-Z0-9]{10}[^"\'\s<>]*',
+            r'https?://(?:www\.|m\.)?amazon\.in/[^"\'\s<>\\]*/(?:dp|gp/product)/[A-Z0-9]{10}[^"\'\s<>\\]*',
         ]
     elif platform == "myntra":
         patterns = [
-            r'https?://(?:www\.)?myntra\.com/[^"\'\s<>]*/\d{5,12}(?:/buy)?[^"\'\s<>]*',
+            r'https?://(?:www\.)?myntra\.com/[^"\'\s<>\\]*/\d{5,12}(?:/buy)?[^"\'\s<>\\]*',
         ]
     for pat in patterns:
         m = re.search(pat, html_text, re.IGNORECASE)
         if m:
             found = html_lib.unescape(unquote(m.group(0))).rstrip("\\\"'")
-            return found
+            return _normalize_store_url(found, platform)
     return ""
 
 
-def _is_short_link(url: str) -> bool:
-    host = (urlparse(url or "").netloc or "").lower()
-    return any(
-        d in host
-        for d in ("dl.flipkart.com", "fkrt.", "amzn.in", "amzn.to", "a.co", "myntr.it", "myntra.app.link")
-    )
+async def _follow_hops_no_body(
+    url: str,
+    platform: str,
+    headers: Dict[str, str],
+    proxy: Optional[str] = None,
+    max_hops: int = 5,
+) -> str:
+    """Walks HTTP 3xx Location headers manually (stops immediately on valid PDP URL before app-scheme redirects)."""
+    cur = url
+    kwargs: Dict[str, Any] = {"follow_redirects": False, "timeout": 10.0, "verify": False}
+    if proxy:
+        kwargs["proxy"] = proxy
+    try:
+        async with httpx.AsyncClient(**kwargs) as hc:
+            for _ in range(max_hops):
+                resp = await hc.get(cur, headers=headers)
+                loc = resp.headers.get("location") or resp.headers.get("Location") or ""
+                if loc:
+                    if loc.startswith("/"):
+                        p = urlparse(cur)
+                        loc = f"{p.scheme}://{p.netloc}{loc}"
+                    norm = _normalize_store_url(loc, platform)
+                    if norm and not _is_short_link(norm) and detect_platform(norm):
+                        return norm
+                    if loc.startswith("http"):
+                        cur = loc
+                        continue
+                stub = _extract_redirect_url_from_html(resp.text or "", platform)
+                if stub and not _is_short_link(stub):
+                    return stub
+                break
+    except Exception:
+        pass
+    return ""
 
 
-async def _expand_short_url(url: str, platform: str, proxies: Optional[List[str]] = None) -> str:
-    """Expands short store links (dl.flipkart.com/s/..., amzn.in, fkrt.it, myntr.it) via Direct -> Proxy."""
-    if not _is_short_link(url):
-        return url
+async def _expand_short_url(
+    url: str,
+    platform: str,
+    proxies: Optional[List[str]] = None,
+    scraperapi_keys: Optional[List[str]] = None,
+) -> str:
+    """
+    3-Stage Short-Link Unshortener:
+      1) Direct manual 3xx Location walk + full GET (0 cr)
+      2) User Proxy Pool 3xx Location walk (0 cr)
+      3) ScraperAPI follow_redirect=false (bypasses Render US IP blocks on dl.flipkart.com/s/...)
+    """
+    norm_in = _normalize_store_url(url, platform)
+    if not _is_short_link(norm_in):
+        return norm_in
+
+    # Stage 1: Direct (0 cr)
+    for hdrs in (_MOBILE_HEADERS, _BROWSER_HEADERS):
+        hit = await _follow_hops_no_body(norm_in, platform, hdrs)
+        if hit:
+            return hit
 
     client = _get_http_client()
     for hdrs in (_MOBILE_HEADERS, _BROWSER_HEADERS):
         try:
-            resp = await client.get(url, headers=hdrs, follow_redirects=True, timeout=12.0)
-            final_u = str(resp.url)
-            if final_u and not _is_short_link(final_u) and detect_platform(final_u):
-                return final_u
+            resp = await client.get(norm_in, headers=hdrs, follow_redirects=True, timeout=12.0)
+            for cand in [str(resp.url)] + [str(h.url) for h in resp.history] + [
+                h.headers.get("location", "") for h in resp.history
+            ]:
+                if not cand:
+                    continue
+                nc = _normalize_store_url(cand, platform)
+                if nc and not _is_short_link(nc) and detect_platform(nc):
+                    return nc
             stub_u = _extract_redirect_url_from_html(resp.text or "", platform)
-            if stub_u:
+            if stub_u and not _is_short_link(stub_u):
                 return stub_u
         except Exception:
             pass
 
+    # Stage 2: Proxy Pool (0 cr)
     for px in _rotate_proxies(proxies or [])[:3]:
-        try:
-            async with httpx.AsyncClient(proxy=px, follow_redirects=True, timeout=12.0, verify=False) as pc:
-                resp = await pc.get(url, headers=_MOBILE_HEADERS)
-                final_u = str(resp.url)
-                if final_u and not _is_short_link(final_u) and detect_platform(final_u):
-                    return final_u
+        hit = await _follow_hops_no_body(norm_in, platform, _MOBILE_HEADERS, proxy=px)
+        if hit:
+            return hit
+
+    # Stage 3: ScraperAPI Redirect Resolver (no country_code so Free plan keys work!)
+    for key in _rotate_keys(scraperapi_keys or [])[:2]:
+        for dev in ("desktop", "mobile"):
+            try:
+                resp = await client.get(
+                    "https://api.scraperapi.com",
+                    params={
+                        "api_key": key,
+                        "url": norm_in,
+                        "device_type": dev,
+                        "follow_redirect": "false",
+                    },
+                    timeout=25.0,
+                )
+                for h_name in ("location", "Location", "sa-final-url", "x-final-url"):
+                    hv = resp.headers.get(h_name) or ""
+                    if hv:
+                        nc = _normalize_store_url(hv, platform)
+                        if nc and not _is_short_link(nc) and detect_platform(nc):
+                            return nc
                 stub_u = _extract_redirect_url_from_html(resp.text or "", platform)
-                if stub_u:
+                if stub_u and not _is_short_link(stub_u):
                     return stub_u
-        except Exception:
-            continue
-    return url
+            except Exception:
+                continue
+
+    return norm_in
 
 
 def _is_blocked_html(platform: str, text: str) -> bool:
@@ -192,7 +315,9 @@ def _is_blocked_html(platform: str, text: str) -> bool:
             )
         )
     if platform == "flipkart":
-        if len(text) < 4000 and any(m in head for m in ("access denied", "are you a human", "something went wrong", "enable javascript")):
+        if len(text) < 4000 and any(
+            m in head for m in ("access denied", "are you a human", "something went wrong", "enable javascript")
+        ):
             return True
         if "<title>access denied" in head or "<title>403" in head or "<title>something went wrong" in head:
             return True
@@ -226,30 +351,40 @@ async def _fetch_amazon_structured(
     asin: str,
     scraperapi_keys: Optional[List[str]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Uses ScraperAPI's official Structured Amazon Product API (returns clean JSON, zero HTML breakage)."""
+    """
+    Uses ScraperAPI's official Structured Amazon Product JSON API.
+    Tries tld=in WITHOUT country_code first (works on Free/Hobby plans!), then with country_code=in.
+    """
     keys = _rotate_keys(scraperapi_keys or [])
     if not keys or not asin:
         return None
     client = _get_http_client()
     for key in keys[:3]:
-        params = {
-            "api_key": key,
-            "asin": asin,
-            "country_code": "in",
-            "tld": "in",
-        }
-        try:
-            before_info = await check_scraperapi_key_detail(key)
-            if before_info.get("ok") and before_info.get("remaining", 0) <= 0:
-                continue
-            resp = await client.get("https://api.scraperapi.com/structured/amazon/product", params=params, timeout=45.0)
-            if resp.status_code == 200:
-                data = resp.json()
-                if isinstance(data, dict) and (data.get("name") or data.get("pricing")):
-                    cr_used, cr_note = await _record_sapi_credits(key, before_info, params)
-                    return parse_amazon_structured_json(data, asin, credits_used=cr_used, credit_note=cr_note)
-        except Exception as exc:
-            logger.debug("ScraperAPI Amazon structured (%s) error: %s", mask_api_key(key), exc)
+        before_info = await check_scraperapi_key_detail(key)
+        if before_info.get("ok") and before_info.get("remaining", 0) <= 0:
+            continue
+        param_variants = [
+            {"api_key": key, "asin": asin, "tld": "in"},
+            {"api_key": key, "asin": asin, "country_code": "in", "tld": "in"},
+        ]
+        for params in param_variants:
+            try:
+                resp = await client.get(
+                    "https://api.scraperapi.com/structured/amazon/product",
+                    params=params,
+                    timeout=45.0,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, dict) and (data.get("name") or data.get("pricing")):
+                        cr_used, cr_note = await _record_sapi_credits(key, before_info, params)
+                        return parse_amazon_structured_json(data, asin, credits_used=cr_used, credit_note=cr_note)
+                elif resp.status_code in (401, 403):
+                    # Try next param variant if 403 was caused by geo restriction; stop key on 401
+                    if resp.status_code == 401:
+                        break
+            except Exception as exc:
+                logger.debug("ScraperAPI Amazon structured (%s) error: %s", mask_api_key(key), exc)
     return None
 
 
@@ -260,67 +395,75 @@ async def _fetch_html_multi(
     proxies: Optional[List[str]] = None,
 ) -> Tuple[Optional[str], str, str, int, str, str]:
     """
-    Fetches live product HTML with smart short-link redirect following & anti-bot escalation:
+    Fetches live product HTML with Free-plan-safe ScraperAPI escalation:
       1) User Proxy Pool (0 cr)
       2) Direct lightweight HTTP (0 cr)
-      3) ScraperAPI Desktop IN (1 cr)
-      4) ScraperAPI Mobile IN (1 cr — much higher success on dl.flipkart.com & Flipkart/Myntra)
-      5) ScraperAPI JS Render IN (handles dynamic JS pages, 60s timeout)
-    Returns: (html_text, final_url, source_label, credits_used, credit_note, last_err)
+      3) ScraperAPI Standard Mobile/Desktop + retry_404=true (1 cr, NO country_code=in so Free plans work!)
+      4) ScraperAPI Residential/Mobile Proxy premium=true + retry_404=true (10 cr — bypasses Flipkart/Myntra 404/403!)
+      5) ScraperAPI Residential + JS Render (25 cr — last resort for JS-only pages)
+    Returns: (html_text, final_url, source_label, credits_used, credit_note, trace_err)
     """
-    last_err = ""
+    traces: List[str] = []
+    target_url = _normalize_store_url(url, platform)
 
     # 1. Proxy Pool first (0 credits)
     for px in _rotate_proxies(proxies or [])[:3]:
         try:
             async with httpx.AsyncClient(proxy=px, follow_redirects=True, timeout=14.0, verify=False) as pc:
-                resp = await pc.get(url, headers=_BROWSER_HEADERS)
-                eff_u = str(resp.url) or url
+                resp = await pc.get(target_url, headers=_BROWSER_HEADERS)
+                eff_u = _normalize_store_url(str(resp.url) or target_url, platform)
                 if resp.status_code == 200 and not _is_blocked_html(platform, resp.text):
                     return resp.text, eff_u, f"proxy:{mask_proxy_label(px)}", 0, f"Proxy {mask_proxy_label(px)} (0 cr)", ""
-                last_err = f"Proxy HTTP {resp.status_code}"
-        except Exception as exc:
-            last_err = f"Proxy err: {str(exc)[:50]}"
+                traces.append(f"px:{resp.status_code}")
+        except Exception:
+            traces.append("px:err")
 
     # 2. Direct fetch (0 credits)
     try:
         client = _get_http_client()
-        resp = await client.get(url, headers=_BROWSER_HEADERS, follow_redirects=True, timeout=12.0)
-        eff_u = str(resp.url) or url
+        resp = await client.get(target_url, headers=_BROWSER_HEADERS, follow_redirects=True, timeout=12.0)
+        eff_u = _normalize_store_url(str(resp.url) or target_url, platform)
         if resp.status_code == 200 and not _is_blocked_html(platform, resp.text):
             return resp.text, eff_u, "direct_html", 0, "Direct (0 cr)", ""
-        last_err = f"Direct HTTP {resp.status_code}"
-    except Exception as exc:
-        last_err = f"Direct err: {str(exc)[:50]}"
+        traces.append(f"direct:{resp.status_code}")
+    except Exception:
+        traces.append("direct:err")
 
-    # 3. ScraperAPI Key Pool (smart mode cascade)
+    # 3. ScraperAPI Key Pool — Free-plan compatible, cost-escalating cascade
     keys = _rotate_keys(scraperapi_keys or [])
     if not keys:
-        return None, url, "failed", 0, "", f"No ScraperAPI keys set ({last_err})"
+        return None, target_url, "failed", 0, "", f"No ScraperAPI keys ({' | '.join(traces)})"
 
     client = _get_http_client()
     if platform == "flipkart":
-        # Mobile & Desktop first (1 cr each), then JS render (60s)
         modes: List[Tuple[str, Dict[str, str], float]] = [
-            ("sapi_in_mobile", {"country_code": "in", "device_type": "mobile", "follow_redirect": "true"}, 40.0),
-            ("sapi_in_desktop", {"country_code": "in", "device_type": "desktop", "follow_redirect": "true"}, 40.0),
-            ("sapi_in_render", {"country_code": "in", "device_type": "desktop", "render": "true", "follow_redirect": "true"}, 65.0),
+            ("sapi_desktop", {"device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 38.0),
+            ("sapi_mobile", {"device_type": "mobile", "retry_404": "true", "follow_redirect": "true"}, 38.0),
+            ("sapi_premium", {"premium": "true", "device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 50.0),
+            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 68.0),
+        ]
+    elif platform == "myntra":
+        modes = [
+            ("sapi_desktop", {"device_type": "desktop", "follow_redirect": "true"}, 38.0),
+            ("sapi_premium", {"premium": "true", "device_type": "desktop", "follow_redirect": "true"}, 50.0),
+            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 68.0),
         ]
     else:
         modes = [
-            ("sapi_in_desktop", {"country_code": "in", "device_type": "desktop", "follow_redirect": "true"}, 40.0),
-            ("sapi_in_mobile", {"country_code": "in", "device_type": "mobile", "follow_redirect": "true"}, 40.0),
-            ("sapi_in_render", {"country_code": "in", "device_type": "desktop", "render": "true", "follow_redirect": "true"}, 65.0),
+            ("sapi_desktop", {"device_type": "desktop", "follow_redirect": "true"}, 38.0),
+            ("sapi_mobile", {"device_type": "mobile", "follow_redirect": "true"}, 38.0),
+            ("sapi_premium", {"premium": "true", "device_type": "desktop", "follow_redirect": "true"}, 50.0),
         ]
 
-    target_url = url
-    for key in keys[:3]:
+    # Pick first healthy key (up to 2 keys if a key is exhausted/401)
+    for key in keys[:2]:
         masked = mask_api_key(key)
         before_info = await check_scraperapi_key_detail(key)
         if before_info.get("ok") and before_info.get("remaining", 0) <= 0:
-            last_err = f"Key {masked} exhausted"
+            traces.append(f"{masked}:0cr")
             continue
 
+        key_dead = False
         for mode_name, mode_params, req_timeout in modes:
             params = {"api_key": key, "url": target_url, **mode_params}
             try:
@@ -328,25 +471,40 @@ async def _fetch_html_multi(
                 body = resp.text or ""
                 sa_final = resp.headers.get("sa-final-url") or resp.headers.get("x-final-url") or ""
 
-                # If a short link returned an HTML redirect stub, extract real URL and immediately re-fetch it!
+                # If target_url was still a short link and body/header revealed the real PDP URL, normalize & re-fetch!
                 if _is_short_link(target_url):
-                    stub_u = _extract_redirect_url_from_html(body, platform)
-                    if stub_u and not _is_short_link(stub_u):
-                        target_url = stub_u
+                    cand = _normalize_store_url(sa_final, platform) if sa_final else ""
+                    if not cand or _is_short_link(cand):
+                        cand = _extract_redirect_url_from_html(body, platform)
+                    if cand and not _is_short_link(cand) and detect_platform(cand):
+                        target_url = cand
                         params["url"] = target_url
                         resp = await client.get("https://api.scraperapi.com", params=params, timeout=req_timeout)
                         body = resp.text or ""
                         sa_final = resp.headers.get("sa-final-url") or target_url
 
+                if resp.status_code == 401:
+                    traces.append(f"{mode_name}:401")
+                    key_dead = True
+                    break
+                if resp.status_code == 403 and ("credit" in body.lower() or "exhausted" in body.lower() or "plan" in body.lower()):
+                    traces.append(f"{mode_name}:403(plan)")
+                    continue
+
                 if resp.status_code == 200 and not _is_blocked_html(platform, body):
                     cr_used, cr_note = await _record_sapi_credits(key, before_info, params)
-                    eff_u = sa_final if (sa_final and detect_platform(sa_final)) else target_url
+                    eff_u = _normalize_store_url(sa_final, platform) if (sa_final and detect_platform(sa_final)) else target_url
                     return body, eff_u, f"{mode_name}_{platform}", cr_used, cr_note, ""
-                last_err = f"{mode_name} HTTP {resp.status_code} (len={len(body)})"
-            except Exception as exc:
-                last_err = f"{mode_name} err: {str(exc)[:60]}"
 
-    return None, target_url, "failed", 0, "", last_err
+                traces.append(f"{mode_name}:{resp.status_code}({len(body)}B)")
+            except Exception as exc:
+                traces.append(f"{mode_name}:{type(exc).__name__}")
+
+        if not key_dead:
+            # Don't burn a second healthy key repeating the exact same 404/blocked URL
+            break
+
+    return None, target_url, "failed", 0, "", " | ".join(traces[-5:])
 
 
 def _extract_json_ld_products(soup: BeautifulSoup) -> List[Dict[str, Any]]:
@@ -373,16 +531,25 @@ def _extract_json_ld_products(soup: BeautifulSoup) -> List[Dict[str, Any]]:
 
 
 def _extract_balanced_json(text: str, marker: str) -> Optional[Dict[str, Any]]:
+    """Extracts a JS-assigned JSON object cleanly using json.JSONDecoder().raw_decode."""
     idx = text.find(marker)
     if idx == -1:
         return None
     start = text.find("{", idx + len(marker))
     if start == -1:
         return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text, start)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+
+    # Fallback balanced brace scanner
     depth = 0
     in_str = False
     esc = False
-    for i in range(start, min(len(text), start + 700000)):
+    for i in range(start, min(len(text), start + 900000)):
         ch = text[i]
         if in_str:
             if esc:
@@ -638,23 +805,44 @@ def parse_amazon_html(html_text: str, url: str, source: str = "amazon", credits_
     )
 
 
-# ==================== FLIPKART 4-LAYER PARSER ====================
+# ==================== FLIPKART 5-LAYER PARSER (2026) ====================
+def _extract_flipkart_psi(state_obj: Dict[str, Any]) -> Dict[str, Any]:
+    """Extracts 2026 Flipkart pageContext.fdpEventTracking.events.psi product metadata."""
+    try:
+        # Walk common roots: pageDataV4.page.pageData.pageContext OR multiWidgetState.pageDataResponse.pageContext
+        roots = [
+            state_obj.get("pageDataV4", {}).get("page", {}).get("pageData", {}).get("pageContext"),
+            state_obj.get("multiWidgetState", {}).get("pageDataResponse", {}).get("pageContext"),
+            state_obj.get("pageContext"),
+        ]
+        for ctx in roots:
+            if not isinstance(ctx, dict):
+                continue
+            psi = ctx.get("fdpEventTracking", {}).get("events", {}).get("psi")
+            if isinstance(psi, dict):
+                return {"ctx": ctx, "psi": psi}
+            if ctx.get("titles") or ctx.get("pricing"):
+                return {"ctx": ctx, "psi": {}}
+    except Exception:
+        pass
+    return {}
+
+
 def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", credits_used: int = 0, credit_note: str = "") -> Optional[Dict[str, Any]]:
     soup = BeautifulSoup(html_text, "html.parser")
 
-    # Prefer canonical Flipkart URL when present (turns dl.flipkart.com/s/... into clean www.flipkart.com/.../p/...)
     canon_el = soup.find("link", rel="canonical")
     canon_href = (canon_el.get("href") or "").strip() if canon_el else ""
     if canon_href and "flipkart.com" in canon_href.lower():
-        eff_url = canon_href
+        eff_url = _normalize_store_url(canon_href, "flipkart")
     else:
-        eff_url = url.split("&otracker")[0]
+        eff_url = _normalize_store_url(url, "flipkart")
 
     parsed = urlparse(eff_url)
     qs = parse_qs(parsed.query)
     pid = (qs.get("pid") or [""])[0]
     if not pid:
-        m_pid = re.search(r'"pid"\s*:\s*"([A-Z0-9]{10,24})"', html_text)
+        m_pid = re.search(r'"(?:pid|productId)"\s*:\s*"([A-Z0-9]{10,24})"', html_text)
         if m_pid:
             pid = m_pid.group(1)
     if not pid:
@@ -691,14 +879,50 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
             if "outofstock" in avail or "soldout" in avail:
                 is_oos = True
 
-    # Layer 2: Embedded __INITIAL_STATE__ JSON
+    # Layer 2: 2026 window.__INITIAL_STATE__ (structured psi/pageContext + deep fallback)
     state_obj = _extract_balanced_json(html_text, "window.__INITIAL_STATE__ =")
     if isinstance(state_obj, dict):
+        fk_ctx = _extract_flipkart_psi(state_obj)
+        ctx = fk_ctx.get("ctx") or {}
+        psi = fk_ctx.get("psi") or {}
+
+        # Structured pageContext fields
+        if isinstance(ctx, dict):
+            titles = ctx.get("titles") or {}
+            if not title and isinstance(titles, dict):
+                title = _clean_html_text(str(titles.get("title") or titles.get("newTitle") or ""))
+            if not brand:
+                brand = _clean_html_text(str(ctx.get("brand") or ""))
+            pr_obj = ctx.get("pricing") or {}
+            if isinstance(pr_obj, dict):
+                if price <= 0:
+                    fp = pr_obj.get("finalPrice") or pr_obj.get("sellingPrice") or {}
+                    price = _parse_int(fp.get("value") if isinstance(fp, dict) else fp)
+                if mrp <= 0:
+                    mp = pr_obj.get("mrp") or {}
+                    mrp = _parse_int(mp.get("value") if isinstance(mp, dict) else mp)
+            if not image_url and ctx.get("imageUrl"):
+                image_url = str(ctx["imageUrl"]).replace("{@width}", "832").replace("{@height}", "832").replace("{@quality}", "80")
+
+        # Structured psi event fields
+        if isinstance(psi, dict):
+            p_pr = psi.get("pricing") or {}
+            if isinstance(p_pr, dict):
+                if price <= 0:
+                    price = _parse_int(p_pr.get("finalPrice") or p_pr.get("sellingPrice"))
+                if mrp <= 0:
+                    mrp = _parse_int(p_pr.get("mrp"))
+            p_st = str(psi.get("productStatus") or "").lower()
+            if any(w in p_st for w in ("out_of_stock", "sold_out", "unavailable")):
+                is_oos = True
+
+        # Deep regex fallback over serialized __INITIAL_STATE__
         raw_st = json.dumps(state_obj)
         if price <= 0:
             for pat in (
                 r'"finalPrice"\s*:\s*\{\s*"[^"]*"\s*:\s*[^,}]*,\s*"value"\s*:\s*(\d+)',
                 r'"finalPrice"\s*:\s*\{\s*"value"\s*:\s*(\d+)',
+                r'"finalPrice"\s*:\s*(\d+)',
                 r'"sellingPrice"\s*:\s*(\d+)',
                 r'"price"\s*:\s*\{\s*"decimalValue"\s*:\s*"(\d+)',
             ):
@@ -849,13 +1073,109 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
             if cid:
                 colors.append({"sku": f"myn_{cid}", "color": cname, "url": f"https://www.myntra.com/{cid}"})
 
+        seen_cpn = set()
+
+        def _add_myntra_cpn(code: str, desc: str = "", best_p: int = 0, flat_d: int = 0, min_ord: int = 0) -> None:
+            c = (code or "").strip().upper()
+            if not c or len(c) < 3 or c in seen_cpn:
+                return
+            seen_cpn.add(c)
+            d_parts = []
+            if desc:
+                d_parts.append(_clean_html_text(desc))
+            if flat_d > 0 and "off" not in desc.lower():
+                d_parts.append(f"Rs. {flat_d} off")
+            if min_ord > 0 and "minimum" not in desc.lower() and "above" not in desc.lower() and "min" not in desc.lower():
+                d_parts.append(f"on min order Rs. {min_ord}")
+            coupons.append({
+                "code": c,
+                "description": " · ".join(d_parts) or f"Myntra coupon {c}",
+                "best_price": best_p if (0 < best_p < price) else 0,
+                "flat_discount": flat_d if (0 < flat_d < price) else 0,
+                "max_saving": flat_d if (0 < flat_d < price) else 0,
+            })
+
+        # Source A: pdpData.couponData (Myntra's primary 2025/2026 coupon object)
+        cdata = pdp.get("couponData") or pdp.get("coupon")
+        if isinstance(cdata, dict):
+            cdesc_obj = cdata.get("couponDescription") or cdata.get("coupon_description") or {}
+            if not isinstance(cdesc_obj, dict):
+                cdesc_obj = {}
+            c_code = str(
+                cdesc_obj.get("couponCode")
+                or cdesc_obj.get("coupon_code")
+                or cdata.get("couponCode")
+                or cdata.get("code")
+                or ""
+            ).strip()
+            c_bp = _parse_int(
+                cdesc_obj.get("bestPrice")
+                or cdesc_obj.get("best_price")
+                or cdata.get("bestPrice")
+                or cdata.get("best_price")
+            )
+            c_disc = _parse_int(
+                cdata.get("couponDiscount")
+                or cdata.get("coupon_discount")
+                or cdata.get("discount")
+            )
+            c_min = _parse_int(cdata.get("minOrderValue") or cdata.get("minimumOrder") or cdata.get("minOrder"))
+            c_txt = str(cdesc_obj.get("description") or cdata.get("description") or "")
+            if c_code:
+                _add_myntra_cpn(c_code, c_txt, best_p=c_bp, flat_d=c_disc, min_ord=c_min)
+
+        # Source B: pdpData.offers (COUPON / BEST_PRICE / BANK_OFFER entries)
         for off in (pdp.get("offers") or []):
             if not isinstance(off, dict):
                 continue
+            raw_title = _clean_html_text(str(off.get("title") or ""))
+            raw_desc = _clean_html_text(str(off.get("description") or ""))
+            raw_details = _clean_html_text(str(off.get("details") or off.get("subtitle") or ""))
+            combo_txt = " ".join(x for x in (raw_title, raw_desc, raw_details) if x)
             code = str(off.get("couponCode") or off.get("code") or "").strip()
-            desc = _clean_html_text(str(off.get("title") or off.get("description") or ""))
+            if not code:
+                m_c = re.search(r"(?:coupon\s*code|use\s*code|code)\s*[:\-]?\s*([A-Z0-9]{4,20})", combo_txt, re.IGNORECASE)
+                if m_c:
+                    code = m_c.group(1)
+            off_bp = _parse_int(off.get("bestPrice") or off.get("discountedPrice") or off.get("best_price"))
+            if off_bp <= 0:
+                m_bp = re.search(r"best\s*price\s*[:\-]?\s*(?:rs\.?|₹)\s*([\d,]+)", combo_txt, re.IGNORECASE)
+                if m_bp:
+                    off_bp = _parse_int(m_bp.group(1))
+            off_disc = _parse_int(off.get("discount") or off.get("maxDiscount") or off.get("saving") or off.get("couponDiscount"))
+            if off_disc <= 0 and off_bp > 0 and off_bp < price:
+                off_disc = price - off_bp
             if code:
-                coupons.append({"code": code, "description": desc})
+                _add_myntra_cpn(code, combo_txt, best_p=off_bp, flat_d=off_disc)
+
+        # Source C: Deep JSON scan inside pdpData for nested couponCode / bestPrice
+        if not coupons:
+            raw_pdp = json.dumps(pdp)
+            m_cc = re.search(r'"(?:couponCode|coupon_code)"\s*:\s*"([A-Z0-9_-]{4,22})"', raw_pdp)
+            if m_cc:
+                c_code = m_cc.group(1)
+                m_bp = re.search(r'"(?:bestPrice|best_price)"\s*:\s*"?(?:₹|Rs\.?\s*)?(\d{2,7})"?', raw_pdp)
+                m_cd = re.search(r'"(?:couponDiscount|coupon_discount)"\s*:\s*(\d{1,6})', raw_pdp)
+                bp_v = int(m_bp.group(1)) if m_bp else 0
+                cd_v = int(m_cd.group(1)) if m_cd else 0
+                _add_myntra_cpn(c_code, f"Best price coupon {c_code}", best_p=bp_v, flat_d=cd_v)
+
+    # Source D: Visible HTML fallback for Myntra Best Price / Coupon Code
+    if not coupons and price > 0:
+        m_hc = re.search(r"(?:Coupon\s*code|Use\s*code)\s*[:\-]?\s*([A-Z0-9]{4,20})", html_text, re.IGNORECASE)
+        if m_hc:
+            hc = m_hc.group(1).upper()
+            m_hbp = re.search(r"Best\s*Price\s*[:\-]?\s*(?:Rs\.?|₹)\s*([\d,]+)", html_text, re.IGNORECASE)
+            bp_v = _parse_int(m_hbp.group(1)) if m_hbp else 0
+            m_hd = re.search(r"(?:Extra|Flat|Save)\s*(?:Rs\.?|₹)\s*([\d,]+)\s*Off", html_text, re.IGNORECASE)
+            hd_v = _parse_int(m_hd.group(1)) if m_hd else (price - bp_v if (0 < bp_v < price) else 0)
+            coupons.append({
+                "code": hc,
+                "description": f"Rs. {hd_v} off" if hd_v > 0 else f"Myntra coupon {hc}",
+                "best_price": bp_v if (0 < bp_v < price) else 0,
+                "flat_discount": hd_v if (0 < hd_v < price) else 0,
+                "max_saving": hd_v if (0 < hd_v < price) else 0,
+            })
 
     if not title or price <= 0:
         soup = BeautifulSoup(html_text, "html.parser")
@@ -914,11 +1234,16 @@ async def fetch_any_product(
         data["platform"] = "ajio"
         return data
 
-    # Expand short links (dl.flipkart.com/s/..., amzn.in, fkrt.it, myntr.it)
-    expanded_url = await _expand_short_url(url, platform=platform, proxies=proxies)
+    # Expand short links (dl.flipkart.com/s/..., amzn.in, fkrt.it, myntr.it) via Direct -> Proxy -> ScraperAPI
+    expanded_url = await _expand_short_url(
+        url,
+        platform=platform,
+        proxies=proxies,
+        scraperapi_keys=scraperapi_keys,
+    )
     platform = detect_platform(expanded_url) or platform
 
-    # Fast-path for Amazon India: ScraperAPI's official Structured Amazon Product API (100% JSON!)
+    # Fast-path for Amazon India: ScraperAPI's official Structured Amazon Product JSON API
     if platform == "amazon":
         m_asin = re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})", expanded_url, re.IGNORECASE)
         if m_asin and scraperapi_keys:

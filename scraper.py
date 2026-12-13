@@ -495,26 +495,37 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
 
     savings = 0
 
-    pct_match = re.search(r"(\d{1,2})\s*%\s*off", desc, re.I)
-    if pct_match:
-        pct = int(pct_match.group(1))
-        disc = int(round(selling_price * (pct / 100.0)))
-        cap_match = re.search(r"(?:up\s*to|upto|max(?:imum)?)\s*(?:rs\.?|₹)?\s*([\d,]+)", desc, re.I)
-        if cap_match:
-            cap = _parse_int(cap_match.group(1))
-            if cap > 0:
-                disc = min(disc, cap)
-        savings = min(disc, selling_price)
-
-    if savings == 0:
-        flat_match = re.search(r"(?:flat|save|get|extra)\s*(?:rs\.?|₹)\s*([\d,]+)\s*off", desc, re.I)
-        if flat_match:
-            savings = min(_parse_int(flat_match.group(1)), selling_price)
+    # 1) Direct structured numeric fields (Myntra / Amazon / Flipkart / Ajio)
+    direct_flat = _parse_int(coupon.get("flat_discount") or coupon.get("max_saving"))
+    if direct_flat > 0 and direct_flat < selling_price:
+        savings = direct_flat
 
     if savings == 0:
         bp = _parse_int(coupon.get("best_price"))
-        if int(selling_price * 0.30) <= bp < selling_price:
+        if int(selling_price * 0.20) <= bp < selling_price:
             savings = selling_price - bp
+
+    if savings == 0:
+        direct_pct = _parse_int(coupon.get("percent_discount"))
+        if 0 < direct_pct <= 90:
+            savings = min(int(round(selling_price * (direct_pct / 100.0))), selling_price)
+
+    if savings == 0:
+        pct_match = re.search(r"(\d{1,2})\s*%\s*off", desc, re.I)
+        if pct_match:
+            pct = int(pct_match.group(1))
+            disc = int(round(selling_price * (pct / 100.0)))
+            cap_match = re.search(r"(?:up\s*to|upto|max(?:imum)?)\s*(?:rs\.?|₹)?\s*([\d,]+)", desc, re.I)
+            if cap_match:
+                cap = _parse_int(cap_match.group(1))
+                if cap > 0:
+                    disc = min(disc, cap)
+            savings = min(disc, selling_price)
+
+    if savings == 0:
+        flat_match = re.search(r"(?:flat|save|get|extra)?\s*(?:rs\.?|₹)\s*([\d,]+)(?:\.\d+)?\s*off", desc, re.I)
+        if flat_match:
+            savings = min(_parse_int(flat_match.group(1)), selling_price)
 
     return {
         "code": code,
@@ -561,7 +572,7 @@ def calculate_final_bill(
     sel = (selected_coupon or "").strip()
     if sel == "__NONE__":
         best_ev = None
-        coupon_note = "Bina coupon ke base price dikhaya ja raha hai."
+        coupon_note = "Showing base price without coupon."
     elif sel:
         matched = next((ev for ev in evaluated if ev["code"].upper() == sel.upper()), None)
         if matched and matched["eligible"] and not matched["is_free_deliv"]:
@@ -570,7 +581,7 @@ def calculate_final_bill(
             need = max(0, matched["min_purchase"] - selling_price)
             best_ev = discount_coupons[0] if discount_coupons else None
             fb = f" → Auto-switched to {best_ev['code']}" if best_ev else ""
-            coupon_note = f"🔒 {matched['code']} nahi laga (Min ₹{matched['min_purchase']:,} chahiye, ₹{need:,} aur add karein){fb}"
+            coupon_note = f"🔒 {matched['code']} needs min ₹{matched['min_purchase']:,} (add ₹{need:,} more){fb}"
         else:
             best_ev = discount_coupons[0] if discount_coupons else None
     else:

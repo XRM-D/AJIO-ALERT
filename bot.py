@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.ext import (
     Application,
@@ -108,6 +108,7 @@ def styled_btn(
     url: Optional[str] = None,
     style: Optional[str] = None,
     copy_text: Optional[str] = None,
+    icon_custom_emoji_id: Optional[str] = None,
 ) -> InlineKeyboardButton:
     kwargs: Dict[str, Any] = {"text": text}
     api_kw: Dict[str, Any] = {}
@@ -122,9 +123,68 @@ def styled_btn(
             kwargs["style"] = style
         else:
             api_kw["style"] = style
+    if icon_custom_emoji_id:
+        api_kw["icon_custom_emoji_id"] = str(icon_custom_emoji_id)
     if api_kw:
         kwargs["api_kwargs"] = api_kw
     return InlineKeyboardButton(**kwargs)
+
+
+# ==================== CUSTOM BRAND LOGO EMOJIS & BOTTOM MENU BAR ====================
+def _get_store_logos(db=None) -> Dict[str, str]:
+    """Returns saved Telegram custom_emoji_id per platform: {'ajio': '...', 'amazon': '...', 'flipkart': '...', 'myntra': '...'}."""
+    own = db is None
+    sess = SessionLocal() if own else db
+    try:
+        raw = get_setting_str(sess, "store_logo_emoji_ids", "{}")
+        data = json.loads(raw or "{}")
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+    finally:
+        if own:
+            sess.close()
+
+
+def _save_store_logo(db, platform: str, emoji_id: str) -> Dict[str, str]:
+    logos = _get_store_logos(db)
+    plat = (platform or "").strip().lower()
+    if emoji_id:
+        logos[plat] = str(emoji_id).strip()
+    else:
+        logos.pop(plat, None)
+    set_setting(db, "store_logo_emoji_ids", json.dumps(logos))
+    return logos
+
+
+def _logo_id(platform: str, db=None) -> Optional[str]:
+    logos = _get_store_logos(db)
+    val = logos.get((platform or "ajio").lower(), "")
+    return val or None
+
+
+def _store_btn_label(platform: str, prefix: str = "", db=None) -> Tuple[str, Optional[str]]:
+    """Returns (button_text, icon_custom_emoji_id). Omits fallback emoji when real custom logo is set."""
+    pm = get_platform_meta(platform)
+    eid = _logo_id(platform, db=db)
+    if eid:
+        lbl = f"{prefix}{pm['name']}".strip()
+        return lbl, eid
+    lbl = f"{pm['icon']} {prefix}{pm['name']}".strip()
+    return lbl, None
+
+
+def bottom_reply_keyboard() -> ReplyKeyboardMarkup:
+    """Persistent bottom quick-navigation bar (birdAI style)."""
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton("📋 Watchlist"), KeyboardButton("🔔 Alerts")],
+            [KeyboardButton("📡 Live Status"), KeyboardButton("📜 Bot Logs")],
+            [KeyboardButton("⚡ Check All Live"), KeyboardButton("⚙️ Settings")],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
 
 
 def _is_admin(chat_id: int) -> bool:
@@ -268,8 +328,13 @@ def _get_fee_config(db):
     )
 
 
-def _plat_fees(db, platform: str) -> Tuple[int, int, int]:
-    if (platform or "ajio").lower() == "ajio":
+def _plat_fees(db, platform: str, url: str = "") -> Tuple[int, int, int]:
+    eff = (platform or "").strip().lower()
+    if url:
+        det = detect_platform(url)
+        if det and (not eff or eff == "ajio"):
+            eff = det
+    if (eff or "ajio") == "ajio":
         return _get_fee_config(db) if db is not None else (DEFAULT_DELIVERY_FEE, DEFAULT_FREE_DELIVERY_MIN, DEFAULT_PLATFORM_FEE)
     return 0, 0, 0
 
@@ -538,11 +603,19 @@ def main_menu_text(chat_id: int) -> str:
 
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:
+    aj_t, aj_id = _store_btn_label("ajio")
+    am_t, am_id = _store_btn_label("amazon")
+    fk_t, fk_id = _store_btn_label("flipkart")
+    my_t, my_id = _store_btn_label("myntra")
     return InlineKeyboardMarkup(
         [
-            [styled_btn("📋 Watchlist", callback_data="menu:list", style="primary"),
-             styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
+            [styled_btn(aj_t, callback_data="store:ajio", style="primary", icon_custom_emoji_id=aj_id),
+             styled_btn(am_t, callback_data="store:amazon", style="primary", icon_custom_emoji_id=am_id)],
+            [styled_btn(fk_t, callback_data="store:flipkart", style="primary", icon_custom_emoji_id=fk_id),
+             styled_btn(my_t, callback_data="store:myntra", style="primary", icon_custom_emoji_id=my_id)],
             [styled_btn("⚡ Check All Live", callback_data="menu:checknow", style="success")],
+            [styled_btn("📋 All Watchlist", callback_data="menu:list", style="primary"),
+             styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
             [styled_btn("📡 Live Status", callback_data="menu:status", style="primary"),
              styled_btn("📜 Bot Logs", callback_data="menu:logs", style="success")],
             [styled_btn("⏱️ Speed", callback_data="menu:speed", style="primary"),
@@ -603,7 +676,8 @@ def settings_menu_keyboard() -> InlineKeyboardMarkup:
             [styled_btn("🚀 API Keys & Credits", callback_data="cfg:api_menu", style="success")],
             [styled_btn("🌐 Proxy Pool", callback_data="cfg:px_menu", style="primary"),
              styled_btn("🍪 Ajio Cookies", callback_data="cfg:cookie_menu", style="primary")],
-            [styled_btn("⏱️ Check Speed", callback_data="menu:speed", style="primary")],
+            [styled_btn("⏱️ Check Speed", callback_data="menu:speed", style="primary"),
+             styled_btn("🎨 Store Logos", callback_data="cfg:logos", style="primary")],
             [styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ]
     )
@@ -1045,7 +1119,7 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         )
 
     # 2) IN-STOCK CARD WITH CLEAN 24-CHAR BOLD RECEIPT
-    d_cfg, free_min, p_cfg = _plat_fees(db, getattr(p, "platform", "ajio"))
+    d_cfg, free_min, p_cfg = _plat_fees(db, getattr(p, "platform", ""), getattr(p, "url", ""))
 
     bill = calculate_final_bill(
         p.current_price, coupons, d_cfg, free_min, p_cfg, selected_coupon=selected_coupon
@@ -1058,13 +1132,14 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         out_txt = ", ".join(oos[:8]) if oos else "None"
         size_line = f"<b>👟 In Stock: <code>{html.escape(in_txt)}</code>  ·  Out: {html.escape(out_txt)}</b>"
     else:
-        size_line = "<b>👟 Sizes: Check on Ajio</b>"
+        pm = get_platform_meta(getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio")
+        size_line = f"<b>👟 Sizes: Check on {pm['name']}</b>"
 
     deal_badge = "  🔥" if p.discount_pct >= 50 else ("  ✨" if p.discount_pct >= 30 else "")
     sep = "─" * 24
     sp_val = f"₹{bill['selling_price']:,}"
     rec_rows = [
-        "<b>🧾 AJIO ORDER BILL</b>",
+        f"<b>🧾 {get_platform_meta(getattr(p, 'platform', '') or detect_platform(getattr(p, 'url', '')) or 'ajio')['badge']} ORDER BILL</b>",
         f"<b><code>{sep}</code></b>",
         f"<b><code>{html.escape(_receipt_line('Selling Price', sp_val, 24))}</code></b>",
     ]
@@ -1113,7 +1188,7 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
 
 
 def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_code: str = "") -> InlineKeyboardMarkup:
-    pm = get_platform_meta(getattr(p, "platform", "ajio"))
+    pm = get_platform_meta(getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio")
     sizes = json.loads(p.sizes_json or "[]")
     colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
     is_oos = is_product_out_of_stock(sizes)
@@ -1129,7 +1204,7 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
             rows.append(col_row)
         rows.extend([
             [styled_btn("↻ Refresh Live", callback_data=f"refresh:{p.id}", style="primary"),
-             styled_btn(f"🛒 View on {pm['name']}", url=p.url, style="primary")],
+             styled_btn(f"View on {pm['name']}" if _logo_id(getattr(p, "platform", "ajio")) else f"🛒 View on {pm['name']}", url=p.url, style="primary", icon_custom_emoji_id=_logo_id(getattr(p, "platform", "ajio")))],
             [styled_btn("🗑️ Untrack", callback_data=f"untrack:{p.id}", style="danger"),
              styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ])
@@ -1141,7 +1216,7 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
         else styled_btn("🔔 Set Alert", callback_data=f"al_start:{p.id}", style="primary")
     )
     rows = [
-        [styled_btn(f"🛒 Buy on {pm['name']}", url=p.url, style="success")],
+        [styled_btn(f"Buy on {pm['name']}" if _logo_id(getattr(p, "platform", "ajio")) else f"🛒 Buy on {pm['name']}", url=p.url, style="success", icon_custom_emoji_id=_logo_id(getattr(p, "platform", "ajio")))],
     ]
     rows.append([styled_btn("🎟️ Change Coupon", callback_data=f"bill:{p.id}", style="primary")])
     rows.append([
@@ -1202,7 +1277,7 @@ def format_product_card_rich(p: Product, db=None, selected_coupon: str = "", act
     is_oos = is_product_out_of_stock(sizes)
     checked_ist = datetime.now(IST).strftime("%I:%M %p IST")
 
-    pm = get_platform_meta(getattr(p, "platform", "ajio"))
+    pm = get_platform_meta(getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio")
     col_tag = f"  ·  {html.escape(col_name)}" if col_name else ""
     extra_c = f" (+{len(colors) - 1} colours)" if len(colors) > 1 else ""
     header = f"<p><b>{pm['icon']} [{pm['badge']}] {html.escape(p.brand.upper())}{col_tag}{extra_c}</b></p><p><b>{html.escape(p.title[:78])}</b></p>"
@@ -1229,14 +1304,14 @@ def format_product_card_rich(p: Product, db=None, selected_coupon: str = "", act
             f"<p><b>🕒 Updated {checked_ist}</b></p>"
         )
 
-    d_cfg, free_min, p_cfg = _plat_fees(db, getattr(p, "platform", "ajio"))
+    d_cfg, free_min, p_cfg = _plat_fees(db, getattr(p, "platform", ""), getattr(p, "url", ""))
 
     bill = calculate_final_bill(
         p.current_price, coupons, d_cfg, free_min, p_cfg, selected_coupon=selected_coupon
     )
     in_stock = [s["size"] for s in sizes if s.get("in_stock")]
     oos = [s["size"] for s in sizes if not s.get("in_stock")]
-    in_txt = ", ".join(in_stock[:8]) if in_stock else "Check on Ajio"
+    in_txt = ", ".join(in_stock[:8]) if in_stock else f"Check on {pm['name']}"
     out_txt = ", ".join(oos[:8]) if oos else "None"
 
     deal_badge = " 🔥" if p.discount_pct >= 50 else (" ✨" if p.discount_pct >= 30 else "")
@@ -1455,18 +1530,21 @@ def _render_status_rich_bundle(chat_id: int) -> Tuple[str, str, InlineKeyboardMa
     return rich_html, fallback_html, kb
 
 
-async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon: str = "", delete_msg=None):
+async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon: str = "", delete_msg=None, keep_prev: bool = False):
     al = _get_user_alert(db, chat_id, p.id)
     fallback_html = format_product_card(p, db=db, selected_coupon=selected_coupon, active_alert=al)
     rich_html = format_product_card_rich(p, db=db, selected_coupon=selected_coupon, active_alert=al)
     _c_list = json.loads(p.coupons_json or "[]")
-    _d_c, _fm_c, _p_c = _get_fee_config(db)
+    _d_c, _fm_c, _p_c = _plat_fees(db, getattr(p, "platform", ""), getattr(p, "url", ""))
     _b_c = calculate_final_bill(p.current_price, _c_list, _d_c, _fm_c, _p_c, selected_coupon=selected_coupon)
     _best_code = _b_c.get("best_coupon_code", "") if _b_c.get("best_coupon_savings", 0) > 0 else ""
     kb = product_keyboard(p, active_alert=al, coupon_code=_best_code)
-    img = _upgrade_ajio_image_hd(p.image_url or "") if getattr(p, "platform", "ajio") == "ajio" else (p.image_url or "")
+    eff_plat = getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio"
+    pm = get_platform_meta(eff_plat)
+    img = _upgrade_ajio_image_hd(p.image_url or "") if eff_plat == "ajio" else (p.image_url or "")
     col_s = f" [{p.color}]" if getattr(p, "color", "") else ""
-    await _cleanup_ui_msgs(bot, chat_id)
+    if not keep_prev:
+        await _cleanup_ui_msgs(bot, chat_id)
     if delete_msg:
         try:
             await delete_msg.delete()
@@ -1477,13 +1555,14 @@ async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon:
             ph = await bot.send_photo(
                 chat_id=chat_id,
                 photo=img,
-                caption=f"<b>🛍️ {html.escape(p.brand.upper())}{html.escape(col_s)} — {html.escape(p.title[:80])}</b>",
+                caption=f"<b>{pm['icon']} {html.escape(p.brand.upper())}{html.escape(col_s)} — {html.escape(p.title[:80])}</b>",
                 parse_mode=ParseMode.HTML,
             )
-            _track_ui_msg(chat_id, ph.message_id)
+            if not keep_prev:
+                _track_ui_msg(chat_id, ph.message_id)
         except Exception as exc:
             logger.debug("send_photo skipped: %s", exc)
-    await _send_rich_html(bot, chat_id, rich_html, fallback_html, reply_markup=kb, clean_prev=False, track_ui=True)
+    await _send_rich_html(bot, chat_id, rich_html, fallback_html, reply_markup=kb, clean_prev=False, track_ui=not keep_prev)
 
 
 
@@ -1905,8 +1984,70 @@ def _render_single_alert_manager(a: Alert) -> Tuple[str, InlineKeyboardMarkup]:
 
 # ==================== COMMANDS ====================
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    rich_h, fb_h, kb = main_menu_rich_bundle(update.effective_chat.id)
-    await _send_rich_html(context.bot, update.effective_chat.id, rich_h, fb_h, reply_markup=kb)
+    chat_id = update.effective_chat.id
+    try:
+        m_bar = await update.message.reply_text("<b>⚡ ShopPulse Pro Ready</b>", parse_mode=ParseMode.HTML, reply_markup=bottom_reply_keyboard())
+        _track_ui_msg(chat_id, m_bar.message_id)
+    except Exception:
+        pass
+    rich_h, fb_h, kb = main_menu_rich_bundle(chat_id)
+    await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb, clean_prev=False)
+
+
+async def cmd_setlogo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /setlogo ajio <custom_emoji>  (or /setlogo amazon <emoji>, flipkart, myntra, or /setlogo clear)"""
+    chat_id = update.effective_chat.id
+    if not _is_admin(chat_id):
+        await update.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+        return
+    args = context.args or []
+    if not args:
+        await update.message.reply_text(
+            "<b>🎨 SET STORE LOGO (Telegram Custom Emoji)</b>\n"
+            "<blockquote><b>"
+            "Send: <code>/setlogo ajio &lt;custom_emoji&gt;</code>\n"
+            "Stores: <code>ajio</code> · <code>amazon</code> · <code>flipkart</code> · <code>myntra</code>\n"
+            "Clear all: <code>/setlogo clear</code>\n\n"
+            "Note: Bot owner needs Telegram Premium for custom logos to render on buttons."
+            "</b></blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    plat = args[0].lower().strip()
+    db = SessionLocal()
+    try:
+        if plat == "clear":
+            set_setting(db, "store_logo_emoji_ids", "{}")
+            await update.message.reply_text("<b>🧹 All custom store logos cleared.</b>", parse_mode=ParseMode.HTML)
+            return
+        if plat not in ("ajio", "amazon", "flipkart", "myntra"):
+            await update.message.reply_text("<b>❌ Valid stores: <code>ajio</code>, <code>amazon</code>, <code>flipkart</code>, <code>myntra</code></b>", parse_mode=ParseMode.HTML)
+            return
+        emoji_id = ""
+        for ent in (update.message.entities or []):
+            if getattr(ent, "type", "") == "custom_emoji" and getattr(ent, "custom_emoji_id", ""):
+                emoji_id = str(ent.custom_emoji_id)
+                break
+        if not emoji_id and len(args) >= 2 and args[1].isdigit():
+            emoji_id = args[1]
+        if not emoji_id:
+            await update.message.reply_text(
+                f"<b>❌ No custom emoji found. Send a Telegram custom emoji after <code>/setlogo {plat}</code> (or paste its numeric custom_emoji_id).</b>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        _save_store_logo(db, plat, emoji_id)
+    finally:
+        db.close()
+    pm = get_platform_meta(plat)
+    await update.message.reply_text(
+        f"<b>✅ {pm['name']} custom logo saved! (ID: <code>{emoji_id}</code>)</b>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([
+            [styled_btn(pm["name"], callback_data=f"store:{plat}", style="success", icon_custom_emoji_id=emoji_id)],
+            [styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
+        ]),
+    )
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2254,6 +2395,30 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     text = (update.message.text or update.message.caption or "").strip()
 
+    # Handle persistent bottom quick-nav bar taps
+    if text == "📋 Watchlist":
+        await _send_watchlist(chat_id, update.message.reply_text, bot=context.bot)
+        return
+    if text == "🔔 Alerts":
+        await _send_alerts(chat_id, update.message.reply_text, bot=context.bot)
+        return
+    if text == "📡 Live Status":
+        rich_h, fb_h, kb = _render_status_rich_bundle(chat_id)
+        await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
+        return
+    if text == "📜 Bot Logs":
+        rich_h, fb_h, kb = _render_logs_rich_bundle("all", 0)
+        await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
+        return
+    if text == "⚙️ Settings":
+        if _is_admin(chat_id):
+            rich_h, fb_h, kb = settings_menu_rich_bundle()
+            await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
+        return
+    if text == "⚡ Check All Live":
+        await cmd_checknow(update, context)
+        return
+
     # 1) Pending Input Modes
     if chat_id in PENDING_INPUT:
         state_obj = PENDING_INPUT.pop(chat_id)
@@ -2434,7 +2599,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if len(urls) == 1 and success:
             p = success[0]
             sel = SELECTED_COUPON.get((chat_id, p.id), "")
-            await _send_product_card(context.bot, chat_id, p, db, selected_coupon=sel, delete_msg=status_msg)
+            await _send_product_card(context.bot, chat_id, p, db, selected_coupon=sel, delete_msg=status_msg, keep_prev=True)
             return
 
         lines = [f"<b>✅ Track Complete ({len(success)}/{len(urls)} added):</b>\n"]
@@ -2458,7 +2623,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
     coupons = json.loads(p.coupons_json or "[]")
-    d_cfg, free_min_cfg, p_cfg = _get_fee_config(db)
+    d_cfg, free_min_cfg, p_cfg = _plat_fees(db, getattr(p, "platform", ""), getattr(p, "url", ""))
     bill = calculate_final_bill(
         p.current_price, coupons, d_cfg, free_min_cfg, p_cfg, selected_coupon=selected_coupon
     )
@@ -2670,6 +2835,28 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 clear_cookies()
                 text, kb = _render_cookie_manager()
                 await _edit_card(q.message, "<b>🧹 All Cookies removed!</b>\n\n" + text, kb)
+            elif sub == "logos":
+                logos = _get_store_logos(db)
+                t_rows = ["<tr><th><b>Store</b></th><th><b>Logo Status</b></th></tr>"]
+                for st_key in ("ajio", "amazon", "flipkart", "myntra"):
+                    pm = get_platform_meta(st_key)
+                    eid = logos.get(st_key, "")
+                    st_val = f"🟢 Custom ({eid[:10]}…)" if eid else f"⚪ Default ({pm['icon']})"
+                    t_rows.append(f"<tr><td><b>{pm['name']}</b></td><td><b>{st_val}</b></td></tr>")
+                rich_l = (
+                    "<p><b>🎨 STORE LOGO MANAGER</b></p>"
+                    f"<table>{''.join(t_rows)}</table>"
+                    "<p><b>Send <code>/setlogo ajio &lt;custom_emoji&gt;</code> in chat to set real brand logos on buttons (requires Telegram Premium on bot owner account).</b></p>"
+                )
+                fb_l = (
+                    "<b>🎨 STORE LOGO MANAGER</b>\n"
+                    "<b>Send <code>/setlogo ajio &lt;custom_emoji&gt;</code> (or amazon / flipkart / myntra) to set real brand logos on buttons.</b>"
+                )
+                l_kb = InlineKeyboardMarkup([
+                    [styled_btn("← Settings", callback_data="menu:settings", style="primary"),
+                     styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
+                ])
+                await _navigate_rich(context.bot, chat_id, q.message, rich_l, fb_l, l_kb)
             elif sub == "fees":
                 PENDING_INPUT[chat_id] = {"mode": "fees"}
                 await q.message.reply_text(
@@ -2759,6 +2946,42 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 set_setting(db, "check_interval_minutes", str(mins))
                 await _edit_card(q.message, f"<b>✅ Default Check Speed Updated: Every {mins} min!</b>", speed_keyboard(mins))
 
+        elif action == "store":
+            plat = (parts[1] if len(parts) > 1 else "ajio").lower()
+            pm = get_platform_meta(plat)
+            watches = db.query(UserWatch).filter(UserWatch.chat_id == chat_id).all()
+            matched = [w.product for w in watches if w.product and (getattr(w.product, "platform", "ajio") or "ajio").lower() == plat]
+            if not matched:
+                rich_e = (
+                    f"<p><b>{pm['icon']} {pm['name'].upper()} WATCHLIST · 0 ITEMS</b></p>"
+                    f"<p><b>No {pm['name']} products tracked yet. Paste any {pm['name']} link in chat to track live!</b></p>"
+                )
+                fb_e = f"<b>{pm['icon']} {pm['name'].upper()} WATCHLIST</b>\n<b>No {pm['name']} products tracked yet. Paste any {pm['name']} link in chat!</b>"
+                kb_e = InlineKeyboardMarkup([[styled_btn("🏠 Home", callback_data="menu:home", style="primary")]])
+                await _navigate_rich(context.bot, chat_id, q.message, rich_e, fb_e, kb_e)
+            else:
+                t_rows = ["<tr><th><b>#</b></th><th><b>Product</b></th><th><b>Final</b></th><th><b>Alert</b></th></tr>"]
+                btns = []
+                fb_lines = [f"<b>{pm['icon']} {pm['name'].upper()} WATCHLIST ({len(matched)})</b>\n"]
+                eid = _logo_id(plat, db=db)
+                for idx, prod in enumerate(matched[:12], 1):
+                    szs = json.loads(prod.sizes_json or "[]")
+                    al = _get_user_alert(db, chat_id, prod.id)
+                    al_c = f"🟢 {al.check_interval_min or 5}m" if al else "⚪ Off"
+                    col_s = f" [{prod.color}]" if getattr(prod, "color", "") else ""
+                    if is_product_out_of_stock(szs):
+                        p_c = "🟠 Out of Stock"
+                        bl = f"{idx}. {prod.brand}{col_s} · Out of Stock"
+                    else:
+                        p_c = f"🟢 ₹{prod.final_payable:,}"
+                        bl = f"{idx}. {prod.brand}{col_s} · ₹{prod.final_payable:,}"
+                    t_rows.append(f"<tr><td><b>{idx}</b></td><td><b>{html.escape(prod.brand + col_s)}</b></td><td><b>{p_c}</b></td><td><b>{al_c}</b></td></tr>")
+                    fb_lines.append(f"<b>{idx}. {html.escape(prod.brand + col_s)} — {p_c}</b>")
+                    btns.append([styled_btn(bl, callback_data=f"open:{prod.id}", style="primary", icon_custom_emoji_id=eid)])
+                btns.append([styled_btn("📋 All Stores", callback_data="menu:list", style="primary"), styled_btn("🏠 Home", callback_data="menu:home", style="primary")])
+                rich_s = f"<p><b>{pm['icon']} {pm['name'].upper()} WATCHLIST · {len(matched)} ITEM(S)</b></p><table>{''.join(t_rows)}</table>"
+                await _navigate_rich(context.bot, chat_id, q.message, rich_s, "\n".join(fb_lines), InlineKeyboardMarkup(btns))
+
         elif action == "open":
             p = db.query(Product).filter(Product.id == int(parts[1])).first()
             if p:
@@ -2771,7 +2994,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             p = db.query(Product).filter(Product.id == int(parts[1])).first()
             if p:
                 _rf_frames = [
-                    "<b>↻ ▰▱▱▱▱ Refreshing live from Ajio...</b>",
+                    f"<b>↻ ▰▱▱▱▱ Refreshing live from {get_platform_meta(getattr(p, 'platform', '') or detect_platform(p.url) or 'ajio')['name']}...</b>",
                     "<b>↻ ▰▰▰▱▱ Checking latest price &amp; stock...</b>",
                     "<b>↻ ▰▰▰▰▱ Updating Order Bill...</b>",
                 ]
@@ -2779,7 +3002,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 sel = SELECTED_COUPON.get((chat_id, p.id), "")
                 al = _get_user_alert(db, chat_id, p.id)
                 _rc = json.loads(p.coupons_json or "[]")
-                _rd, _rfm, _rp = _get_fee_config(db)
+                _rd, _rfm, _rp = _plat_fees(db, getattr(p, "platform", ""), getattr(p, "url", ""))
                 _rb = calculate_final_bill(p.current_price, _rc, _rd, _rfm, _rp, selected_coupon=sel)
                 _rcode = _rb.get("best_coupon_code", "") if _rb.get("best_coupon_savings", 0) > 0 else ""
                 await _edit_rich_html(q.message, format_product_card_rich(p, db=db, selected_coupon=sel, active_alert=al), format_product_card(p, db=db, selected_coupon=sel, active_alert=al), product_keyboard(p, active_alert=al, coupon_code=_rcode))
@@ -2829,7 +3052,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
                     try:
                         new_p = await upsert_and_scrape_product(db, c_url, chat_id=chat_id, trigger="COLOR_SWITCH")
-                        await _send_product_card(context.bot, chat_id, new_p, db, delete_msg=wait)
+                        await _send_product_card(context.bot, chat_id, new_p, db, delete_msg=wait, keep_prev=True)
                     except Exception as exc:
                         await _edit_card(wait, f"<b>❌ {html.escape(c_name)} scrape error: {html.escape(str(exc)[:180])}</b>")
 
@@ -3197,7 +3420,7 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                     rich_msg = f"<p>{reason}</p>" + format_product_card_rich(prod, db=ldb, active_alert=al)
                     try:
                         _ac = json.loads(prod.coupons_json or "[]")
-                        _ad, _afm, _ap = _get_fee_config(ldb)
+                        _ad, _afm, _ap = _plat_fees(ldb, getattr(prod, "platform", ""), getattr(prod, "url", ""))
                         _ab = calculate_final_bill(prod.current_price, _ac, _ad, _afm, _ap)
                         _acode = _ab.get("best_coupon_code", "") if _ab.get("best_coupon_savings", 0) > 0 else ""
                         await _send_rich_html(context.bot, al.chat_id, rich_msg, fb_msg, reply_markup=alert_notification_keyboard(prod, al, coupon_code=_acode), clean_prev=False, track_ui=False)
@@ -3298,6 +3521,7 @@ def main():
     app.add_handler(CommandHandler("setkey", cmd_setkey))
     app.add_handler(CommandHandler("credits", cmd_credits))
     app.add_handler(CommandHandler("proxies", cmd_proxies))
+    app.add_handler(CommandHandler("setlogo", cmd_setlogo))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("list", cmd_list))
     app.add_handler(CommandHandler("alerts", cmd_alerts))
