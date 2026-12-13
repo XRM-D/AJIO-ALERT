@@ -490,13 +490,45 @@ def _is_blocked_html(platform: str, text: str) -> bool:
     return False
 
 
+def _safe_estimate_sapi_credits(params: Dict[str, Any], resp_headers: Optional[Any] = None, endpoint: str = "") -> int:
+    """Backward-compatible credit estimator: reads sa-credit-cost header directly and never raises TypeError."""
+    if resp_headers is not None:
+        try:
+            for hk in ("sa-credit-cost", "x-scraperapi-credits-used", "x-credit-cost", "x-api-credits-used"):
+                hv = resp_headers.get(hk) if hasattr(resp_headers, "get") else None
+                if hv is not None and str(hv).strip().isdigit():
+                    c = int(str(hv).strip())
+                    if c > 0:
+                        return c
+        except Exception:
+            pass
+    try:
+        return int(_estimate_sapi_credits(params, resp_headers=resp_headers, endpoint=endpoint) or 1)
+    except TypeError:
+        try:
+            return int(_estimate_sapi_credits(params) or 1)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    is_prem = str((params or {}).get("premium") or "").lower() == "true"
+    is_rend = str((params or {}).get("render") or "").lower() == "true"
+    if is_prem and is_rend:
+        return 25
+    if is_prem:
+        return 10
+    if is_rend:
+        return 5
+    return 1
+
+
 async def _record_sapi_credits(key: str, before_info: Dict[str, Any], params: Dict[str, Any], min_cost: int = 0, resp_headers: Optional[Any] = None, endpoint: str = "") -> Tuple[int, str]:
     masked = mask_api_key(key)
     before_rem = before_info["remaining"] if before_info.get("ok") else _KEY_LAST_REMAINING.get(key)
     after_info = await check_scraperapi_key_detail(key)
     after_rem = after_info["remaining"] if after_info.get("ok") else None
     lim = after_info.get("limit") or before_info.get("limit") or 5000
-    est_cost = max(int(min_cost or 0), _estimate_sapi_credits(params, resp_headers=resp_headers, endpoint=endpoint))
+    est_cost = max(int(min_cost or 0), _safe_estimate_sapi_credits(params, resp_headers=resp_headers, endpoint=endpoint))
     if before_rem is not None and after_rem is not None:
         api_delta = max(0, before_rem - after_rem)
         cr_used = max(api_delta, est_cost)
@@ -613,13 +645,13 @@ async def _fetch_html_multi(
         modes: List[Tuple[str, Dict[str, str], float]] = [
             ("sapi_desktop", {"device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 18.0),
             ("sapi_premium", {"premium": "true", "device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 28.0),
-            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 42.0),
+            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 50.0),
         ]
     elif platform == "myntra":
         modes = [
             ("sapi_desktop", {"device_type": "desktop", "follow_redirect": "true"}, 18.0),
             ("sapi_premium", {"premium": "true", "device_type": "desktop", "follow_redirect": "true"}, 28.0),
-            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 42.0),
+            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 50.0),
         ]
     else:
         modes = [
@@ -641,7 +673,7 @@ async def _fetch_html_multi(
                 body = resp.text or ""
                 sa_final = resp.headers.get("sa-final-url") or resp.headers.get("x-final-url") or ""
                 if resp.status_code == 200:
-                    _real_step = max(step_cost, _estimate_sapi_credits(params, resp.headers))
+                    _real_step = max(step_cost, _safe_estimate_sapi_credits(params, resp_headers=resp.headers))
                     total_billed_cr += _real_step
 
                 # If target_url was still a short link and body/header revealed the real PDP URL, normalize & re-fetch!
@@ -2426,14 +2458,17 @@ async def fetch_any_product(
     elif platform == "myntra":
         parsed = parse_myntra_html(html_text, eff_url, source=source, credits_used=cr_used, credit_note=cr_note)
         if parsed and parsed.get("current_price", 0) > 0:
-            _m_sid = str(parsed.get("sku") or "").replace("myn_", "")
-            parsed["coupons"] = await verify_myntra_cart_coupons(
-                _m_sid,
-                int(parsed["current_price"]),
-                parsed.get("coupons") or [],
-                proxies=proxies,
-                scraperapi_keys=scraperapi_keys,
-            )
+            try:
+                _m_sid = str(parsed.get("sku") or "").replace("myn_", "")
+                parsed["coupons"] = await verify_myntra_cart_coupons(
+                    _m_sid,
+                    int(parsed["current_price"]),
+                    parsed.get("coupons") or [],
+                    proxies=proxies,
+                    scraperapi_keys=scraperapi_keys,
+                )
+            except Exception as _mc_exc:
+                logger.debug("Myntra coupon verify skipped: %s", _mc_exc)
     else:
         parsed = None
 

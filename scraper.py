@@ -25,7 +25,15 @@ LAST_RAW_DEBUG: Dict[str, Any] = {}
 _KEY_LAST_REMAINING: Dict[str, int] = {}  # Tracks real ScraperAPI credit delta (0-cost /account)
 
 
-def _estimate_sapi_credits(params: Dict[str, Any]) -> int:
+def _estimate_sapi_credits(params: Dict[str, Any], resp_headers: Optional[Any] = None, endpoint: str = "") -> int:
+    # 1. Trust ScraperAPI's exact sa-credit-cost header if present
+    if resp_headers is not None:
+        for hk in ("sa-credit-cost", "x-credit-cost", "x-scraperapi-credits"):
+            hv = resp_headers.get(hk)
+            if hv and str(hv).strip().isdigit() and int(str(hv).strip()) > 0:
+                return int(str(hv).strip())
+    if "structured" in (endpoint or "").lower():
+        return 5
     is_prem = str(params.get("premium", "")).lower() == "true"
     is_rend = str(params.get("render", "")).lower() == "true"
     if is_prem and is_rend:
@@ -33,6 +41,9 @@ def _estimate_sapi_credits(params: Dict[str, Any]) -> int:
     if is_prem:
         return 10
     if is_rend:
+        return 5
+    u_low = str(params.get("url") or "").lower()
+    if any(d in u_low for d in ("amazon.in", "flipkart.com", "myntra.com")):
         return 5
     return 1
 _KEY_RR_IDX = 0
@@ -1169,7 +1180,7 @@ async def _fetch_via_scraperapi(
             if resp.status_code != 200:
                 last_err = f"{label}: HTTP {resp.status_code}"
                 continue
-            credits_spent += _estimate_sapi_credits(params)
+            credits_spent += _estimate_sapi_credits(params, resp.headers)
 
             text = resp.text or ""
             if "access denied" in text[:1000].lower() or "errors.edgesuite.net" in text[:1000].lower():
@@ -1502,7 +1513,7 @@ async def fetch_ajio_product(
                     if before_rem is not None and before_rem >= after_rem:
                         delta = before_rem - after_rem
                         if delta > 0:
-                            res["credits_used"] = delta
+                            res["credits_used"] = max(int(res.get("credits_used") or 0), delta)
                     _KEY_LAST_REMAINING[raw_k] = after_rem
             except Exception:
                 pass
@@ -1955,7 +1966,7 @@ async def search_ajio_products(
                 if r.status_code != 200:
                     errors.append(f"{label}: HTTP {r.status_code}")
                     continue
-                credits_spent += _estimate_sapi_credits(params)
+                credits_spent += _estimate_sapi_credits(params, resp.headers)
                 if "access denied" in (r.text or "")[:800].lower():
                     errors.append(f"{label}: Akamai")
                     continue
