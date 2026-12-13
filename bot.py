@@ -40,6 +40,7 @@ from database import (
     init_db,
     set_setting,
 )
+from multi_scraper import detect_platform, extract_all_supported_urls, fetch_any_product, get_platform_meta
 from scraper import (
     DEFAULT_DELIVERY_FEE,
     DEFAULT_FREE_DELIVERY_MIN,
@@ -267,6 +268,12 @@ def _get_fee_config(db):
     )
 
 
+def _plat_fees(db, platform: str) -> Tuple[int, int, int]:
+    if (platform or "ajio").lower() == "ajio":
+        return _get_fee_config(db) if db is not None else (DEFAULT_DELIVERY_FEE, DEFAULT_FREE_DELIVERY_MIN, DEFAULT_PLATFORM_FEE)
+    return 0, 0, 0
+
+
 def _get_interval_minutes(db) -> int:
     return max(1, get_setting_int(db, "check_interval_minutes", DEFAULT_CHECK_INTERVAL_MINUTES))
 
@@ -325,7 +332,7 @@ def start_monitor_ticker(app: Application) -> None:
 async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None, trigger: str = "TRACK") -> Product:
     sapi_keys = _get_scraperapi_keys(db)
     try:
-        scraped = await fetch_ajio_product(url, scraperapi_keys=sapi_keys, proxies=_get_proxies(db))
+        scraped = await fetch_any_product(url, scraperapi_keys=sapi_keys, proxies=_get_proxies(db))
     except Exception as exc:
         add_activity_log(
             db,
@@ -341,7 +348,8 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
     sku = scraped.get("sku") or extract_ajio_sku(final_url)
     now = datetime.now(timezone.utc)
 
-    delivery_cfg, free_min_cfg, platform_cfg = _get_fee_config(db)
+    plat = (scraped.get("platform") or detect_platform(final_url) or "ajio").lower()
+    delivery_cfg, free_min_cfg, platform_cfg = _plat_fees(db, plat)
     eff_deliv = scraped["scraped_delivery_fee"] if scraped.get("scraped_delivery_fee") is not None else delivery_cfg
     eff_plat = scraped["scraped_platform_fee"] if scraped.get("scraped_platform_fee") is not None else platform_cfg
     price = scraped["current_price"]
@@ -361,6 +369,7 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
     if not prod:
         prod = Product(
             sku=sku,
+            platform=plat,
             url=final_url,
             brand=scraped.get("brand", "Ajio"),
             title=scraped.get("title", f"Ajio {sku}"),
@@ -400,6 +409,7 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
     high_p = max(prices)
 
     prod.url = final_url
+    prod.platform = plat
     prod.brand = scraped.get("brand") or prod.brand
     prod.title = scraped.get("title") or prod.title
     prod.image_url = scraped.get("image_url") or prod.image_url
@@ -496,7 +506,7 @@ def main_menu_rich_bundle(chat_id: int) -> Tuple[str, str, InlineKeyboardMarkup]
     eng_state = "🟢 Engine Active" if (sapi_keys or px_list) else "🟡 Setup Needed"
 
     rich = (
-        f"<p><b>⚡ AJIOPULSE PRO  ·  LIVE TRACKER</b></p>"
+        f"<p><b>⚡ SHOPPULSE PRO  ·  ALL-PLATFORM TRACKER</b></p>"
         f"<p><b>{eng_state}  ·  Last Scrape: {html.escape(last_scrape_str)}</b></p>"
         f"<table>"
         f"<tr><th><b>Overview</b></th><th><b>Value</b></th></tr>"
@@ -506,18 +516,18 @@ def main_menu_rich_bundle(chat_id: int) -> Tuple[str, str, InlineKeyboardMarkup]
         f"<tr><td><b>Ajio Cookies</b></td><td><b>{ck_badge}</b></td></tr>"
         f"<tr><td><b>Auto-Check Speed</b></td><td><b>Every {interval} min</b></td></tr>"
         f"</table>"
-        f"<p><b>👇 Paste any Ajio link in chat to track live (up to 25 links).</b></p>"
+        f"<p><b>🛍️ Ajio · 📦 Amazon · 🛒 Flipkart · 👗 Myntra — Paste any link (up to 25).</b></p>"
     )
 
     fb = (
-        "<b>⚡ AJIOPULSE PRO  ·  LIVE TRACKER</b>\n"
+        "<b>⚡ SHOPPULSE PRO  ·  ALL-PLATFORM TRACKER</b>\n"
         f"<b>{eng_state}  ·  Last Scrape: {html.escape(last_scrape_str)}</b>\n"
         f"<blockquote><b>"
         f"Tracked: {watch_count}   |   Alerts: {alert_count}\n"
         f"API Keys: {sapi_badge}   |   Proxies: {px_badge}\n"
         f"Cookies: {ck_badge}   |   Speed: Every {interval}m\n"
         f"</b></blockquote>\n"
-        "<b>Paste any Ajio link in chat to track live (up to 25 links).</b>"
+        "<b>🛍️ Ajio · 📦 Amazon · 🛒 Flipkart · 👗 Myntra — Paste any link (up to 25).</b>"
     )
     return rich, fb, main_menu_keyboard()
 
@@ -1035,10 +1045,7 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         )
 
     # 2) IN-STOCK CARD WITH CLEAN 24-CHAR BOLD RECEIPT
-    if db is not None:
-        d_cfg, free_min, p_cfg = _get_fee_config(db)
-    else:
-        d_cfg, free_min, p_cfg = DEFAULT_DELIVERY_FEE, DEFAULT_FREE_DELIVERY_MIN, DEFAULT_PLATFORM_FEE
+    d_cfg, free_min, p_cfg = _plat_fees(db, getattr(p, "platform", "ajio"))
 
     bill = calculate_final_bill(
         p.current_price, coupons, d_cfg, free_min, p_cfg, selected_coupon=selected_coupon
@@ -1106,6 +1113,7 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
 
 
 def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_code: str = "") -> InlineKeyboardMarkup:
+    pm = get_platform_meta(getattr(p, "platform", "ajio"))
     sizes = json.loads(p.sizes_json or "[]")
     colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
     is_oos = is_product_out_of_stock(sizes)
@@ -1121,7 +1129,7 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
             rows.append(col_row)
         rows.extend([
             [styled_btn("↻ Refresh Live", callback_data=f"refresh:{p.id}", style="primary"),
-             styled_btn("🛒 View on Ajio", url=p.url, style="primary")],
+             styled_btn(f"🛒 View on {pm['name']}", url=p.url, style="primary")],
             [styled_btn("🗑️ Untrack", callback_data=f"untrack:{p.id}", style="danger"),
              styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ])
@@ -1133,7 +1141,7 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
         else styled_btn("🔔 Set Alert", callback_data=f"al_start:{p.id}", style="primary")
     )
     rows = [
-        [styled_btn("🛒 Buy on Ajio", url=p.url, style="success")],
+        [styled_btn(f"🛒 Buy on {pm['name']}", url=p.url, style="success")],
     ]
     rows.append([styled_btn("🎟️ Change Coupon", callback_data=f"bill:{p.id}", style="primary")])
     rows.append([
@@ -1194,9 +1202,10 @@ def format_product_card_rich(p: Product, db=None, selected_coupon: str = "", act
     is_oos = is_product_out_of_stock(sizes)
     checked_ist = datetime.now(IST).strftime("%I:%M %p IST")
 
+    pm = get_platform_meta(getattr(p, "platform", "ajio"))
     col_tag = f"  ·  {html.escape(col_name)}" if col_name else ""
     extra_c = f" (+{len(colors) - 1} colours)" if len(colors) > 1 else ""
-    header = f"<p><b>{html.escape(p.brand.upper())}{col_tag}{extra_c}</b></p><p><b>{html.escape(p.title[:78])}</b></p>"
+    header = f"<p><b>{pm['icon']} [{pm['badge']}] {html.escape(p.brand.upper())}{col_tag}{extra_c}</b></p><p><b>{html.escape(p.title[:78])}</b></p>"
 
     if is_oos:
         out_txt = ", ".join(s["size"] for s in sizes[:10]) or "All Sizes"
@@ -1220,10 +1229,7 @@ def format_product_card_rich(p: Product, db=None, selected_coupon: str = "", act
             f"<p><b>🕒 Updated {checked_ist}</b></p>"
         )
 
-    if db is not None:
-        d_cfg, free_min, p_cfg = _get_fee_config(db)
-    else:
-        d_cfg, free_min, p_cfg = DEFAULT_DELIVERY_FEE, DEFAULT_FREE_DELIVERY_MIN, DEFAULT_PLATFORM_FEE
+    d_cfg, free_min, p_cfg = _plat_fees(db, getattr(p, "platform", "ajio"))
 
     bill = calculate_final_bill(
         p.current_price, coupons, d_cfg, free_min, p_cfg, selected_coupon=selected_coupon
@@ -1239,7 +1245,7 @@ def format_product_card_rich(p: Product, db=None, selected_coupon: str = "", act
     deliv_val = "FREE" if bill["delivery_fee"] == 0 else f"₹{bill['delivery_fee']}"
 
     bill_rows = [
-        f"<tr><th><b>Ajio Checkout Bill</b></th><th><b>Amount</b></th></tr>",
+        f"<tr><th><b>{pm['name']} Checkout Bill</b></th><th><b>Amount</b></th></tr>",
         f"<tr><td><b>Selling Price</b></td><td><b>₹{bill['selling_price']:,}</b></td></tr>",
         f"<tr><td><b>{html.escape(cpn_lbl)}</b></td><td><b>{cpn_val}</b></td></tr>",
         f"<tr><td><b>Delivery Fee</b></td><td><b>{deliv_val}</b></td></tr>",
@@ -1426,7 +1432,7 @@ def _render_status_rich_bundle(chat_id: int) -> Tuple[str, str, InlineKeyboardMa
             al_s = f"🔔 {al.check_interval_min or 5}m" if al else "⏸️ Off"
             t_rows.append(
                 f"<tr>"
-                f"<td><b>{html.escape((p.brand + col_s)[:26])}</b></td>"
+                f"<td><b>{get_platform_meta(getattr(p, 'platform', 'ajio'))['icon']} {html.escape((p.brand + col_s)[:24])}</b></td>"
                 f"<td><b>{st}</b></td>"
                 f"<td><b>{al_s}</b></td>"
                 f"<td><b>{_time_ago(p.last_checked_at)}</b></td>"
@@ -1458,7 +1464,7 @@ async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon:
     _b_c = calculate_final_bill(p.current_price, _c_list, _d_c, _fm_c, _p_c, selected_coupon=selected_coupon)
     _best_code = _b_c.get("best_coupon_code", "") if _b_c.get("best_coupon_savings", 0) > 0 else ""
     kb = product_keyboard(p, active_alert=al, coupon_code=_best_code)
-    img = _upgrade_ajio_image_hd(p.image_url or "")
+    img = _upgrade_ajio_image_hd(p.image_url or "") if getattr(p, "platform", "ajio") == "ajio" else (p.image_url or "")
     col_s = f" [{p.color}]" if getattr(p, "color", "") else ""
     await _cleanup_ui_msgs(bot, chat_id)
     if delete_msg:
@@ -1724,7 +1730,7 @@ async def _prompt_alert_price_step(reply_fn, chat_id: int, p: Product, edit_aid:
             [styled_btn("⚡ Any Price (On Stock)", callback_data=f"{prefix}:0", style="success")],
             [styled_btn(f"📉 -10% (₹{p10:,})", callback_data=f"{prefix}:{p10}", style="primary"),
              styled_btn(f"📉 -20% (₹{p20:,})", callback_data=f"{prefix}:{p20}", style="primary")],
-            [styled_btn("🛒 Open on Ajio", url=p.url, style="primary"),
+            [styled_btn(f"🛒 Open on {get_platform_meta(getattr(p, 'platform', 'ajio'))['name']}", url=p.url, style="primary"),
              styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")],
         ]
     )
@@ -1772,7 +1778,7 @@ async def _prompt_alert_size_step(reply_fn, p: Product, target_price: int, edit_
         )
     for i in range(0, len(sz_btns), 3):
         rows.append(sz_btns[i : i + 3])
-    rows.append([styled_btn("🛒 Open on Ajio", url=p.url, style="primary"), styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")])
+    rows.append([styled_btn(f"🛒 Open on {get_platform_meta(getattr(p, 'platform', 'ajio'))['name']}", url=p.url, style="primary"), styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")])
     kb = InlineKeyboardMarkup(rows)
 
     hdr = "EDIT TARGET SIZE" if edit_aid else "ALERT SETUP  ·  STEP 2/3"
@@ -1814,7 +1820,7 @@ async def _prompt_alert_time_step(reply_fn, chat_id: int, p: Product, target_pri
              styled_btn("⏱️ 15 min", callback_data=f"{prefix}:15", style="primary")],
             [styled_btn("🕐 30 min", callback_data=f"{prefix}:30", style="primary"),
              styled_btn("🕐 60 min", callback_data=f"{prefix}:60", style="primary")],
-            [styled_btn("🛒 Open on Ajio", url=p.url, style="primary"),
+            [styled_btn(f"🛒 Open on {get_platform_meta(getattr(p, 'platform', 'ajio'))['name']}", url=p.url, style="primary"),
              styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")],
         ]
     )
@@ -1842,7 +1848,7 @@ async def _prompt_alert_time_step(reply_fn, chat_id: int, p: Product, target_pri
 
 def alert_notification_keyboard(p: Product, al: Alert, coupon_code: str = "") -> InlineKeyboardMarkup:
     rows = [
-        [styled_btn("🛒 Buy on Ajio Now", url=p.url, style="success")],
+        [styled_btn(f"🛒 Buy on {get_platform_meta(getattr(p, 'platform', 'ajio'))['name']} Now", url=p.url, style="success")],
     ]
     rows.extend([
         [styled_btn("⏸ Pause Alert", callback_data=f"al_pause:{al.id}", style="danger"),
@@ -1882,7 +1888,7 @@ def _render_single_alert_manager_bundle(a: Alert) -> Tuple[str, str, InlineKeybo
             [styled_btn("💰 Edit Price", callback_data=f"al_mg_p:{a.id}", style="primary"),
              styled_btn("👟 Edit Size", callback_data=f"al_mg_s:{a.id}", style="primary")],
             [styled_btn("⏱️ Edit Interval", callback_data=f"al_mg_t:{a.id}", style="primary")]
-            + ([styled_btn("🛒 Open on Ajio", url=p.url, style="success")] if (p and p.url) else []),
+            + ([styled_btn(f"🛒 Open on {get_platform_meta(getattr(p, 'platform', 'ajio'))['name']}", url=p.url, style="success")] if (p and p.url) else []),
             [styled_btn("⏸ Pause" if a.is_active else "▶ Resume", callback_data=f"al_tog:{a.id}", style="danger" if a.is_active else "success"),
              styled_btn("🗑️ Delete", callback_data=f"del_al:{a.id}", style="danger")],
             [styled_btn("← Alerts", callback_data="menu:alerts", style="primary"),
@@ -2049,7 +2055,7 @@ async def _send_watchlist(chat_id: int, reply_fn, bot=None):
                 btn_lbl = f"{idx}. {p.brand}{col_s} · ₹{p.final_payable:,}"
             lines.append(f"<b>{idx}. {html.escape(p.brand)}{html.escape(col_s)} — {html.escape(short_t)}\n   {st}</b>")
             t_rows.append(
-                f"<tr><td><b>{idx}</b></td><td><b>{html.escape(p.brand + col_s)}</b></td><td><b>{p_cell}</b></td><td><b>{al_cell}</b></td></tr>"
+                f"<tr><td><b>{idx}</b></td><td><b>{get_platform_meta(getattr(p, 'platform', 'ajio'))['icon']} {html.escape(p.brand + col_s)}</b></td><td><b>{p_cell}</b></td><td><b>{al_cell}</b></td></tr>"
             )
             buttons.append([styled_btn(btn_lbl, callback_data=f"open:{p.id}", style="primary")])
         buttons.append([
@@ -2388,10 +2394,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     # 2) Single or Bulk Ajio URL Tracking (concurrent up to 3x faster!)
-    urls = extract_all_ajio_urls(text)
+    urls = extract_all_supported_urls(text)
     if not urls:
         await update.message.reply_text(
-            "<b>Paste any Ajio link to track, or send /start for menu.</b>",
+            "<b>Paste any Ajio, Amazon, Flipkart, or Myntra link to track (or /start).</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=main_menu_keyboard(),
         )
@@ -2399,7 +2405,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     urls = urls[:25]
     status_msg = await update.message.reply_text(
-        f"<b>⚡ Scraping {len(urls)} Ajio link(s) live...</b>",
+        f"<b>⚡ Scraping {len(urls)} product link(s) live...</b>",
         parse_mode=ParseMode.HTML,
     )
 

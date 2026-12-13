@@ -35,6 +35,7 @@ class Product(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     sku = Column(String(128), unique=True, index=True, nullable=False)
+    platform = Column(String(32), default="ajio", index=True)
     url = Column(Text, nullable=False)
     brand = Column(String(200), default="Ajio")
     title = Column(String(500), nullable=False)
@@ -146,6 +147,9 @@ def _auto_migrate_columns():
             if "colors_json" not in pcols:
                 with engine.begin() as conn:
                     conn.execute(sa_text("ALTER TABLE products ADD COLUMN colors_json TEXT DEFAULT '[]'"))
+            if "platform" not in pcols:
+                with engine.begin() as conn:
+                    conn.execute(sa_text("ALTER TABLE products ADD COLUMN platform VARCHAR(32) DEFAULT 'ajio'"))
     except Exception:
         pass
 
