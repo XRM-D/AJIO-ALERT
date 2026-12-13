@@ -10,7 +10,7 @@ import os
 import re
 import threading
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
@@ -558,6 +558,10 @@ def _time_ago(dt: Optional[datetime]) -> str:
 
 # ==================== HEALTH SERVER (RENDER FREE TIER NON-SLEEP) ====================
 class _HealthHandler(BaseHTTPRequestHandler):
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -570,7 +574,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
 
 def start_health_server():
     port = int(os.getenv("PORT", "10000"))
-    server = HTTPServer(("0.0.0.0", port), _HealthHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
     logger.info("Health server listening on port %s", port)
@@ -594,8 +598,9 @@ async def run_key_health_monitor(context: ContextTypes.DEFAULT_TYPE) -> None:
         if ADMIN_TELEGRAM_ID:
             owner_ids.append(ADMIN_TELEGRAM_ID)
         else:
-            for u in db.query(BotUser).filter(BotUser.is_admin == True).all():
-                owner_ids.append(int(u.chat_id))
+            oid = _get_admin_chat_id(db)
+            if oid > 0:
+                owner_ids.append(oid)
         if not owner_ids:
             return
 
@@ -1507,7 +1512,7 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
                     disp_sz = in_sz[:8]
                 sz_line = f"<b>🟢 Sizes:  {html.escape(', '.join(disp_sz))}</b>"
             else:
-                sz_line = "<b>🔴 Sizes:  Out of Stock</b>"
+                sz_line = "<b>⛔ Sizes: Sold Out</b>"
         else:
             sz_line = "<b>📏 Sizes:  Tap Full Card to check</b>"
 
@@ -1538,7 +1543,7 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
                 except Exception:
                     pass
             sent = False
-            if img_u.startswith("http"):
+            if img_u.startswith("http") and len(cap) <= 1020:
                 try:
                     await bot.send_photo(chat_id=chat_id, photo=img_u, caption=cap, parse_mode=ParseMode.HTML, reply_markup=kb)
                     sent = True
@@ -2319,7 +2324,7 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
 
     body = "\n\n".join(entry_blocks) if entry_blocks else "<b>No log entries yet. Paste any store link or tap Check All Live.</b>"
 
-    _sapi_k_all = _get_scraperapi_keys(SessionLocal()) if False else []
+    _sapi_k_all = []
     _pool_rem_sum = sum(v for v in _KEY_LAST_REMAINING.values() if isinstance(v, int) and v >= 0)
     _pool_txt = f"  |  Pool Left: {_pool_rem_sum:,} cr" if _pool_rem_sum > 0 else ""
     text = (
@@ -2331,8 +2336,10 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
         f"</b></blockquote>\n\n"
         f"<blockquote>{body}</blockquote>"
     )
-    if len(text) > 3950:
-        text = text[:3900] + "</b></blockquote>"
+    while len(text) > 3920 and len(entry_blocks) > 1:
+        entry_blocks.pop()
+        body = "\n".join(entry_blocks) + "\n<b>… (truncated)</b>"
+        text = text[:text.index("<blockquote>")] + f"<blockquote>{body}</blockquote>"
 
     row_filters = [
         styled_btn(("✓ All" if filter_mode == "all" else "All"), callback_data="logs:all:0", style=("success" if filter_mode == "all" else "primary")),
@@ -2531,10 +2538,17 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         else ""
     )
 
+    _hist_badge = ""
+    _atl = int(getattr(p, "all_time_low", 0) or 0)
+    if getattr(p, "pre_sale_hike", False):
+        _hist_badge = "\n<b>⚠️ Pre-Sale Hike Detected</b>"
+    elif _atl > 0 and p.current_price > 0 and p.current_price <= _atl:
+        _hist_badge = "\n<b>🏆 ALL-TIME LOW PRICE!</b>"
+
     if p.mrp and p.mrp > p.current_price:
-        price_hdr = f"<b>🔥 ₹{p.current_price:,}</b> <s>₹{p.mrp:,}</s> <b>· {p.discount_pct}% OFF</b>"
+        price_hdr = f"<b>🔥 ₹{p.current_price:,}</b> <s>₹{p.mrp:,}</s> <b>· {p.discount_pct}% OFF</b>{_hist_badge}"
     else:
-        price_hdr = f"<b>🏷️ ₹{p.current_price:,}</b>"
+        price_hdr = f"<b>🏷️ ₹{p.current_price:,}</b>{_hist_badge}"
     al_part = f"\n{al_badge}" if al_badge else ""
     return (
         f"<b>{pm['icon']} {html.escape(p.brand.upper())} · {html.escape(pm['name'])}</b>\n"
@@ -2671,7 +2685,7 @@ def _render_color_picker_rich_bundle(p: Product) -> Tuple[str, str, InlineKeyboa
     fallback_html = (
         f"<b>COLOURS  ·  {len(colors)} AVAILABLE</b>\n"
         f"<b>{html.escape(p.brand.upper())} · {html.escape(p.title[:52])}</b>\n"
-        f"{html.escape(pm['name'])}  ·  Current: {html.escape(cur_col)}\n\n"
+        f"<b>{html.escape(pm['name'])}  ·  Current: {html.escape(cur_col)}</b>\n\n"
         f"<blockquote>" + "\n".join(fb_lines) + "</blockquote>\n"
         f"<b>Tap a colour to view live price &amp; sizes.</b>"
     )
@@ -3324,13 +3338,13 @@ async def _prompt_alert_price_step(reply_fn, chat_id: int, p: Product, edit_aid:
     finally:
         _cdb.close()
 
-    hdr = "EDIT TARGET PRICE" if edit_aid else "ALERT SETUP  ·  STEP 1/3"
+    hdr = "🎯 EDIT TARGET PRICE" if edit_aid else "🎯 ALERT SETUP · STEP 1/3"
     pname = f"{p.brand} — {p.title[:40]}"
     t_rows = []
-    t_rows.append(f"<tr><td><b>Live Price</b></td><td><b>₹{p.current_price:,}</b></td></tr>")
+    t_rows.append(f"<tr><td><b>🔥 Live Price</b></td><td><b>₹{p.current_price:,}</b></td></tr>")
     if best_code:
-        t_rows.append(f"<tr><td><b>Best Coupon</b></td><td><b>{html.escape(best_code)} (-₹{bill['best_coupon_savings']:,})</b></td></tr>")
-    t_rows.append(f"<tr><td><b>Final Payable</b></td><td><b>₹{bill['final_payable']:,}</b></td></tr>")
+        t_rows.append(f"<tr><td><b>🎟️ Best Coupon</b></td><td><b>{html.escape(best_code)} (-₹{bill['best_coupon_savings']:,})</b></td></tr>")
+    t_rows.append(f"<tr><td><b>🧾 Final Payable</b></td><td><b>₹{bill['final_payable']:,}</b></td></tr>")
 
     rich = (
         f"<p><b>{hdr}</b></p>"
@@ -3341,7 +3355,7 @@ async def _prompt_alert_price_step(reply_fn, chat_id: int, p: Product, edit_aid:
     )
     fb_parts = [f"<b>{hdr}</b>", f"<b>{html.escape(pname)}</b>"]
     fb_parts.append(f"<b>🔥 Price: ₹{p.current_price:,}</b>")
-    fb_parts.append(f"<b>Final Payable: ₹{bill['final_payable']:,}</b>")
+    fb_parts.append(f"<b>🧾 Final Payable: ₹{bill['final_payable']:,}</b>")
     if coup_fb:
         fb_parts.append(coup_fb)
     fb_parts.append("<b>Tap Below Live, pick a % drop, or type any amount (e.g. <code>999</code> or <code>&lt;1000</code>).</b>")
@@ -3379,7 +3393,7 @@ async def _prompt_alert_size_step(reply_fn, p: Product, target_price: int, edit_
     rows.append([styled_btn(f"🛒 Open on {get_platform_meta(getattr(p, 'platform', 'ajio'))['name']}", url=p.url, style="primary"), styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")])
     kb = InlineKeyboardMarkup(rows)
 
-    hdr = "EDIT TARGET SIZE" if edit_aid else "ALERT SETUP  ·  STEP 2/3"
+    hdr = "📏 EDIT TARGET SIZE" if edit_aid else "📏 ALERT SETUP · STEP 2/3"
     pname = f"{p.brand} — {p.title[:36]}"
     rich = (
         f"<p><b>🔔 {hdr}</b></p>"
@@ -3422,7 +3436,7 @@ async def _prompt_alert_time_step(reply_fn, chat_id: int, p: Product, target_pri
              styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")],
         ]
     )
-    hdr = "EDIT CHECK INTERVAL" if edit_aid else "ALERT SETUP  ·  STEP 3/3"
+    hdr = "⏱️ EDIT CHECK INTERVAL" if edit_aid else "⏱️ ALERT SETUP · STEP 3/3"
     rich = (
         f"<p><b>⏱️ {hdr}</b></p>"
         f"<table>"
@@ -3593,6 +3607,20 @@ def _render_single_alert_manager(a: Alert) -> Tuple[str, InlineKeyboardMarkup]:
 
 
 # ==================== COMMANDS ====================
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _ensure_access(update, context):
+        return
+    await update.message.reply_text(
+        "<b>❓ HOW TO USE DMRX ALERT</b>\n<blockquote><b>"
+        "1. Paste any Ajio, Myntra, Flipkart, or Amazon product link.\n"
+        "2. Check live price, colours, sizes &amp; final bill with coupons.\n"
+        "3. Tap 🔔 Set Alert for instant 24/7 price drop &amp; restock alerts.\n"
+        "4. Commands: /start · /list · /alerts · /cancel · /export_csv</b></blockquote>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Home", callback_data="menu:home", style="primary")]]),
+    )
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     ok = await _ensure_access(chat_id, update.effective_user, context, reply_fn=update.message.reply_text, is_start=True)
@@ -3658,6 +3686,9 @@ async def cmd_setlogo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update.effective_chat.id):
+        await update.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+        return
     rich_h, fb_h, kb = _render_status_rich_bundle(update.effective_chat.id)
     await _send_rich_html(context.bot, update.effective_chat.id, rich_h, fb_h, reply_markup=kb)
 
@@ -3736,6 +3767,9 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_setinterval(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update.effective_chat.id):
+        await update.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+        return
     args = context.args or []
     if len(args) != 1 or not args[0].isdigit():
         await update.message.reply_text("<b>Usage: <code>/setinterval 5</code></b>", parse_mode=ParseMode.HTML)
@@ -3750,6 +3784,9 @@ async def cmd_setinterval(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_setfees(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update.effective_chat.id):
+        await update.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+        return
     args = context.args or []
     if len(args) != 3:
         await update.message.reply_text("<b>Usage: <code>/setfees 49 799 23</code></b>", parse_mode=ParseMode.HTML)
@@ -3799,7 +3836,7 @@ async def _send_watchlist(chat_id: int, reply_fn, bot=None):
             if is_product_out_of_stock(sizes):
                 st = f"⛔ Sold Out{al_tag}"
                 p_cell = "⛔ Sold Out"
-                btn_lbl = f"{idx}. {p.brand}{col_s} · Out of Stock"
+                btn_lbl = f"{idx}. {p.brand}{col_s} · Sold Out"
             else:
                 st = f"Live ₹{p.current_price:,} → Final ₹{p.final_payable:,}{al_tag}"
                 p_cell = f"🟢 ₹{p.final_payable:,}"
@@ -3935,22 +3972,33 @@ async def _send_latex_export(chat_id: int, bot):
 
 
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _ensure_access(update, context):
+        return
     await _send_watchlist(update.effective_chat.id, update.message.reply_text, bot=context.bot)
 
 
 async def cmd_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _ensure_access(update, context):
+        return
     await _send_alerts(update.effective_chat.id, update.message.reply_text, bot=context.bot)
 
 
 async def cmd_export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _ensure_access(update, context):
+        return
     await _send_csv_export(update.effective_chat.id, context.bot)
 
 
 async def cmd_export_latex(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _ensure_access(update, context):
+        return
     await _send_latex_export(update.effective_chat.id, context.bot)
 
 
 async def cmd_checknow(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update.effective_chat.id):
+        await update.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+        return
     wait = await update.message.reply_text("<b>⏳ Checking all tracked products live...</b>", parse_mode=ParseMode.HTML)
     count = await run_scheduled_checks(context, force_all=True)
     await _edit_card(wait, f"<b>✅ Check complete! {count} product(s) updated live.</b>", InlineKeyboardMarkup([[styled_btn("📡 View Status", callback_data="menu:status", style="primary")]]))
@@ -4448,7 +4496,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     sizes_arr = json.loads(p.sizes_json or "[]")
                     if is_product_out_of_stock(sizes_arr):
                         lines.append(f"<b>• {html.escape(p.brand)} — {html.escape(p.title[:35])} | Out of Stock</b>")
-                        buttons.append([styled_btn(f"{p.brand} · Out of Stock", callback_data=f"open:{p.id}", style="primary")])
+                        buttons.append([styled_btn(f"{p.brand} · Sold Out", callback_data=f"open:{p.id}", style="primary")])
                     else:
                         lines.append(f"<b>• {html.escape(p.brand)} — {html.escape(p.title[:35])} | Final: ₹{p.final_payable:,}</b>")
                         buttons.append([styled_btn(f"{p.brand} · ₹{p.final_payable:,}", callback_data=f"open:{p.id}", style="primary")])
@@ -4574,10 +4622,14 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
 # ==================== CALLBACK HANDLER (ZERO SILENT FAILURES) ====================
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    try:
-        await q.answer()
-    except Exception:
-        pass
+    if not q or not q.message:
+        return
+    _raw_data = str(q.data or "")
+    if not _raw_data.startswith(("exp:", "cmp:")):
+        try:
+            await q.answer()
+        except Exception:
+            pass
     chat_id = q.message.chat_id
     parts = (q.data or "").split(":")
     action = parts[0]
@@ -4830,7 +4882,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     pm = get_platform_meta(st_key)
                     eid = logos.get(st_key, "")
                     st_val = f"🟢 Custom ({eid[:10]}…)" if eid else f"⚪ Default ({pm['icon']})"
-                    t_rows.append(f"<tr><td><b>{pm['name']}</b></td><td><b>{st_val}</b></td></tr>")
+                    t_rows.append(f"<tr><td><b>{pm['name']}</b></td><td><b>{html.escape(str(st_val))}</b></td></tr>")
                 rich_l = (
                     "<p><b>🎨 STORE LOGO MANAGER</b></p>"
                     f"<table>{''.join(t_rows)}</table>"
@@ -4980,7 +5032,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     col_s = f" [{prod.color}]" if getattr(prod, "color", "") else ""
                     if is_product_out_of_stock(szs):
                         p_c = "⛔ Sold Out"
-                        bl = f"{idx}. {prod.brand}{col_s} · Out of Stock"
+                        bl = f"{idx}. {prod.brand}{col_s} · Sold Out"
                     else:
                         p_c = f"🟢 ₹{prod.final_payable:,}"
                         bl = f"{idx}. {prod.brand}{col_s} · ₹{prod.final_payable:,}"
@@ -5457,7 +5509,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         tbl_rows.append(f"<tr><td><b>{html.escape(cnm[:20])}</b></td><td><b>{html.escape(st)}</b></td></tr>")
                         if ok:
                             ok_c += 1
-                            b_st = "danger" if "Out of Stock" in st else "success"
+                            b_st = "danger" if ("Sold Out" in st or "Out of Stock" in st) else "success"
                             btn_rows.append([styled_btn(f"🎨 {cnm[:16]} · {st[:22]}", callback_data=f"open:{cpid}", style=b_st)])
                     btn_rows.append([
                         styled_btn("📦 Watchlist", callback_data="menu:list", style="success"),
@@ -5717,6 +5769,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==================== FAST CONCURRENT PER-ALERT BACKGROUND MONITOR ====================
+_IN_FLIGHT_PIDS: set = set()
+
+
 async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bool = False) -> int:
     now = datetime.now(timezone.utc)
     db = SessionLocal()
@@ -5768,7 +5823,7 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                 verdicts: List[str] = []
                 for al in alerts:
                     tgt_sz_raw = (al.target_size or "ALL").strip()
-                    tgt_sz_norm = tgt_sz_raw.upper().replace(":", "")[:12]
+                    tgt_sz_norm = "ALL" if tgt_sz_raw.upper() == "ALL" else _normalize_size_token(tgt_sz_raw)
 
                     # No 6h cooldown: notify on every matching check until user pauses alert
                     if is_oos:
@@ -5988,7 +6043,7 @@ def main():
     )
     app.add_error_handler(_on_error)
     app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("logs", cmd_logs))
     app.add_handler(CommandHandler("settings", cmd_settings))

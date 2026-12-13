@@ -26,16 +26,25 @@ _KEY_LAST_REMAINING: Dict[str, int] = {}  # Tracks real ScraperAPI credit delta 
 
 
 def _estimate_sapi_credits(params: Dict[str, Any], resp_headers: Optional[Any] = None, endpoint: str = "") -> int:
-    # 1. Trust ScraperAPI's exact sa-credit-cost header if present
+    """Exact ScraperAPI credit calculator: prefers live sa-credit-cost header, then official domain/mode cost."""
     if resp_headers is not None:
-        for hk in ("sa-credit-cost", "x-credit-cost", "x-scraperapi-credits"):
-            hv = resp_headers.get(hk)
-            if hv and str(hv).strip().isdigit() and int(str(hv).strip()) > 0:
-                return int(str(hv).strip())
+        _hdr_map = {str(k).lower(): v for k, v in resp_headers.items()} if hasattr(resp_headers, "items") else {}
+        for hk in ("sa-credit-cost", "x-scraperapi-credits-used", "x-credit-cost", "x-api-credits-used"):
+            hv = _hdr_map.get(hk)
+            if hv is not None:
+                try:
+                    c = int(round(float(str(hv).strip())))
+                    if c > 0:
+                        return c
+                except (ValueError, TypeError):
+                    pass
     if "structured" in (endpoint or "").lower():
         return 5
+    is_ultra = str(params.get("ultra_premium", "")).lower() == "true"
     is_prem = str(params.get("premium", "")).lower() == "true"
     is_rend = str(params.get("render", "")).lower() == "true"
+    if is_ultra:
+        return 75 if is_rend else 30
     if is_prem and is_rend:
         return 25
     if is_prem:
@@ -396,10 +405,12 @@ def _parse_int(val: Any) -> int:
         val = val.get("value") or val.get("amount") or val.get("price") or 0
     if isinstance(val, (int, float)):
         return int(round(val))
-    digits = re.sub(r"[^\d.]", "", str(val))
+    m = re.search(r"\d+(?:,\d+)*(?:\.\d+)?", str(val))
+    if not m:
+        return 0
     try:
-        return int(round(float(digits))) if digits else 0
-    except Exception:
+        return int(round(float(m.group(0).replace(",", ""))))
+    except ValueError:
         return 0
 
 
@@ -684,6 +695,9 @@ def calculate_final_bill(
                 free_deliv_threshold = min(free_deliv_threshold, ev["min_purchase"])
 
     discount_coupons = [ev for ev in evaluated if not ev["is_free_deliv"] and ev["eligible"] and ev["savings"] > 0]
+    store_discounts = [ev for ev in discount_coupons if not ev.get("is_bank_offer")]
+    if store_discounts:
+        discount_coupons = store_discounts
     discount_coupons.sort(key=lambda x: x["savings"], reverse=True)
 
     all_user_evs = [ev for ev in discount_coupons if not ev["is_new_user"]]
@@ -714,9 +728,13 @@ def calculate_final_bill(
 
     discounted_subtotal = max(0, selling_price - best_savings)
 
-    if best_savings > 0:
-        delivery_fee = 0
-        delivery_reason = f"FREE (with {best_code})"
+    if sel == "__NONE__":
+        if selling_price >= free_delivery_min or delivery_fee_cfg <= 0:
+            delivery_fee = 0
+            delivery_reason = "FREE"
+        else:
+            delivery_fee = delivery_fee_cfg
+            delivery_reason = f"₹{delivery_fee_cfg}"
     elif free_deliv_coupon:
         delivery_fee = 0
         delivery_reason = f"FREE via {free_deliv_coupon}"
@@ -733,7 +751,7 @@ def calculate_final_bill(
     platform_fee = max(0, platform_fee_cfg)
     final_payable = discounted_subtotal + delivery_fee + platform_fee
 
-    all_user_deliv = 0 if (best_all_user_ev or free_deliv_coupon or selling_price >= free_delivery_min) else max(0, delivery_fee_cfg)
+    all_user_deliv = 0 if (free_deliv_coupon or selling_price >= free_delivery_min or delivery_fee_cfg <= 0) else max(0, delivery_fee_cfg)
     all_user_payable = (
         max(0, selling_price - best_all_user_ev["savings"]) + all_user_deliv + platform_fee
         if best_all_user_ev
@@ -872,7 +890,7 @@ def _extract_sizes_from_json(data: Dict[str, Any]) -> List[Dict[str, Any]]:
             if not isinstance(v, dict):
                 continue
             label = ""
-            for q in v.get("variantOptionQualifiers", []):
+            for q in (v.get("variantOptionQualifiers") or []):
                 if isinstance(q, dict) and q.get("qualifier") in ("size", "sizeDisplayValue"):
                     label = str(q.get("value") or "").strip()
             if not label:
@@ -1274,9 +1292,10 @@ def _parse_ajio_cart_vouchers_payload(payload: Dict[str, Any], selling_price: in
         desc = _clean_html_text(
             str(v.get("description") or v.get("message") or v.get("offerDescription") or v.get("title") or "")
         )
+        _av = v.get("appliedValue")
         sav = _parse_int(
             v.get("youSave") or v.get("saving") or v.get("savings") or v.get("discountValue")
-            or v.get("voucherValue") or (v.get("appliedValue") or {}).get("value") if isinstance(v.get("appliedValue"), dict) else v.get("appliedValue")
+            or v.get("voucherValue") or (_av.get("value") if isinstance(_av, dict) else _av)
         )
         shortfall = _parse_int(
             v.get("shopMoreAmount") or v.get("shortfall") or v.get("remainingAmount")
@@ -1488,7 +1507,7 @@ async def fetch_ajio_product(
             return res
 
     sapi_err = ""
-    for key in key_list:
+    for key in ([k for k in key_list if _KEY_LAST_REMAINING.get(k, 1) > 0] or key_list):
         before_rem = _KEY_LAST_REMAINING.get(key)
         if before_rem is None:
             try:
@@ -1966,7 +1985,7 @@ async def search_ajio_products(
                 if r.status_code != 200:
                     errors.append(f"{label}: HTTP {r.status_code}")
                     continue
-                credits_spent += _estimate_sapi_credits(params, resp.headers)
+                credits_spent += _estimate_sapi_credits(params, r.headers)
                 if "access denied" in (r.text or "")[:800].lower():
                     errors.append(f"{label}: Akamai")
                     continue

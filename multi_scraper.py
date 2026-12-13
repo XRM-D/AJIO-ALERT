@@ -10,6 +10,7 @@ Architecture & Anti-Bot Strategy:
   + 5-layer parser (JSON-LD + 2026 __INITIAL_STATE__ psi/multiWidgetState via raw_decode + OG + HTML/Regex)
 - Myntra: Server-rendered window.__myx (pdpData) via raw_decode + JSON-LD fallback
 """
+import asyncio
 import hashlib
 import html as html_lib
 import json
@@ -173,10 +174,19 @@ def _normalize_store_url(url: str, platform: str) -> str:
 
         parsed = urlparse(u)
         if "flipkart.com" in parsed.netloc.lower() and not _is_short_link(u):
-            qs = parse_qs(parsed.query)
-            kept = {k: qs[k][0] for k in _FLIPKART_KEEP_QS if k in qs and qs[k]}
-            new_q = urlencode(kept) if kept else ""
-            u = urlunparse(("https", "www.flipkart.com", parsed.path, "", new_q, ""))
+            if parsed.path.rstrip("/").lower() == "/search":
+                u = urlunparse(("https", "www.flipkart.com", parsed.path, "", parsed.query, ""))
+            else:
+                qs = parse_qs(parsed.query)
+                kept = {k: qs[k][0] for k in _FLIPKART_KEEP_QS if k in qs and qs[k]}
+                new_q = urlencode(kept) if kept else ""
+                u = urlunparse(("https", "www.flipkart.com", parsed.path, "", new_q, ""))
+        return u
+
+    if platform == "myntra":
+        m_sid = re.search(r"/(\d{5,12})(?:/buy/?|/?(?:\?|#|$))", u)
+        if m_sid:
+            return f"https://www.myntra.com/{m_sid.group(1)}/buy"
         return u
 
     if platform == "amazon":
@@ -490,16 +500,22 @@ def _is_blocked_html(platform: str, text: str) -> bool:
     return False
 
 
+_MYNTRA_STICKY_SESSIONS: Dict[str, Tuple[str, str]] = {}  # url/style -> (key, session_number)
+
+
 def _safe_estimate_sapi_credits(params: Dict[str, Any], resp_headers: Optional[Any] = None, endpoint: str = "") -> int:
     """Backward-compatible credit estimator: reads sa-credit-cost header directly and never raises TypeError."""
     if resp_headers is not None:
         try:
             for hk in ("sa-credit-cost", "x-scraperapi-credits-used", "x-credit-cost", "x-api-credits-used"):
                 hv = resp_headers.get(hk) if hasattr(resp_headers, "get") else None
-                if hv is not None and str(hv).strip().isdigit():
-                    c = int(str(hv).strip())
-                    if c > 0:
-                        return c
+                if hv is not None:
+                    try:
+                        c = int(round(float(str(hv).strip())))
+                        if c > 0:
+                            return c
+                    except (ValueError, TypeError):
+                        pass
         except Exception:
             pass
     try:
@@ -517,7 +533,9 @@ def _safe_estimate_sapi_credits(params: Dict[str, Any], resp_headers: Optional[A
         return 25
     if is_prem:
         return 10
-    if is_rend:
+    if is_rend or "structured" in (endpoint or "").lower():
+        return 5
+    if any(d in str((params or {}).get("url") or "").lower() for d in ("amazon.in", "flipkart.com", "myntra.com")):
         return 5
     return 1
 
@@ -560,7 +578,7 @@ async def _fetch_amazon_structured(
             continue
         param_variants = [
             {"api_key": key, "asin": asin, "tld": "in"},
-            {"api_key": key, "asin": asin, "country_code": "in", "tld": "in"},
+            {"api_key": key, "asin": asin, "tld": "in"},
         ]
         for params in param_variants:
             try:
@@ -666,7 +684,8 @@ async def _fetch_html_multi(
         masked = mask_api_key(key)
         key_dead = False
         for mode_name, mode_params, req_timeout in modes:
-            params = {"api_key": key, "url": target_url, **mode_params}
+            _myn_sess = str(random.randint(10000, 999999)) if platform == "myntra" else ""
+            params = {"api_key": key, "url": target_url, **mode_params, **({"session_number": _myn_sess} if _myn_sess else {})}
             step_cost = _mode_cost(params)
             try:
                 resp = await client.get("https://api.scraperapi.com", params=params, timeout=req_timeout)
@@ -688,9 +707,7 @@ async def _fetch_html_multi(
                         body = resp.text or ""
                         sa_final = resp.headers.get("sa-final-url") or target_url
                         if resp.status_code == 200:
-                            total_billed_cr += step_cost
-                            if key in _KEY_LAST_REMAINING:
-                                _KEY_LAST_REMAINING[key] = max(0, _KEY_LAST_REMAINING[key] - step_cost)
+                            total_billed_cr += max(step_cost, _safe_estimate_sapi_credits(params, resp_headers=resp.headers))
 
                 if resp.status_code == 401:
                     traces.append(f"{mode_name}:401")
@@ -710,7 +727,7 @@ async def _fetch_html_multi(
                     _after_rem = None
                     _lim = 5000
                     try:
-                        _post = await check_scraperapi_key_detail(key)
+                        _post = await asyncio.wait_for(check_scraperapi_key_detail(key), timeout=4.5)
                         if _post.get("ok"):
                             _after_rem = int(_post["remaining"])
                             _lim = int(_post.get("limit") or 5000)
@@ -730,6 +747,10 @@ async def _fetch_html_multi(
                         else:
                             cr_note = f"Key {masked} · -{total_billed_cr} cr ({mode_name})"
                     eff_u = _normalize_store_url(sa_final, platform) if (sa_final and detect_platform(sa_final)) else target_url
+                    if platform == "myntra" and _myn_sess:
+                        _m_sid_s = re.search(r"/(\d{5,12})(?:/buy/?|/?(?:\?|#|$))", eff_u)
+                        if _m_sid_s:
+                            _MYNTRA_STICKY_SESSIONS[_m_sid_s.group(1)] = (key, _myn_sess)
                     return body, eff_u, f"{mode_name}_{platform}", total_billed_cr, cr_note, ""
 
                 traces.append(f"{mode_name}:{resp.status_code}({len(body)}B)")
@@ -940,31 +961,6 @@ def parse_amazon_structured_json(
             "in_stock": cur_in_stock,
             "selected": True,
         })
-
-    # Layer C2: 2026 Flipkart HTML Size section (e.g. "Size- UK/India" -> 6, 7, 8, 9, 10)
-    if not sizes:
-        for lbl_el in soup.find_all(["span", "div", "p"], string=re.compile(r"^\s*Size(?:\s*[-–:]\s*UK/India|\s*[-–:]\s*UK|\s*[-–:]\s*IND)?\s*:?\s*$", re.IGNORECASE)):
-            container = lbl_el.parent
-            for _ in range(3):
-                if not container:
-                    break
-                cand_els = container.find_all(["a", "li", "button"])
-                found_here = []
-                for el in cand_els[:30]:
-                    t = _clean_html_text(el.get_text(" ", strip=True))
-                    if not t or len(t) > 12 or not _SIZE_TOKEN_RE.match(t):
-                        continue
-                    if any(x["size"].upper() == t.upper() for x in found_here):
-                        continue
-                    cls = " ".join(el.get("class") or []).lower()
-                    is_dis = any(w in cls for w in ("disabled", "out", "oos", "unavail", "strike"))
-                    found_here.append({"size": t, "in_stock": not is_dis})
-                if len(found_here) >= 2:
-                    sizes.extend(found_here)
-                    break
-                container = container.parent
-            if sizes:
-                break
 
     if not sizes:
         sizes = [{"size": "One Size", "in_stock": cur_in_stock}]
@@ -1264,15 +1260,26 @@ async def verify_myntra_cart_coupons(
     proxies: Optional[List[str]] = None,
     scraperapi_keys: Optional[List[str]] = None,
     has_service_on_pdp: bool = False,
-) -> List[Dict[str, Any]]:
+) -> Tuple[List[Dict[str, Any]], int, str]:
     """
     3-Stage Myntra Live Coupon Engine (excludes bank/card & SERVICEONPDP):
     Stage 1: Direct Myntra gateway JSON with session cookie warm-up (0 cr)
     Stage 2: ScraperAPI Premium JSON gateway (/best-price & /offers) when direct is blocked
     Stage 3: Mobile rendered Mega-Deal DOM fallback ONLY when SERVICEONPDP was flagged and Stages 1-2 returned 0
     """
-    merged: List[Dict[str, Any]] = [dict(c) for c in (existing_coupons or [])]
+    _BANK_KW = ("credit card", "debit card", "kotak bank", "hdfc bank", "icici bank", "sbi card", "axis bank", "rbl bank", "idfc", "indusind", "yes bank", "bob card", "hsbc", "citi", "amex", "rupay", "paytm", "phonepe", "cred", "mobikwik", "emi offer", "instant bank discount")
+    _FAKE_PREF_V = ("SERVICE", "INTERNAL", "TEST", "DEFAULT", "DUMMY", "BANK_", "HDFC", "ICICI", "SBI", "AXIS", "KOTAK", "RBL", "IDFC")
+    _FAKE_EX_V = {"SERVICEONPDP", "BANK_OFFER", "MYNTRA_OFFER", "NULL", "NONE", "OFFER", "COUPON", "CODE"}
+    merged: List[Dict[str, Any]] = []
+    for _ec in (existing_coupons or []):
+        _ecc = str(_ec.get("code") or "").strip().upper()
+        _edl = str(_ec.get("description") or "").lower()
+        if not _ecc or _ecc in _FAKE_EX_V or _ecc.startswith(_FAKE_PREF_V) or _ec.get("is_bank_offer") or any(w in _edl for w in _BANK_KW):
+            continue
+        merged.append(dict(_ec))
     by_code: Dict[str, Dict[str, Any]] = {str(c.get("code") or "").upper(): c for c in merged if c.get("code")}
+    extra_cr = 0
+    extra_key = ""
 
     def _merge_entries(entries: List[Dict[str, Any]]) -> int:
         added = 0
@@ -1328,16 +1335,28 @@ async def verify_myntra_cart_coupons(
         healthy_keys = [k for k in keys if _KEY_LAST_REMAINING.get(k, 1) > 0] or keys
         if not found_live and not merged and healthy_keys:
             client = _get_http_client()
-            key = healthy_keys[0]
-            for gu in gw_urls[:2]:
+            _st_key, _st_sess = _MYNTRA_STICKY_SESSIONS.pop(str(style_id), ("", ""))
+            key = _st_key if (_st_key and _st_key in healthy_keys) else healthy_keys[0]
+            s2_urls = [
+                f"https://www.myntra.com/gateway/v2/product/{style_id}/best-price",
+                f"https://www.myntra.com/gateway/v2/product/{style_id}/offers",
+                f"https://www.myntra.com/gateway/v2/product/{style_id}",
+                f"https://www.myntra.com/gateway/v1/product/{style_id}/best-price",
+            ]
+            for gu in s2_urls:
                 try:
                     params = {
                         "api_key": key,
                         "url": gu,
                         "premium": "true",
-                        "keep_headers": "true",
+                        **({"session_number": _st_sess} if _st_sess else {}),
                     }
-                    resp = await client.get("https://api.scraperapi.com", params=params, headers=gw_headers, timeout=14.0)
+                    resp = await client.get("https://api.scraperapi.com", params=params, timeout=14.0)
+                    if resp.status_code == 200:
+                        extra_cr += max(10, _safe_estimate_sapi_credits(params, resp_headers=resp.headers))
+                        extra_key = key
+                    elif resp.status_code in (401, 403):
+                        _KEY_LAST_REMAINING[key] = 0
                     if resp.status_code == 200 and resp.text.strip().startswith(("{", "[")):
                         extracted = _extract_myntra_coupons_from_json(resp.json(), selling_price)
                         if extracted:
@@ -1359,6 +1378,11 @@ async def verify_myntra_cart_coupons(
                     "device_type": "mobile",
                 }
                 resp = await client.get("https://api.scraperapi.com", params=params, timeout=32.0)
+                if resp.status_code == 200:
+                    extra_cr += max(25, _safe_estimate_sapi_credits(params, resp_headers=resp.headers))
+                    extra_key = key
+                elif resp.status_code in (401, 403):
+                    _KEY_LAST_REMAINING[key] = 0
                 if resp.status_code == 200 and resp.text:
                     md_entries = _extract_myntra_megadeal_from_html(resp.text, selling_price)
                     if md_entries:
@@ -1399,7 +1423,7 @@ async def verify_myntra_cart_coupons(
         if c.get("is_bank_offer") or any(w in dl for w in ("credit card", "debit card", "kotak bank", "hdfc bank", "icici bank", "sbi card", "axis bank")):
             continue
         clean_out.append(c)
-    return clean_out
+    return clean_out, extra_cr, extra_key
 
 def parse_amazon_html(html_text: str, url: str, source: str = "amazon", credits_used: int = 0, credit_note: str = "") -> Optional[Dict[str, Any]]:
     soup = BeautifulSoup(html_text, "html.parser")
@@ -1540,7 +1564,7 @@ def parse_amazon_html(html_text: str, url: str, source: str = "amazon", credits_
     color = _clean_html_text(color_el.get_text(" ", strip=True)) if color_el else ""
     if not color:
         color = _extract_color_from_specs_or_title(soup, title)
-    cur_in_stock = any(s.get("in_stock") for s in sizes) if sizes else (not is_unavail and price > 0)
+    cur_in_stock = (not is_unavail) and (any(s.get("in_stock") for s in sizes) if sizes else (price > 0))
 
     colors: List[Dict[str, Any]] = []
     seen_col_asins = set()
@@ -2088,6 +2112,31 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
             "selected": True,
         })
 
+    # Layer C2: 2026 Flipkart HTML Size section (e.g. "Size- UK/India" -> 6, 7, 8, 9, 10)
+    if not sizes:
+        for lbl_el in soup.find_all(["span", "div", "p"], string=re.compile(r"^\s*Size(?:\s*[-–:]\s*UK/India|\s*[-–:]\s*UK|\s*[-–:]\s*IND)?\s*:?\s*$", re.IGNORECASE)):
+            container = lbl_el.parent
+            for _ in range(3):
+                if not container:
+                    break
+                cand_els = container.find_all(["a", "li", "button"])
+                found_here = []
+                for el in cand_els[:30]:
+                    t = _clean_html_text(el.get_text(" ", strip=True))
+                    if not t or len(t) > 12 or not _SIZE_TOKEN_RE.match(t):
+                        continue
+                    if any(x["size"].upper() == t.upper() for x in found_here):
+                        continue
+                    cls = " ".join(el.get("class") or []).lower()
+                    is_dis = any(w in cls for w in ("disabled", "out", "oos", "unavail", "strike"))
+                    found_here.append({"size": t, "in_stock": not is_dis})
+                if len(found_here) >= 2:
+                    sizes.extend(found_here)
+                    break
+                container = container.parent
+            if sizes:
+                break
+
     if not sizes:
         sizes = [{"size": "One Size", "in_stock": cur_in_stock}]
 
@@ -2118,7 +2167,7 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
 
 # ==================== MYNTRA PARSER ====================
 def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_used: int = 0, credit_note: str = "") -> Optional[Dict[str, Any]]:
-    m_id = re.search(r"/(\d{5,12})(?:/buy|\?|$)", url)
+    m_id = re.search(r"/(\d{5,12})(?:/buy/?|/?(?:\?|#|$))", url)
     style_id = m_id.group(1) if m_id else hashlib.md5(url.encode()).hexdigest()[:10]
     canon_url = f"https://www.myntra.com/{style_id}"
 
@@ -2464,7 +2513,7 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
             _seen_hc = {str(c.get("sku") or "").replace("myn_", "") for c in colors}
             for a_el in _csoup.select('a.colors-imageLink, .colors-container a[href], [class*="colors-"] a[href]'):
                 href = str(a_el.get("href") or "")
-                m_hc_id = re.search(r"/(\d{5,12})(?:/buy|\?|$)", href)
+                m_hc_id = re.search(r"/(\d{5,12})(?:/buy/?|/?(?:\?|#|$))", href)
                 if not m_hc_id:
                     continue
                 hc_id = m_hc_id.group(1)
@@ -2499,10 +2548,13 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
         bp_v = _parse_int(m_hbp.group(1)) if m_hbp else 0
         m_hd = re.search(r"(?:Extra|Flat|Save)?\s*(?:Rs\.?|₹)\s*([\d,]+)\s*Off", html_text, re.IGNORECASE)
         hd_v = _parse_int(m_hd.group(1)) if m_hd else (price - bp_v if (0 < bp_v < price) else 0)
-        if m_hc or (0 < bp_v < price) or (0 < hd_v < price):
-            hc = m_hc.group(1).upper() if m_hc else "MYNTRA_OFFER"
-            if hc in ("CODE", "OFFER", "DISCOUNT", "APPLICABLE", "AVAILABLE"):
-                hc = "MYNTRA_OFFER"
+        if m_hc:
+            hc = m_hc.group(1).upper()
+            if hc in ("CODE", "OFFER", "DISCOUNT", "APPLICABLE", "AVAILABLE", "SERVICEONPDP", "MYNTRA_OFFER") or hc.startswith(("SERVICE", "INTERNAL", "TEST", "BANK_")):
+                hc = ""
+        else:
+            hc = ""
+        if hc:
             existing_c = next((c for c in coupons if str(c.get("code") or "").upper() == hc), None)
             if existing_c:
                 if 0 < bp_v < price and not existing_c.get("best_price"):
@@ -2632,7 +2684,7 @@ async def fetch_any_product(
         if parsed and parsed.get("current_price", 0) > 0:
             try:
                 _m_sid = str(parsed.get("sku") or "").replace("myn_", "")
-                parsed["coupons"] = await verify_myntra_cart_coupons(
+                _v_cpns, _v_cr, _v_key = await verify_myntra_cart_coupons(
                     _m_sid,
                     int(parsed["current_price"]),
                     parsed.get("coupons") or [],
@@ -2640,6 +2692,12 @@ async def fetch_any_product(
                     scraperapi_keys=scraperapi_keys,
                     has_service_on_pdp=("SERVICEONPDP" in (html_text or "").upper()),
                 )
+                parsed["coupons"] = _v_cpns
+                if _v_cr > 0:
+                    parsed["credits_used"] = int(parsed.get("credits_used") or 0) + _v_cr
+                    if _v_key and _v_key in _KEY_LAST_REMAINING:
+                        _KEY_LAST_REMAINING[_v_key] = max(0, _KEY_LAST_REMAINING[_v_key] - _v_cr)
+                        parsed["credit_note"] = f"Key {mask_api_key(_v_key)} · -{parsed['credits_used']} cr · Left: {_KEY_LAST_REMAINING[_v_key]:,}/5,000"
             except Exception as _mc_exc:
                 logger.debug("Myntra coupon verify skipped: %s", _mc_exc)
     else:
@@ -2691,7 +2749,7 @@ async def _cmp_search_myntra(query: str, brand: str, title: str, keys: List[str]
     slug = quote(re.sub(r"\s+", "-", query.strip().lower()))
     api_url = f"https://www.myntra.com/gateway/v2/search/{slug}?p=1&rows=12&o=0"
     headers = {
-        "User-Agent": DESKTOP_UA,
+        "User-Agent": _BROWSER_HEADERS["User-Agent"],
         "Accept": "application/json, text/plain, */*",
         "Referer": f"https://www.myntra.com/{slug}",
     }
@@ -2701,7 +2759,7 @@ async def _cmp_search_myntra(query: str, brand: str, title: str, keys: List[str]
         try:
             r = await client.get(
                 "https://api.scraperapi.com",
-                params={"api_key": key, "url": api_url, "country_code": "in", "device_type": "desktop"},
+                params={"api_key": key, "url": api_url, "device_type": "desktop"},
                 timeout=12.0,
             )
             if r.status_code == 200 and r.text.strip().startswith("{"):
@@ -2747,7 +2805,7 @@ async def _cmp_search_amazon(query: str, brand: str, title: str, keys: List[str]
         try:
             r = await client.get(
                 "https://api.scraperapi.com",
-                params={"api_key": key, "url": search_url, "country_code": "in", "device_type": "desktop"},
+                params={"api_key": key, "url": search_url, "device_type": "desktop"},
                 timeout=13.0,
             )
             if r.status_code == 200 and len(r.text) > 5000:
@@ -2757,7 +2815,7 @@ async def _cmp_search_amazon(query: str, brand: str, title: str, keys: List[str]
             pass
     if not html_txt:
         try:
-            r = await client.get(search_url, headers={"User-Agent": DESKTOP_UA, "Accept-Language": "en-IN,en;q=0.9"}, timeout=6.0)
+            r = await client.get(search_url, headers={"User-Agent": _BROWSER_HEADERS["User-Agent"], "Accept-Language": "en-IN,en;q=0.9"}, timeout=6.0)
             if r.status_code == 200 and len(r.text) > 5000:
                 html_txt = r.text
         except Exception:
@@ -2794,7 +2852,7 @@ async def _cmp_search_flipkart(query: str, brand: str, title: str, keys: List[st
         try:
             r = await client.get(
                 "https://api.scraperapi.com",
-                params={"api_key": key, "url": search_url, "country_code": "in", "device_type": "desktop"},
+                params={"api_key": key, "url": search_url, "device_type": "desktop"},
                 timeout=13.0,
             )
             if r.status_code == 200 and len(r.text) > 5000:
@@ -2804,7 +2862,7 @@ async def _cmp_search_flipkart(query: str, brand: str, title: str, keys: List[st
             pass
     if not html_txt:
         try:
-            r = await client.get(search_url, headers={"User-Agent": DESKTOP_UA, "Accept-Language": "en-IN,en;q=0.9"}, timeout=6.0)
+            r = await client.get(search_url, headers={"User-Agent": _BROWSER_HEADERS["User-Agent"], "Accept-Language": "en-IN,en;q=0.9"}, timeout=6.0)
             if r.status_code == 200 and len(r.text) > 5000:
                 html_txt = r.text
         except Exception:

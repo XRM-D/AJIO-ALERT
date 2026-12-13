@@ -3,6 +3,7 @@ services:
     name: ajiopulse-telegram-bot
     runtime: docker
     plan: free
+    healthCheckPath: /
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
