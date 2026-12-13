@@ -29,10 +29,14 @@ load_dotenv()
 from database import (
     ActivityLog,
     Alert,
+    BotUser,
     add_activity_log,
+    check_user_credit_limit,
     clear_activity_logs,
+    get_or_create_bot_user,
     PriceSnapshot,
     Product,
+    record_user_credits,
     SessionLocal,
     UserWatch,
     get_setting_int,
@@ -174,21 +178,119 @@ def _store_btn_label(platform: str, prefix: str = "", db=None) -> Tuple[str, Opt
     return lbl, None
 
 
-def bottom_reply_keyboard() -> ReplyKeyboardMarkup:
-    """Persistent bottom quick-navigation bar (birdAI style)."""
-    return ReplyKeyboardMarkup(
-        [
-            [KeyboardButton("📋 Watchlist"), KeyboardButton("🔔 Alerts")],
-            [KeyboardButton("📡 Live Status"), KeyboardButton("📜 Bot Logs")],
-            [KeyboardButton("⚡ Check All Live"), KeyboardButton("⚙️ Settings")],
-        ],
-        resize_keyboard=True,
-        is_persistent=True,
-    )
+def _ist_today_str() -> str:
+    return datetime.now(IST).strftime("%Y-%m-%d")
+
+
+def _get_admin_chat_id(db=None) -> int:
+    if ADMIN_TELEGRAM_ID > 0:
+        return ADMIN_TELEGRAM_ID
+    own = db is None
+    sess = SessionLocal() if own else db
+    try:
+        saved = get_setting_str(sess, "owner_chat_id", "")
+        return int(saved) if saved.isdigit() else 0
+    except Exception:
+        return 0
+    finally:
+        if own:
+            sess.close()
 
 
 def _is_admin(chat_id: int) -> bool:
-    return ADMIN_TELEGRAM_ID == 0 or chat_id == ADMIN_TELEGRAM_ID
+    if ADMIN_TELEGRAM_ID > 0:
+        return chat_id == ADMIN_TELEGRAM_ID
+    owner_id = _get_admin_chat_id()
+    if owner_id > 0:
+        return chat_id == owner_id
+    return False
+
+
+def bottom_reply_keyboard(chat_id: int = 0) -> ReplyKeyboardMarkup:
+    """Role-aware persistent bottom navigation bar (admin buttons hidden from regular users)."""
+    if chat_id and _is_admin(chat_id):
+        rows = [
+            [KeyboardButton("📋 Watchlist"), KeyboardButton("🔔 Alerts")],
+            [KeyboardButton("👑 Admin Panel"), KeyboardButton("⚙️ Settings")],
+            [KeyboardButton("📡 Live Status"), KeyboardButton("⚡ Check All Live")],
+        ]
+    else:
+        rows = [
+            [KeyboardButton("➕ Add Product"), KeyboardButton("📋 Watchlist")],
+            [KeyboardButton("🔔 Alerts"), KeyboardButton("❓ Help")],
+        ]
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+
+
+async def _ensure_access(
+    chat_id: int,
+    tg_user,
+    context: ContextTypes.DEFAULT_TYPE,
+    reply_fn=None,
+    is_start: bool = False,
+) -> bool:
+    """Multi-user access gate: auto-locks first owner if ADMIN_TELEGRAM_ID unset; routes new users to admin approval."""
+    uname = (getattr(tg_user, "username", "") or "").strip() if tg_user else ""
+    fname = (
+        " ".join(x for x in (getattr(tg_user, "first_name", "") or "", getattr(tg_user, "last_name", "") or "") if x).strip()
+        if tg_user
+        else ""
+    )
+    db = SessionLocal()
+    try:
+        # Lock first owner automatically if ADMIN_TELEGRAM_ID env is not configured
+        if ADMIN_TELEGRAM_ID == 0 and _get_admin_chat_id(db) == 0:
+            set_setting(db, "owner_chat_id", str(chat_id))
+        admin_flag = _is_admin(chat_id)
+        u, created = get_or_create_bot_user(
+            db,
+            chat_id=chat_id,
+            username=uname,
+            full_name=fname,
+            is_admin=admin_flag,
+        )
+        if admin_flag or u.status == "allowed":
+            return True
+
+        admin_id = _get_admin_chat_id(db)
+        if u.status == "blocked":
+            if reply_fn:
+                await reply_fn("<b>⛔ Access denied. Contact the bot admin.</b>", parse_mode=ParseMode.HTML)
+            return False
+
+        # Pending user: notify admin on first request (or /start)
+        if created or is_start:
+            if admin_id and admin_id != chat_id:
+                disp_name = html.escape(fname or "Unknown")
+                disp_un = f" (@{html.escape(uname)})" if uname else ""
+                req_msg = (
+                    "<b>🔔 NEW ACCESS REQUEST</b>\n"
+                    f"<blockquote><b>"
+                    f"Name: {disp_name}{disp_un}\n"
+                    f"ID: <code>{chat_id}</code>"
+                    f"</b></blockquote>"
+                )
+                req_kb = InlineKeyboardMarkup([[
+                    styled_btn("✅ Allow", callback_data=f"adm:allow:{chat_id}", style="success"),
+                    styled_btn("❌ Deny", callback_data=f"adm:deny:{chat_id}", style="danger"),
+                ]])
+                try:
+                    await context.bot.send_message(
+                        chat_id=admin_id,
+                        text=req_msg,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=req_kb,
+                    )
+                except Exception:
+                    pass
+        if reply_fn:
+            await reply_fn(
+                "<b>⏳ Request sent. Waiting for admin approval.</b>",
+                parse_mode=ParseMode.HTML,
+            )
+        return False
+    finally:
+        db.close()
 
 
 def _migrate_legacy_platform_fee():
@@ -436,8 +538,8 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
             sku=sku,
             platform=plat,
             url=final_url,
-            brand=scraped.get("brand", "Ajio"),
-            title=scraped.get("title", f"Ajio {sku}"),
+            brand=scraped.get("brand", get_platform_meta(plat)["name"]),
+            title=scraped.get("title", f"{get_platform_meta(plat)['name']} {sku}"),
             image_url=scraped.get("image_url", ""),
             mrp=mrp,
             current_price=price,
@@ -512,6 +614,8 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
 
     is_oos = is_product_out_of_stock(sizes)
     cr_used = int(scraped.get("credits_used") or 0)
+    if chat_id is not None and cr_used > 0:
+        record_user_credits(db, chat_id, cr_used, _ist_today_str())
     cr_rem = scraped.get("credits_remaining")
     cr_lim = scraped.get("credits_limit")
     visited = scraped.get("visited_url") or final_url
@@ -546,55 +650,54 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
 
 
 def main_menu_rich_bundle(chat_id: int) -> Tuple[str, str, InlineKeyboardMarkup]:
-    """Executive Home Dashboard: Native Rich KPI Table + Collapsible Quick Guide + Calm Semantic Keyboard."""
+    """Clean Professional English Home Dashboard (role-aware; admin info hidden from regular users)."""
+    admin_flag = _is_admin(chat_id)
     db = SessionLocal()
     try:
         watch_count = db.query(UserWatch).filter(UserWatch.chat_id == chat_id).count()
         alert_count = db.query(Alert).filter(Alert.chat_id == chat_id, Alert.is_active == True).count()
-        interval = _get_interval_minutes(db)
-        d_fee, free_min, p_fee = _get_fee_config(db)
-        sapi_keys = _get_scraperapi_keys(db)
-        px_list = _get_proxies(db)
-        latest_p = db.query(Product).order_by(Product.last_checked_at.desc()).first()
-        if latest_p and latest_p.last_checked_at:
-            last_scrape_str = f"{_fmt_ist_time(latest_p.last_checked_at)} ({_time_ago(latest_p.last_checked_at)})"
-        else:
-            last_scrape_str = "Not scraped yet"
+        pending_count = db.query(BotUser).filter(BotUser.status == "pending").count() if admin_flag else 0
+        sapi_keys = _get_scraperapi_keys(db) if admin_flag else []
+        px_list = _get_proxies(db) if admin_flag else []
+        _, used_today, daily_lim = check_user_credit_limit(db, chat_id, admin_flag, _ist_today_str())
     finally:
         db.close()
 
-    pool = load_cookie_pool()
-    profs = pool.get("profiles") or []
-    sapi_badge = f"🟢 {len(sapi_keys)} Active" if sapi_keys else "🔴 Not Set"
-    px_badge = f"🟢 {len(px_list)} Loaded" if px_list else "⚪ None"
-    ck_badge = f"🟢 {len(profs)} Saved" if profs else "⚪ Optional"
-    eng_state = "🟢 Engine Active" if (sapi_keys or px_list) else "🟡 Setup Needed"
+    if admin_flag:
+        eng_badge = f"🟢 Active ({len(sapi_keys)} keys · {len(px_list)} proxies)" if (sapi_keys or px_list) else "🟡 Setup Needed"
+        extra_rich = f"<tr><td><b>Engine</b></td><td><b>{eng_badge}</b></td></tr>"
+        extra_fb = f"Engine: {eng_badge}\n"
+        if pending_count > 0:
+            extra_rich += f"<tr><td><b>Pending Users</b></td><td><b>⏳ {pending_count} awaiting approval</b></td></tr>"
+            extra_fb += f"Pending Users: ⏳ {pending_count}\n"
+    else:
+        lim_txt = f"{used_today} / {daily_lim}" if daily_lim > 0 else f"{used_today} (Unlimited)"
+        extra_rich = f"<tr><td><b>Credits Today</b></td><td><b>⚡ {lim_txt}</b></td></tr>"
+        extra_fb = f"Credits Today: ⚡ {lim_txt}\n"
 
     rich = (
-        f"<p><b>⚡ SHOPPULSE PRO  ·  ALL-PLATFORM TRACKER</b></p>"
-        f"<p><b>{eng_state}  ·  Last Scrape: {html.escape(last_scrape_str)}</b></p>"
-        f"<table>"
-        f"<tr><th><b>Overview</b></th><th><b>Value</b></th></tr>"
-        f"<tr><td><b>Tracked Products</b></td><td><b>{watch_count}  ·  🔔 {alert_count} Alert(s)</b></td></tr>"
-        f"<tr><td><b>ScraperAPI Pool</b></td><td><b>{sapi_badge}</b></td></tr>"
-        f"<tr><td><b>Proxy Pool</b></td><td><b>{px_badge}</b></td></tr>"
-        f"<tr><td><b>Ajio Cookies</b></td><td><b>{ck_badge}</b></td></tr>"
-        f"<tr><td><b>Auto-Check Speed</b></td><td><b>Every {interval} min</b></td></tr>"
-        f"</table>"
-        f"<p><b>🛍️ Ajio · 📦 Amazon · 🛒 Flipkart · 👗 Myntra — Paste any link (up to 25).</b></p>"
+        "<p><b>🛍️ SHOPPULSE PRO</b></p>"
+        "<p><b>Smart price &amp; stock alerts · Ajio · Amazon · Flipkart · Myntra</b></p>"
+        "<table>"
+        "<tr><th><b>Overview</b></th><th><b>Count</b></th></tr>"
+        f"<tr><td><b>📦 Tracking</b></td><td><b>{watch_count}</b></td></tr>"
+        f"<tr><td><b>🔔 Active Alerts</b></td><td><b>{alert_count}</b></td></tr>"
+        f"{extra_rich}"
+        "</table>"
+        "<p><b>Paste any product link to track live price, stock &amp; colours.</b></p>"
     )
 
     fb = (
-        "<b>⚡ SHOPPULSE PRO  ·  ALL-PLATFORM TRACKER</b>\n"
-        f"<b>{eng_state}  ·  Last Scrape: {html.escape(last_scrape_str)}</b>\n"
+        "<b>🛍️ SHOPPULSE PRO</b>\n"
+        "<b>Smart price &amp; stock alerts</b>\n"
         f"<blockquote><b>"
-        f"Tracked: {watch_count}   |   Alerts: {alert_count}\n"
-        f"API Keys: {sapi_badge}   |   Proxies: {px_badge}\n"
-        f"Cookies: {ck_badge}   |   Speed: Every {interval}m\n"
+        f"📦 Tracking: {watch_count}\n"
+        f"🔔 Active Alerts: {alert_count}\n"
+        f"{extra_fb}"
         f"</b></blockquote>\n"
-        "<b>🛍️ Ajio · 📦 Amazon · 🛒 Flipkart · 👗 Myntra — Paste any link (up to 25).</b>"
+        "<b>Paste any Ajio, Amazon, Flipkart, or Myntra link to track.</b>"
     )
-    return rich, fb, main_menu_keyboard()
+    return rich, fb, main_menu_keyboard(chat_id, pending_count=pending_count)
 
 
 def main_menu_text(chat_id: int) -> str:
@@ -602,26 +705,217 @@ def main_menu_text(chat_id: int) -> str:
     return fb
 
 
-def main_menu_keyboard() -> InlineKeyboardMarkup:
+def main_menu_keyboard(chat_id: int = 0, pending_count: int = 0) -> InlineKeyboardMarkup:
     aj_t, aj_id = _store_btn_label("ajio")
     am_t, am_id = _store_btn_label("amazon")
     fk_t, fk_id = _store_btn_label("flipkart")
     my_t, my_id = _store_btn_label("myntra")
-    return InlineKeyboardMarkup(
-        [
-            [styled_btn(aj_t, callback_data="store:ajio", style="primary", icon_custom_emoji_id=aj_id),
-             styled_btn(am_t, callback_data="store:amazon", style="primary", icon_custom_emoji_id=am_id)],
-            [styled_btn(fk_t, callback_data="store:flipkart", style="primary", icon_custom_emoji_id=fk_id),
-             styled_btn(my_t, callback_data="store:myntra", style="primary", icon_custom_emoji_id=my_id)],
-            [styled_btn("⚡ Check All Live", callback_data="menu:checknow", style="success")],
-            [styled_btn("📋 All Watchlist", callback_data="menu:list", style="primary"),
-             styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
-            [styled_btn("📡 Live Status", callback_data="menu:status", style="primary"),
-             styled_btn("📜 Bot Logs", callback_data="menu:logs", style="success")],
-            [styled_btn("⏱️ Speed", callback_data="menu:speed", style="primary"),
-             styled_btn("⚙️ Settings", callback_data="menu:settings", style="primary")],
-        ]
+    rows = [
+        [styled_btn("➕ Add Product", callback_data="menu:add", style="success")],
+        [styled_btn("📋 Watchlist", callback_data="menu:list", style="primary"),
+         styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
+        [styled_btn(aj_t, callback_data="store:ajio", style="primary", icon_custom_emoji_id=aj_id),
+         styled_btn(am_t, callback_data="store:amazon", style="primary", icon_custom_emoji_id=am_id)],
+        [styled_btn(fk_t, callback_data="store:flipkart", style="primary", icon_custom_emoji_id=fk_id),
+         styled_btn(my_t, callback_data="store:myntra", style="primary", icon_custom_emoji_id=my_id)],
+    ]
+    if chat_id and _is_admin(chat_id):
+        adm_lbl = f"👑 Admin ({pending_count})" if pending_count > 0 else "👑 Admin Panel"
+        rows.append([
+            styled_btn(adm_lbl, callback_data="adm:dash", style="success" if pending_count > 0 else "primary"),
+            styled_btn("⚙️ Settings", callback_data="menu:settings", style="primary"),
+        ])
+        rows.append([
+            styled_btn("⚡ Check All Live", callback_data="menu:checknow", style="primary"),
+            styled_btn("❓ Help", callback_data="menu:help", style="primary"),
+        ])
+    else:
+        rows.append([styled_btn("❓ Help", callback_data="menu:help", style="primary")])
+    return InlineKeyboardMarkup(rows)
+
+
+# ==================== ADMIN PANEL RENDERERS (ADMIN ONLY) ====================
+def _render_admin_dashboard_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
+    today = _ist_today_str()
+    users = db.query(BotUser).all()
+    total_users = len(users)
+    pending_users = sum(1 for u in users if u.status == "pending")
+    credits_today = sum(int(u.credits_used_today or 0) for u in users if u.credits_reset_date == today)
+    links_tracked = db.query(UserWatch).count()
+    env_warn = ""
+    env_warn_fb = ""
+    if ADMIN_TELEGRAM_ID == 0:
+        env_warn = "<p><b>⚠️ Tip: Set ADMIN_TELEGRAM_ID in Render Env to lock Admin permanently.</b></p>"
+        env_warn_fb = "\n<b>⚠️ Set ADMIN_TELEGRAM_ID in Render Env to lock Admin permanently.</b>"
+
+    rich = (
+        "<p><b>👑 ADMIN DASHBOARD</b></p>"
+        "<table>"
+        "<tr><th><b>Metric</b></th><th><b>Value</b></th></tr>"
+        f"<tr><td><b>👥 Users</b></td><td><b>{total_users} ({pending_users} pending)</b></td></tr>"
+        f"<tr><td><b>🔗 Links Tracked</b></td><td><b>{links_tracked}</b></td></tr>"
+        f"<tr><td><b>⚡ Credits Used Today</b></td><td><b>{credits_today:,}</b></td></tr>"
+        "</table>"
+        f"{env_warn}"
     )
+    fb = (
+        "<b>👑 ADMIN DASHBOARD</b>\n"
+        f"<blockquote><b>"
+        f"👥 Users: {total_users} ({pending_users} pending)\n"
+        f"🔗 Links tracked: {links_tracked}\n"
+        f"⚡ Credits used today: {credits_today:,}"
+        f"</b></blockquote>{env_warn_fb}"
+    )
+    pend_lbl = f"⏳ Pending ({pending_users})" if pending_users > 0 else "⏳ Pending"
+    kb = InlineKeyboardMarkup([
+        [styled_btn("👥 Users", callback_data="adm:users", style="primary"),
+         styled_btn(pend_lbl, callback_data="adm:pending", style="success" if pending_users > 0 else "primary")],
+        [styled_btn("📊 Usage", callback_data="adm:usage", style="primary"),
+         styled_btn("📜 Logs", callback_data="menu:logs", style="primary")],
+        [styled_btn("⚙️ API Keys & Settings", callback_data="menu:settings", style="primary"),
+         styled_btn("⬅️ Back", callback_data="menu:home", style="primary")],
+    ])
+    return rich, fb, kb
+
+
+def _render_admin_users_bundle(db, filter_status: str = "all") -> Tuple[str, str, InlineKeyboardMarkup]:
+    today = _ist_today_str()
+    q = db.query(BotUser)
+    if filter_status == "pending":
+        q = q.filter(BotUser.status == "pending")
+    users = q.order_by(BotUser.created_at.desc()).limit(20).all()
+
+    title = "⏳ PENDING REQUESTS" if filter_status == "pending" else "👥 ALL USERS"
+    if not users:
+        empty_msg = "No pending requests." if filter_status == "pending" else "No users registered yet."
+        kb = InlineKeyboardMarkup([[styled_btn("⬅️ Back", callback_data="adm:dash", style="primary")]])
+        return f"<p><b>{title}</b></p><p><b>{empty_msg}</b></p>", f"<b>{title}</b>\n<b>{empty_msg}</b>", kb
+
+    tbl_rows = ["<tr><th><b>User</b></th><th><b>Status</b></th><th><b>Today</b></th></tr>"]
+    fb_lines = []
+    btns = []
+    for u in users:
+        dot = "🟢" if u.status == "allowed" else ("⏳" if u.status == "pending" else "⛔")
+        nm = (u.full_name or u.username or str(u.chat_id))[:18]
+        cr = int(u.credits_used_today or 0) if u.credits_reset_date == today else 0
+        tbl_rows.append(
+            f"<tr><td><b>{html.escape(nm)}</b></td><td><b>{dot} {u.status.title()}</b></td><td><b>{cr}</b></td></tr>"
+        )
+        fb_lines.append(f"<b>{dot} {html.escape(nm)} · {u.status.title()} · {cr} cr today</b>")
+        btns.append(styled_btn(f"{dot} {nm[:16]}", callback_data=f"adm:user:{u.chat_id}", style="primary"))
+
+    rows = [btns[i : i + 2] for i in range(0, len(btns), 2)]
+    rows.append([styled_btn("⬅️ Back", callback_data="adm:dash", style="primary")])
+
+    rich = f"<p><b>{title} ({len(users)})</b></p><table>{''.join(tbl_rows)}</table><p><b>Tap a user to manage access &amp; daily limit.</b></p>"
+    fb = f"<b>{title} ({len(users)})</b>\n<blockquote>" + "\n".join(fb_lines) + "</blockquote>"
+    return rich, fb, InlineKeyboardMarkup(rows)
+
+
+def _render_admin_usage_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
+    today = _ist_today_str()
+    users = db.query(BotUser).order_by(BotUser.credits_used_total.desc()).limit(15).all()
+    tbl_rows = ["<tr><th><b>User</b></th><th><b>Today</b></th><th><b>Total</b></th></tr>"]
+    fb_lines = []
+    for u in users:
+        nm = (u.full_name or u.username or str(u.chat_id))[:16]
+        cr_t = int(u.credits_used_today or 0) if u.credits_reset_date == today else 0
+        cr_all = int(u.credits_used_total or 0)
+        lim = "∞" if int(u.daily_credit_limit or 0) == 0 else str(u.daily_credit_limit)
+        tbl_rows.append(f"<tr><td><b>{html.escape(nm)}</b></td><td><b>{cr_t}/{lim}</b></td><td><b>{cr_all:,}</b></td></tr>")
+        fb_lines.append(f"<b>• {html.escape(nm)}: {cr_t}/{lim} today · {cr_all:,} total</b>")
+    if not fb_lines:
+        fb_lines.append("<b>No usage recorded yet.</b>")
+    rich = "<p><b>📊 CREDIT USAGE BY USER</b></p>" + (f"<table>{''.join(tbl_rows)}</table>" if users else "<p><b>No usage recorded yet.</b></p>")
+    fb = "<b>📊 CREDIT USAGE BY USER</b>\n<blockquote>" + "\n".join(fb_lines) + "</blockquote>"
+    kb = InlineKeyboardMarkup([
+        [styled_btn("👥 Users", callback_data="adm:users", style="primary"),
+         styled_btn("⬅️ Back", callback_data="adm:dash", style="primary")],
+    ])
+    return rich, fb, kb
+
+
+def _render_admin_user_detail_bundle(db, target_chat_id: int) -> Tuple[str, str, InlineKeyboardMarkup]:
+    today = _ist_today_str()
+    u = db.query(BotUser).filter(BotUser.chat_id == target_chat_id).first()
+    if not u:
+        return "", "<b>❌ User not found.</b>", InlineKeyboardMarkup([[styled_btn("⬅️ Back", callback_data="adm:users", style="primary")]])
+
+    links_cnt = db.query(UserWatch).filter(UserWatch.chat_id == target_chat_id).count()
+    alerts_cnt = db.query(Alert).filter(Alert.chat_id == target_chat_id, Alert.is_active == True).count()
+    cr_today = int(u.credits_used_today or 0) if u.credits_reset_date == today else 0
+    cr_total = int(u.credits_used_total or 0)
+    lim = int(u.daily_credit_limit or 0)
+    lim_str = "Unlimited" if (lim == 0 or _is_admin(target_chat_id)) else f"{lim}/day"
+    st_badge = "🟢 Allowed" if u.status == "allowed" else ("⏳ Pending" if u.status == "pending" else "⛔ Blocked")
+    disp_nm = html.escape(u.full_name or "User")
+    disp_un = f" (@{html.escape(u.username)})" if u.username else ""
+
+    rich = (
+        f"<p><b>👤 {disp_nm}{disp_un} · {st_badge}</b></p>"
+        "<table>"
+        "<tr><th><b>Field</b></th><th><b>Value</b></th></tr>"
+        f"<tr><td><b>User ID</b></td><td><b><code>{target_chat_id}</code></b></td></tr>"
+        f"<tr><td><b>Links · Alerts</b></td><td><b>{links_cnt} · {alerts_cnt}</b></td></tr>"
+        f"<tr><td><b>Credits</b></td><td><b>{cr_today} today · {cr_total:,} total</b></td></tr>"
+        f"<tr><td><b>Daily Limit</b></td><td><b>{lim_str}</b></td></tr>"
+        "</table>"
+    )
+    fb = (
+        f"<b>👤 {disp_nm}{disp_un} · {st_badge}</b>\n"
+        f"<blockquote><b>"
+        f"ID: <code>{target_chat_id}</code>\n"
+        f"Links: {links_cnt} · Alerts: {alerts_cnt}\n"
+        f"Credits: {cr_today} today · {cr_total:,} total\n"
+        f"Daily Limit: {lim_str}"
+        f"</b></blockquote>"
+    )
+    rows = [
+        [styled_btn("🔗 View Links", callback_data=f"adm:links:{target_chat_id}", style="primary"),
+         styled_btn("🎯 Set Daily Limit", callback_data=f"adm:limit:{target_chat_id}", style="primary")],
+    ]
+    if not _is_admin(target_chat_id):
+        if u.status == "allowed":
+            rows.append([
+                styled_btn("⛔ Block", callback_data=f"adm:block:{target_chat_id}", style="danger"),
+                styled_btn("⬅️ Back", callback_data="adm:users", style="primary"),
+            ])
+        else:
+            rows.append([
+                styled_btn("✅ Allow", callback_data=f"adm:allow:{target_chat_id}", style="success"),
+                styled_btn("⬅️ Back", callback_data="adm:users", style="primary"),
+            ])
+    else:
+        rows.append([styled_btn("⬅️ Back", callback_data="adm:users", style="primary")])
+    return rich, fb, InlineKeyboardMarkup(rows)
+
+
+def _render_admin_user_links_bundle(db, target_chat_id: int) -> Tuple[str, str, InlineKeyboardMarkup]:
+    watches = (
+        db.query(UserWatch)
+        .filter(UserWatch.chat_id == target_chat_id)
+        .order_by(UserWatch.created_at.desc())
+        .limit(15)
+        .all()
+    )
+    if not watches:
+        kb = InlineKeyboardMarkup([[styled_btn("⬅️ Back", callback_data=f"adm:user:{target_chat_id}", style="primary")]])
+        return "", "<b>🔗 No tracked links for this user.</b>", kb
+    tbl_rows = ["<tr><th><b>Product</b></th><th><b>Price</b></th></tr>"]
+    fb_lines = []
+    for w in watches:
+        p = w.product
+        if not p:
+            continue
+        pm = get_platform_meta(getattr(p, "platform", "") or detect_platform(p.url) or "ajio")
+        nm = f"{pm['icon']} {p.brand} — {p.title[:26]}"
+        pr = f"₹{p.final_payable:,}"
+        tbl_rows.append(f"<tr><td><b>{html.escape(nm)}</b></td><td><b>{pr}</b></td></tr>")
+        fb_lines.append(f"<b>• {html.escape(nm)} · {pr}</b>")
+    rich = f"<p><b>🔗 USER LINKS ({len(watches)})</b></p><table>{''.join(tbl_rows)}</table>"
+    fb = f"<b>🔗 USER LINKS ({len(watches)})</b>\n<blockquote>" + "\n".join(fb_lines) + "</blockquote>"
+    kb = InlineKeyboardMarkup([[styled_btn("⬅️ Back", callback_data=f"adm:user:{target_chat_id}", style="primary")]])
+    return rich, fb, kb
 
 
 def settings_menu_rich_bundle() -> Tuple[str, str, InlineKeyboardMarkup]:
@@ -765,7 +1059,7 @@ def _render_proxy_manager_bundle(db, page: int = 0) -> Tuple[str, str, InlineKey
         )
         rich = (
             f"<p><b>🌐 PROXY POOL  ·  0 / {MAX_PROXIES}</b></p>"
-            "<p><b>No proxies added yet. Tap ＋ Add Proxies to enable 0-credit Ajio scraping.</b></p>"
+            "<p><b>No proxies added yet. Tap ＋ Add Proxies to enable 0-credit scraping.</b></p>"
         )
     else:
         chunk = proxies[page * per_page : (page + 1) * per_page]
@@ -1016,7 +1310,7 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
     finally:
         db.close()
 
-    body = "\n\n".join(entry_blocks) if entry_blocks else "<b>No log entries yet. Paste an Ajio link or tap Check All Live.</b>"
+    body = "\n\n".join(entry_blocks) if entry_blocks else "<b>No log entries yet. Paste any store link or tap Check All Live.</b>"
 
     text = (
         f"<b>📜 BOT ACTIVITY LOGS  ·  {mode_label}</b>\n"
@@ -1045,13 +1339,13 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
         nav_row.append(styled_btn("Next ▶", callback_data=f"logs:{filter_mode}:{page + 1}", style="primary"))
 
     # Build compact 1-tap clipboard snapshot (strictly <= 250 chars for Telegram CopyTextButton limit)
-    _cp_lines = [f"AjioPulse Logs | Today: {credits_today}cr"]
+    _cp_lines = [f"ShopPulse Logs | Today: {credits_today}cr"]
     for _r in chunk[:4]:
         _ts = _fmt_ist_time(_r.created_at).replace(" IST", "")
         _pt = (_r.product_title or _r.event_type or "Log").split("—")[0].strip()[:18]
         _det = re.sub(r"\s+", " ", (_r.details or "")).strip()[:36]
         _cp_lines.append(f"{_ts} {_pt}: {_det}")
-    _copy_payload = "\n".join(_cp_lines)[:250].strip() or "AjioPulse Logs: No entries yet"
+    _copy_payload = "\n".join(_cp_lines)[:250].strip() or "ShopPulse Logs: No entries yet"
 
     kb = InlineKeyboardMarkup(
         [
@@ -1147,7 +1441,7 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         c_lbl = f"Coupon ({bill['best_coupon_code'][:8]})"
         sav_val = f"-₹{bill['best_coupon_savings']:,}"
         rec_rows.append(f"<b><code>{html.escape(_receipt_line(c_lbl, sav_val, 24))}</code></b>")
-    else:
+    elif coupons:
         rec_rows.append(f"<b><code>{html.escape(_receipt_line('Coupon', 'None', 24))}</code></b>")
 
     deliv_val = "FREE" if bill["delivery_fee"] == 0 else f"₹{bill['delivery_fee']}"
@@ -1188,11 +1482,16 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
 
 
 def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_code: str = "") -> InlineKeyboardMarkup:
-    pm = get_platform_meta(getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio")
+    eff_plat = getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio"
+    pm = get_platform_meta(eff_plat)
     sizes = json.loads(p.sizes_json or "[]")
+    coupons = json.loads(p.coupons_json or "[]")
     colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
     is_oos = is_product_out_of_stock(sizes)
+    has_coupons = bool(coupons)
+    lid = _logo_id(eff_plat)
     col_row = [styled_btn(f"🎨 Colours ({len(colors)}) · Switch / Track All", callback_data=f"colors:{p.id}", style="primary")] if len(colors) > 1 else []
+    rm_lbl = "🔕 Stop & Remove" if active_alert else "🗑️ Remove"
     if is_oos:
         al_btn = (
             styled_btn(f"✅ Alert Active ({active_alert.check_interval_min or 5}m) · Edit", callback_data=f"al_mg:{active_alert.id}", style="success")
@@ -1204,8 +1503,8 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
             rows.append(col_row)
         rows.extend([
             [styled_btn("↻ Refresh Live", callback_data=f"refresh:{p.id}", style="primary"),
-             styled_btn(f"View on {pm['name']}" if _logo_id(getattr(p, "platform", "ajio")) else f"🛒 View on {pm['name']}", url=p.url, style="primary", icon_custom_emoji_id=_logo_id(getattr(p, "platform", "ajio")))],
-            [styled_btn("🗑️ Untrack", callback_data=f"untrack:{p.id}", style="danger"),
+             styled_btn(f"View on {pm['name']}" if lid else f"🛒 View on {pm['name']}", url=p.url, style="primary", icon_custom_emoji_id=lid)],
+            [styled_btn(rm_lbl, callback_data=f"untrack:{p.id}", style="danger"),
              styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ])
         return InlineKeyboardMarkup(rows)
@@ -1216,9 +1515,10 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
         else styled_btn("🔔 Set Alert", callback_data=f"al_start:{p.id}", style="primary")
     )
     rows = [
-        [styled_btn(f"Buy on {pm['name']}" if _logo_id(getattr(p, "platform", "ajio")) else f"🛒 Buy on {pm['name']}", url=p.url, style="success", icon_custom_emoji_id=_logo_id(getattr(p, "platform", "ajio")))],
+        [styled_btn(f"Buy on {pm['name']}" if lid else f"🛒 Buy on {pm['name']}", url=p.url, style="success", icon_custom_emoji_id=lid)],
     ]
-    rows.append([styled_btn("🎟️ Change Coupon", callback_data=f"bill:{p.id}", style="primary")])
+    if has_coupons:
+        rows.append([styled_btn("🎟️ Change Coupon", callback_data=f"bill:{p.id}", style="primary")])
     rows.append([
         al_btn,
         styled_btn("↻ Refresh", callback_data=f"refresh:{p.id}", style="primary"),
@@ -1226,46 +1526,89 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
     if col_row:
         rows.append(col_row)
     rows.append([
-        styled_btn("🗑️ Untrack", callback_data=f"untrack:{p.id}", style="danger"),
+        styled_btn(rm_lbl, callback_data=f"untrack:{p.id}", style="danger"),
         styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
     ])
     return InlineKeyboardMarkup(rows)
 
 
-def _render_color_picker(p: Product) -> Tuple[str, InlineKeyboardMarkup]:
+def _render_color_picker_rich_bundle(p: Product) -> Tuple[str, str, InlineKeyboardMarkup]:
+    """Returns (rich_html_table, fallback_html, keyboard) for 🎨 Colours across all 4 platforms."""
     colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
+    sizes = json.loads(getattr(p, "sizes_json", "[]") or "[]")
+    cur_oos = is_product_out_of_stock(sizes)
     cur_col = getattr(p, "color", "") or "Current"
+    eff_plat = getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio"
+    pm = get_platform_meta(eff_plat)
+
     if not colors:
-        return (
-            "<b>🎨 No other colours available for this product.</b>",
-            InlineKeyboardMarkup([[styled_btn("← Back to Product", callback_data=f"back_p:{p.id}", style="primary")]]),
-        )
+        empty_kb = InlineKeyboardMarkup([[styled_btn("← Back to Product", callback_data=f"back_p:{p.id}", style="primary")]])
+        empty_msg = "<b>🎨 No other colours available for this product.</b>"
+        return "", empty_msg, empty_kb
+
     rows = []
     btns = []
+    tbl_rows = ["<tr><th><b>#</b></th><th><b>Colour</b></th><th><b>Stock</b></th></tr>"]
+    fb_lines = []
+
     for idx, c in enumerate(colors[:16]):
         cname = str(c.get("color") or c.get("sku") or f"Colour {idx + 1}")[:22]
-        is_sel = (str(c.get("sku") or "").lower() == (p.sku or "").lower())
-        lbl = f"✓ {cname}" if is_sel else cname
-        btns.append(
-            styled_btn(lbl, callback_data=f"pick_col:{p.id}:{idx}", style=("success" if is_sel else "primary"))
+        is_sel = (str(c.get("sku") or "").lower() == (p.sku or "").lower()) or bool(c.get("selected"))
+        c_stock = (not cur_oos) if is_sel else c.get("in_stock")
+
+        if c_stock is True:
+            st_txt = "🟢 In Stock"
+            dot = "🟢"
+            btn_style = "success" if is_sel else "primary"
+        elif c_stock is False:
+            st_txt = "🔴 Out of Stock"
+            dot = "🔴"
+            btn_style = "danger"
+        else:
+            st_txt = "🔍 Tap to Check"
+            dot = "🎨"
+            btn_style = "success" if is_sel else "primary"
+
+        lbl = f"✓ {dot} {cname}" if is_sel else f"{dot} {cname}"
+        btns.append(styled_btn(lbl[:28], callback_data=f"pick_col:{p.id}:{idx}", style=btn_style))
+
+        name_cell = f"✓ {html.escape(cname)}" if is_sel else html.escape(cname)
+        tbl_rows.append(
+            f"<tr><td><b>{idx + 1}</b></td><td><b>{name_cell}</b></td><td><b>{st_txt}</b></td></tr>"
         )
+        fb_lines.append(f"<b>{idx + 1}. {name_cell} — {st_txt}</b>")
+
     for i in range(0, len(btns), 2):
         rows.append(btns[i : i + 2])
     if len(colors) > 1:
-        rows.append([styled_btn(f"⚡ Track All {len(colors)} Colours", callback_data=f"track_all_col:{p.id}", style="primary")])
+        rows.append([styled_btn(f"⚡ Track All {len(colors)} Colours (Live Stock)", callback_data=f"track_all_col:{p.id}", style="success")])
     rows.append([
         styled_btn("← Product", callback_data=f"back_p:{p.id}", style="primary"),
         styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
     ])
-    text = (
+
+    rich_html = (
+        f"<p><b>🎨 COLOURS  ·  {len(colors)} AVAILABLE</b></p>"
+        f"<p><b>{pm['icon']} [{pm['badge']}] {html.escape(p.brand.upper())} — {html.escape(p.title[:55])}</b></p>"
+        f"<p><b>Current: {html.escape(cur_col)}</b></p>"
+        f"<table>{''.join(tbl_rows)}</table>"
+        f"<p><b>Tap any colour to check live price, stock &amp; sizes — or Track All at once.</b></p>"
+    )
+    fallback_html = (
         f"<b>🎨 COLOURS  ·  {len(colors)} AVAILABLE</b>\n"
         f"<blockquote><b>"
-        f"{html.escape(p.brand.upper())} — {html.escape(p.title[:55])}\n"
-        f"Current: {html.escape(cur_col)}\n"
-        f"Tap any colour to inspect live price &amp; bill, or track all at once."
-        f"</b></blockquote>"
+        f"{pm['icon']} [{pm['badge']}] {html.escape(p.brand.upper())} — {html.escape(p.title[:55])}\n"
+        f"Current: {html.escape(cur_col)}"
+        f"</b></blockquote>\n"
+        f"<blockquote>" + "\n".join(fb_lines) + "</blockquote>\n"
+        f"<b>Tap any colour to check live price, stock &amp; sizes — or Track All at once.</b>"
     )
-    return text, InlineKeyboardMarkup(rows)
+    return rich_html, fallback_html, InlineKeyboardMarkup(rows)
+
+
+def _render_color_picker(p: Product) -> Tuple[str, InlineKeyboardMarkup]:
+    _, fb, kb = _render_color_picker_rich_bundle(p)
+    return fb, kb
 
 
 def format_product_card_rich(p: Product, db=None, selected_coupon: str = "", active_alert: Optional[Alert] = None) -> str:
@@ -1322,9 +1665,10 @@ def format_product_card_rich(p: Product, db=None, selected_coupon: str = "", act
     bill_rows = [
         f"<tr><th><b>{pm['name']} Checkout Bill</b></th><th><b>Amount</b></th></tr>",
         f"<tr><td><b>Selling Price</b></td><td><b>₹{bill['selling_price']:,}</b></td></tr>",
-        f"<tr><td><b>{html.escape(cpn_lbl)}</b></td><td><b>{cpn_val}</b></td></tr>",
-        f"<tr><td><b>Delivery Fee</b></td><td><b>{deliv_val}</b></td></tr>",
     ]
+    if coupons or bill["best_coupon_savings"] > 0:
+        bill_rows.append(f"<tr><td><b>{html.escape(cpn_lbl)}</b></td><td><b>{cpn_val}</b></td></tr>")
+    bill_rows.append(f"<tr><td><b>Delivery Fee</b></td><td><b>{deliv_val}</b></td></tr>")
     if bill["platform_fee"] > 0:
         bill_rows.append(f"<tr><td><b>Platform Fee</b></td><td><b>₹{bill['platform_fee']}</b></td></tr>")
     bill_rows.append(f"<tr><td><b>✅ FINAL PAYABLE</b></td><td><b>₹{bill['final_payable']:,}</b></td></tr>")
@@ -1475,7 +1819,7 @@ def _render_logs_rich_bundle(filter_mode: str = "all", page: int = 0) -> Tuple[s
 
     left_str = f"  |  Left: {latest_left}" if latest_left else ""
     if len(t_rows) == 1:
-        table_html = "<p><b>No log entries yet. Paste an Ajio link to start.</b></p>"
+        table_html = "<p><b>No log entries yet. Paste any store link to start.</b></p>"
     else:
         table_html = f"<table>{''.join(t_rows)}</table>"
 
@@ -1985,16 +2329,15 @@ def _render_single_alert_manager(a: Alert) -> Tuple[str, InlineKeyboardMarkup]:
 # ==================== COMMANDS ====================
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    ok = await _ensure_access(chat_id, update.effective_user, context, reply_fn=update.message.reply_text, is_start=True)
+    if not ok:
+        return
     try:
-        _sdb = SessionLocal()
-        try:
-            set_setting(_sdb, "owner_chat_id", str(chat_id))
-        finally:
-            _sdb.close()
-    except Exception:
-        pass
-    try:
-        m_bar = await update.message.reply_text("<b>⚡ ShopPulse Pro Ready</b>", parse_mode=ParseMode.HTML, reply_markup=bottom_reply_keyboard())
+        m_bar = await update.message.reply_text(
+            "<b>🛍️ ShopPulse Pro Ready</b>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=bottom_reply_keyboard(chat_id),
+        )
         _track_ui_msg(chat_id, m_bar.message_id)
     except Exception:
         pass
@@ -2176,7 +2519,7 @@ async def _send_watchlist(chat_id: int, reply_fn, bot=None):
         watches = db.query(UserWatch).filter(UserWatch.chat_id == chat_id).all()
         if not watches:
             await reply_fn(
-                "<b>No products tracked yet. Paste any Ajio link in chat to start tracking.</b>",
+                "<b>No products tracked yet. Paste any store link in chat to start tracking.</b>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Home", callback_data="menu:home", style="primary")]]),
             )
@@ -2349,7 +2692,7 @@ async def cmd_export_latex(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_checknow(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    wait = await update.message.reply_text("<b>⏳ Checking all tracked Ajio products live...</b>", parse_mode=ParseMode.HTML)
+    wait = await update.message.reply_text("<b>⏳ Checking all tracked products live...</b>", parse_mode=ParseMode.HTML)
     count = await run_scheduled_checks(context, force_all=True)
     await _edit_card(wait, f"<b>✅ Check complete! {count} product(s) updated live.</b>", InlineKeyboardMarkup([[styled_btn("📡 View Status", callback_data="menu:status", style="primary")]]))
 
@@ -2359,7 +2702,7 @@ async def cmd_debug_last(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
         return
     if not LAST_RAW_DEBUG:
-        await update.message.reply_text("<b>No live fetch yet. Paste an Ajio link first.</b>", parse_mode=ParseMode.HTML)
+        await update.message.reply_text("<b>No live fetch yet. Paste a product link first.</b>", parse_mode=ParseMode.HTML)
         return
     payload = json.dumps(LAST_RAW_DEBUG, indent=2, default=str)[:3500]
     await update.message.reply_text(
@@ -2401,9 +2744,39 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    ok = await _ensure_access(chat_id, update.effective_user, context, reply_fn=update.message.reply_text)
+    if not ok:
+        return
     text = (update.message.text or update.message.caption or "").strip()
 
     # Handle persistent bottom quick-nav bar taps
+    if text == "➕ Add Product":
+        await update.message.reply_text(
+            "<b>➕ ADD PRODUCT</b>\n<blockquote><b>Paste any Ajio, Amazon, Flipkart, or Myntra product link (or share message). You can send up to 25 links at once.</b></blockquote>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[styled_btn("⬅️ Back", callback_data="menu:home", style="primary")]]),
+        )
+        return
+    if text == "❓ Help":
+        await update.message.reply_text(
+            "<b>❓ HOW TO USE SHOPPULSE PRO</b>\n<blockquote><b>"
+            "1. Paste any Ajio, Amazon, Flipkart, or Myntra product link.\n"
+            "2. Check live price, stock, sizes, colours &amp; coupons.\n"
+            "3. Tap 🔔 Set Alert to get notified on price drops or restocks."
+            "</b></blockquote>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[styled_btn("⬅️ Back", callback_data="menu:home", style="primary")]]),
+        )
+        return
+    if text == "👑 Admin Panel":
+        if _is_admin(chat_id):
+            db = SessionLocal()
+            try:
+                rich_h, fb_h, kb = _render_admin_dashboard_bundle(db)
+            finally:
+                db.close()
+            await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
+        return
     if text == "📋 Watchlist":
         await _send_watchlist(chat_id, update.message.reply_text, bot=context.bot)
         return
@@ -2411,12 +2784,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _send_alerts(chat_id, update.message.reply_text, bot=context.bot)
         return
     if text == "📡 Live Status":
-        rich_h, fb_h, kb = _render_status_rich_bundle(chat_id)
-        await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
+        if _is_admin(chat_id):
+            rich_h, fb_h, kb = _render_status_rich_bundle(chat_id)
+            await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
         return
     if text == "📜 Bot Logs":
-        rich_h, fb_h, kb = _render_logs_rich_bundle("all", 0)
-        await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
+        if _is_admin(chat_id):
+            rich_h, fb_h, kb = _render_logs_rich_bundle("all", 0)
+            await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
         return
     if text == "⚙️ Settings":
         if _is_admin(chat_id):
@@ -2424,7 +2799,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _send_rich_html(context.bot, chat_id, rich_h, fb_h, reply_markup=kb)
         return
     if text == "⚡ Check All Live":
-        await cmd_checknow(update, context)
+        if _is_admin(chat_id):
+            await cmd_checknow(update, context)
         return
 
     # 1) Pending Input Modes
@@ -2475,6 +2851,35 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(
                 f"<b>✅ Fees updated! Delivery ₹{nums[0]} (FREE with coupon / ≥ ₹{nums[1]}) | Platform ₹{nums[2]}</b>",
                 parse_mode=ParseMode.HTML,
+            )
+            return
+
+        if mode == "user_credit_limit":
+            if not _is_admin(chat_id):
+                return
+            digits = re.sub(r"[^\d]", "", text)
+            if not digits:
+                PENDING_INPUT[chat_id] = state_obj
+                await update.message.reply_text("<b>❌ Enter a number (0 = unlimited, e.g. 50):</b>", parse_mode=ParseMode.HTML)
+                return
+            lim_val = max(0, min(100000, int(digits)))
+            target_uid = int(state_obj.get("target_uid") or 0)
+            db = SessionLocal()
+            try:
+                u = db.query(BotUser).filter(BotUser.chat_id == target_uid).first()
+                if u:
+                    u.daily_credit_limit = lim_val
+                    db.commit()
+                r_h, f_h, kb_u = _render_admin_user_detail_bundle(db, target_uid)
+            finally:
+                db.close()
+            lim_txt = "Unlimited" if lim_val == 0 else f"{lim_val}/day"
+            await _send_rich_html(
+                context.bot,
+                chat_id,
+                f"<p><b>✅ Daily credit limit updated to {lim_txt}.</b></p>" + r_h,
+                f"<b>✅ Daily credit limit updated to {lim_txt}.</b>\n\n" + f_h,
+                reply_markup=kb_u,
             )
             return
 
@@ -2572,13 +2977,30 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "<b>Paste any Ajio, Amazon, Flipkart, or Myntra link to track (or /start).</b>",
             parse_mode=ParseMode.HTML,
-            reply_markup=main_menu_keyboard(),
+            reply_markup=main_menu_keyboard(chat_id),
+        )
+        return
+
+    # Enforce per-user daily credit limit before wasting any ScraperAPI credits
+    _cdb = SessionLocal()
+    try:
+        cr_ok, cr_used_today, cr_lim = check_user_credit_limit(_cdb, chat_id, _is_admin(chat_id), _ist_today_str())
+    finally:
+        _cdb.close()
+    if not cr_ok:
+        await update.message.reply_text(
+            f"<b>⚠️ Daily credit limit reached ({cr_used_today}/{cr_lim}).</b>\n"
+            "<b>Try again tomorrow or ask the bot admin to increase your limit.</b>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[styled_btn("🏠 Home", callback_data="menu:home", style="primary")]]),
         )
         return
 
     urls = urls[:25]
     status_msg = await update.message.reply_text(
-        f"<b>⚡ Scraping {len(urls)} product link(s) live...</b>",
+        "<b>⏳ Fetching product…</b>\n"
+        "<b>✅ Link verified</b>\n"
+        "<b>⏳ Loading page &amp; reading price/stock…</b>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -2623,8 +3045,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 lines.append(f"<b>• {html.escape(p.brand)} — {html.escape(p.title[:35])} | Final: ₹{p.final_payable:,}</b>")
                 buttons.append([styled_btn(f"🔍 {p.brand} · ₹{p.final_payable:,}", callback_data=f"open:{p.id}", style="primary")])
         if failed:
-            lines.append(f"\n<b>⚠️ Failed ({len(failed)}): {html.escape(failed[0][1][:220])}</b>")
-            buttons.append([styled_btn("⚙️ Open Settings", callback_data="menu:settings", style="success")])
+            lines.append(f"\n<b>❌ Couldn't open link ({len(failed)}): {html.escape(failed[0][1][:220])}</b>")
+            if _is_admin(chat_id):
+                buttons.append([styled_btn("⚙️ Open Settings", callback_data="menu:settings", style="success")])
         buttons.append([styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")])
         await _edit_card(status_msg, "\n".join(lines), InlineKeyboardMarkup(buttons[:14]))
     finally:
@@ -2696,7 +3119,7 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
     ])
     rows.append([
         styled_btn("← Product", callback_data=f"back_p:{p.id}", style="primary"),
-        styled_btn("🛒 Buy on Ajio", url=p.url, style="success"),
+        styled_btn(f"🛒 Buy on {get_platform_meta(getattr(p, 'platform', '') or detect_platform(p.url) or 'ajio')['name']}", url=p.url, style="success"),
     ])
     return msg, InlineKeyboardMarkup(rows)
 
@@ -2712,9 +3135,89 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     parts = (q.data or "").split(":")
     action = parts[0]
 
+    if not (action == "adm" and _is_admin(chat_id)):
+        ok = await _ensure_access(chat_id, q.from_user, context, reply_fn=q.message.reply_text)
+        if not ok:
+            return
+
     db = SessionLocal()
     try:
-        if action == "cfg":
+        if action == "adm":
+            if not _is_admin(chat_id):
+                await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+                return
+            sub = parts[1] if len(parts) > 1 else "dash"
+            if sub == "dash":
+                r_h, f_h, kb = _render_admin_dashboard_bundle(db)
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
+            elif sub in ("users", "pending"):
+                r_h, f_h, kb = _render_admin_users_bundle(db, "pending" if sub == "pending" else "all")
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
+            elif sub == "usage":
+                r_h, f_h, kb = _render_admin_usage_bundle(db)
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
+            elif sub == "user" and len(parts) >= 3:
+                uid = int(parts[2])
+                r_h, f_h, kb = _render_admin_user_detail_bundle(db, uid)
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
+            elif sub == "links" and len(parts) >= 3:
+                uid = int(parts[2])
+                r_h, f_h, kb = _render_admin_user_links_bundle(db, uid)
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
+            elif sub in ("allow", "deny", "block") and len(parts) >= 3:
+                uid = int(parts[2])
+                u = db.query(BotUser).filter(BotUser.chat_id == uid).first()
+                if u:
+                    u.status = "allowed" if sub == "allow" else "blocked"
+                    db.commit()
+                    try:
+                        if sub == "allow":
+                            await context.bot.send_message(
+                                chat_id=uid,
+                                text="<b>✅ Access approved! Send /start or paste any product link to begin.</b>",
+                                parse_mode=ParseMode.HTML,
+                                reply_markup=bottom_reply_keyboard(uid),
+                            )
+                        else:
+                            await context.bot.send_message(
+                                chat_id=uid,
+                                text="<b>⛔ Your access request was declined by the admin.</b>",
+                                parse_mode=ParseMode.HTML,
+                            )
+                    except Exception:
+                        pass
+                r_h, f_h, kb = _render_admin_user_detail_bundle(db, uid)
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
+            elif sub == "limit" and len(parts) >= 3:
+                uid = int(parts[2])
+                kb = InlineKeyboardMarkup([
+                    [styled_btn("25 / day", callback_data=f"adm:setlim:{uid}:25", style="primary"),
+                     styled_btn("50 / day", callback_data=f"adm:setlim:{uid}:50", style="primary")],
+                    [styled_btn("100 / day", callback_data=f"adm:setlim:{uid}:100", style="primary"),
+                     styled_btn("250 / day", callback_data=f"adm:setlim:{uid}:250", style="primary")],
+                    [styled_btn("♾️ Unlimited", callback_data=f"adm:setlim:{uid}:0", style="success"),
+                     styled_btn("✏️ Custom", callback_data=f"adm:setlim_c:{uid}", style="primary")],
+                    [styled_btn("⬅️ Back", callback_data=f"adm:user:{uid}", style="primary")],
+                ])
+                await _edit_card(q.message, f"<b>🎯 SET DAILY CREDIT LIMIT</b>\n<b>User ID: <code>{uid}</code></b>", kb)
+            elif sub == "setlim" and len(parts) >= 4:
+                uid, lim_v = int(parts[2]), int(parts[3])
+                u = db.query(BotUser).filter(BotUser.chat_id == uid).first()
+                if u:
+                    u.daily_credit_limit = max(0, lim_v)
+                    db.commit()
+                r_h, f_h, kb = _render_admin_user_detail_bundle(db, uid)
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
+            elif sub == "setlim_c" and len(parts) >= 3:
+                uid = int(parts[2])
+                PENDING_INPUT[chat_id] = {"mode": "user_credit_limit", "target_uid": uid}
+                await q.message.reply_text(
+                    f"<b>✏️ Send daily credit limit for user <code>{uid}</code> (0 = unlimited):</b>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
+                )
+
+        elif action == "cfg":
             sub = parts[1] if len(parts) > 1 else ""
             if sub == "cancel":
                 PENDING_INPUT.pop(chat_id, None)
@@ -2880,10 +3383,32 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if sub == "home":
                 rich_h, fb_h, kb = main_menu_rich_bundle(chat_id)
                 await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
+            elif sub == "add":
+                await _edit_card(
+                    q.message,
+                    "<b>➕ ADD PRODUCT</b>\n<blockquote><b>Paste any Ajio, Amazon, Flipkart, or Myntra product link (or share text). Up to 25 links supported at once.</b></blockquote>",
+                    InlineKeyboardMarkup([[styled_btn("⬅️ Back", callback_data="menu:home", style="primary")]]),
+                )
+            elif sub == "help":
+                await _edit_card(
+                    q.message,
+                    "<b>❓ HOW TO USE SHOPPULSE PRO</b>\n<blockquote><b>"
+                    "1. Paste any Ajio, Amazon, Flipkart, or Myntra link.\n"
+                    "2. View live price, stock, sizes, colours &amp; coupons.\n"
+                    "3. Tap 🔔 Set Alert for instant price-drop or restock alerts."
+                    "</b></blockquote>",
+                    InlineKeyboardMarkup([[styled_btn("⬅️ Back", callback_data="menu:home", style="primary")]]),
+                )
             elif sub == "status":
+                if not _is_admin(chat_id):
+                    await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+                    return
                 rich_h, fb_h, kb = _render_status_rich_bundle(chat_id)
                 await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
             elif sub == "logs":
+                if not _is_admin(chat_id):
+                    await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+                    return
                 rich_h, fb_h, kb = _render_logs_rich_bundle("all", 0)
                 await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
             elif sub == "settings":
@@ -2902,7 +3427,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await _send_latex_export(chat_id, context.bot)
             elif sub == "checknow":
                 _ck_frames = [
-                    "<b>⚡ ▰▱▱▱▱ Connecting to Ajio live...</b>",
+                    "<b>⚡ ▰▱▱▱▱ Connecting to store live...</b>",
                     "<b>⚡ ▰▰▱▱▱ Scraping prices &amp; sizes...</b>",
                     "<b>⚡ ▰▰▰▱▱ Checking coupons &amp; alerts...</b>",
                     "<b>⚡ ▰▰▰▰▱ Finalizing results...</b>",
@@ -3044,8 +3569,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pid = int(parts[1])
             p = db.query(Product).filter(Product.id == pid).first()
             if p:
-                text, kb = _render_color_picker(p)
-                await _send_ui_text(context.bot, chat_id, text, reply_markup=kb)
+                r_html, fb_html, kb = _render_color_picker_rich_bundle(p)
+                await _send_rich_html(context.bot, chat_id, r_html, fb_html, reply_markup=kb)
 
         elif action == "pick_col":
             pid, cidx = int(parts[1]), int(parts[2])
@@ -3103,20 +3628,37 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
                     res_list = await asyncio.gather(*(_scrape_col(c) for c in colors[:12]))
                     ok_c = 0
+                    eff_plat = getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio"
+                    pm = get_platform_meta(eff_plat)
+                    tbl_rows = ["<tr><th><b>Colour</b></th><th><b>Live Stock &amp; Price</b></th></tr>"]
                     for ok, cpid, cnm, st in res_list:
                         results_lines.append(f"<b>• {html.escape(cnm)}: {html.escape(st)}</b>")
+                        tbl_rows.append(f"<tr><td><b>{html.escape(cnm[:20])}</b></td><td><b>{html.escape(st)}</b></td></tr>")
                         if ok:
                             ok_c += 1
-                            btn_rows.append([styled_btn(f"🎨 Open {cnm} · {st[:22]}", callback_data=f"open:{cpid}", style="primary")])
-                    btn_rows.append([styled_btn("📋 Watchlist", callback_data="menu:list", style="success"),
-                                     styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary")])
-                    await _edit_card(
-                        wait,
-                        f"<b>🎨 ALL COLOURS TRACKED ({ok_c}/{len(res_list)})</b>\n"
-                        f"<blockquote><b>🛍️ {html.escape(p.brand.upper())} — {html.escape(p.title[:55])}</b></blockquote>\n"
-                        f"<blockquote>" + "\n".join(results_lines) + "</blockquote>",
-                        InlineKeyboardMarkup(btn_rows[:16]),
+                            b_st = "danger" if "Out of Stock" in st else "success"
+                            btn_rows.append([styled_btn(f"🎨 {cnm[:16]} · {st[:22]}", callback_data=f"open:{cpid}", style=b_st)])
+                    btn_rows.append([
+                        styled_btn("📋 Watchlist", callback_data="menu:list", style="success"),
+                        styled_btn("🏠 Main Menu", callback_data="menu:home", style="primary"),
+                    ])
+                    kb_all = InlineKeyboardMarkup(btn_rows[:16])
+                    rich_all = (
+                        f"<p><b>🎨 ALL COLOURS LIVE ({ok_c}/{len(res_list)})</b></p>"
+                        f"<p><b>{pm['icon']} [{pm['badge']}] {html.escape(p.brand.upper())} — {html.escape(p.title[:55])}</b></p>"
+                        f"<table>{''.join(tbl_rows)}</table>"
+                        f"<p><b>Tap any colour below to open its full card, sizes &amp; alert options.</b></p>"
                     )
+                    fb_all = (
+                        f"<b>🎨 ALL COLOURS LIVE ({ok_c}/{len(res_list)})</b>\n"
+                        f"<blockquote><b>{pm['icon']} [{pm['badge']}] {html.escape(p.brand.upper())} — {html.escape(p.title[:55])}</b></blockquote>\n"
+                        f"<blockquote>" + "\n".join(results_lines) + "</blockquote>"
+                    )
+                    try:
+                        await wait.delete()
+                    except Exception:
+                        pass
+                    await _send_rich_html(context.bot, chat_id, rich_all, fb_all, reply_markup=kb_all, clean_prev=False)
 
         # --- 3-STEP NEW ALERT WIZARD ---
         elif action == "al_start":
@@ -3274,7 +3816,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"<b>⏸️ Alert Paused!</b>\n"
                     f"<blockquote><b>📦 {html.escape(p_title[:75])}\n"
                     f"💳 Auto-check paused (0 credits used).\n"
-                    f"📋 Product tumhari Watchlist &amp; Alerts me safe hai — jab chahein Resume kar lein!</b></blockquote>",
+                    f"📋 Product is safe in your Watchlist &amp; Alerts — resume anytime!</b></blockquote>",
                     parse_mode=ParseMode.HTML,
                     reply_markup=kb,
                 )
@@ -3316,16 +3858,33 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         elif action == "untrack":
             pid = int(parts[1])
+            p = db.query(Product).filter(Product.id == pid).first()
+            p_nm = html.escape(f"{p.brand} — {p.title[:45]}" if p else f"Product #{pid}")
+            await q.message.reply_text(
+                f"<b>🗑️ Remove from Watchlist?</b>\n<blockquote><b>{p_nm}\nThis will also delete any active alerts for this item.</b></blockquote>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[
+                    styled_btn("✅ Yes, Remove", callback_data=f"untrack_ok:{pid}", style="danger"),
+                    styled_btn("⬅️ Cancel", callback_data=f"back_p:{pid}", style="primary"),
+                ]]),
+            )
+
+        elif action == "untrack_ok":
+            pid = int(parts[1])
             db.query(UserWatch).filter(UserWatch.chat_id == chat_id, UserWatch.product_id == pid).delete()
             db.query(Alert).filter(Alert.chat_id == chat_id, Alert.product_id == pid).delete()
             db.commit()
-            await q.message.reply_text("<b>🗑️ Product and its alerts removed.</b>", parse_mode=ParseMode.HTML)
+            await _edit_card(
+                q.message,
+                "<b>🗑️ Product and its alerts removed.</b>",
+                InlineKeyboardMarkup([[styled_btn("🏠 Home", callback_data="menu:home", style="primary")]]),
+            )
 
         elif action == "del_al":
             aid = int(parts[1])
             db.query(Alert).filter(Alert.id == aid, Alert.chat_id == chat_id).delete()
             db.commit()
-            await _edit_card(q.message, "<b>❌ Alert delete ho gaya.</b>", InlineKeyboardMarkup([[styled_btn("🔔 All Alerts", callback_data="menu:alerts", style="primary")]]))
+            await _edit_card(q.message, "<b>🗑️ Alert deleted.</b>", InlineKeyboardMarkup([[styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary"), styled_btn("🏠 Home", callback_data="menu:home", style="primary")]]))
     except Exception as exc:
         logger.exception("Callback error on %s", q.data)
         try:
@@ -3610,7 +4169,7 @@ def main():
 
     start_monitor_ticker(app)
 
-    logger.info("AjioPulse Pro Telegram Bot started!")
+    logger.info("ShopPulse Pro Telegram Bot started!")
     app.run_polling(drop_pending_updates=True)
 
 

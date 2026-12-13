@@ -116,6 +116,22 @@ class BotSetting(Base):
 
 
 
+
+class BotUser(Base):
+    __tablename__ = "bot_users"
+
+    chat_id = Column(BigInteger, primary_key=True, index=True)
+    username = Column(String(120), default="")
+    full_name = Column(String(200), default="")
+    status = Column(String(20), default="pending", index=True)  # allowed, pending, blocked
+    daily_credit_limit = Column(Integer, default=100)            # 0 = unlimited
+    credits_used_today = Column(Integer, default=0)
+    credits_used_total = Column(Integer, default=0)
+    credits_reset_date = Column(String(16), default="")
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    last_active_at = Column(DateTime(timezone=True), default=utcnow)
+
+
 class ActivityLog(Base):
     __tablename__ = "activity_logs"
 
@@ -237,3 +253,105 @@ def clear_activity_logs(db) -> int:
     count = db.query(ActivityLog).delete()
     db.commit()
     return count
+
+
+def get_or_create_bot_user(
+    db,
+    chat_id: int,
+    username: str = "",
+    full_name: str = "",
+    is_admin: bool = False,
+    default_limit: int = 100,
+):
+    """Fetches or creates a BotUser row; auto-allows admin and refreshes profile info."""
+    u = db.query(BotUser).filter(BotUser.chat_id == chat_id).first()
+    now = utcnow()
+    if not u:
+        u = BotUser(
+            chat_id=chat_id,
+            username=(username or "")[:120],
+            full_name=(full_name or "")[:200],
+            status="allowed" if is_admin else "pending",
+            daily_credit_limit=0 if is_admin else max(0, int(default_limit)),
+            credits_used_today=0,
+            credits_used_total=0,
+            credits_reset_date="",
+            created_at=now,
+            last_active_at=now,
+        )
+        db.add(u)
+        db.commit()
+        db.refresh(u)
+        return u, True
+    changed = False
+    if username and u.username != username[:120]:
+        u.username = username[:120]
+        changed = True
+    if full_name and u.full_name != full_name[:200]:
+        u.full_name = full_name[:200]
+        changed = True
+    if is_admin and u.status != "allowed":
+        u.status = "allowed"
+        changed = True
+    u.last_active_at = now
+    if changed:
+        db.commit()
+    else:
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+    return u, False
+
+
+def _sync_user_daily_reset(u: BotUser, ist_today: str) -> bool:
+    if u.credits_reset_date != ist_today:
+        u.credits_used_today = 0
+        u.credits_reset_date = ist_today
+        return True
+    return False
+
+
+def check_user_credit_limit(db, chat_id: int, is_admin: bool, ist_today: str):
+    """Returns (allowed: bool, used_today: int, daily_limit: int). Admin is always allowed."""
+    if is_admin or not chat_id:
+        return True, 0, 0
+    u = db.query(BotUser).filter(BotUser.chat_id == chat_id).first()
+    if not u:
+        return True, 0, 100
+    if _sync_user_daily_reset(u, ist_today):
+        db.commit()
+    lim = int(u.daily_credit_limit or 0)
+    used = int(u.credits_used_today or 0)
+    if lim > 0 and used >= lim:
+        return False, used, lim
+    return True, used, lim
+
+
+def record_user_credits(db, chat_id: int, credits_used: int, ist_today: str) -> None:
+    """Adds ScraperAPI credits spent to the user's daily and lifetime counters."""
+    if not chat_id or credits_used <= 0:
+        return
+    try:
+        u = db.query(BotUser).filter(BotUser.chat_id == chat_id).first()
+        if not u:
+            u = BotUser(
+                chat_id=chat_id,
+                status="allowed",
+                credits_used_today=0,
+                credits_used_total=0,
+                credits_reset_date=ist_today,
+                created_at=utcnow(),
+                last_active_at=utcnow(),
+            )
+            db.add(u)
+        _sync_user_daily_reset(u, ist_today)
+        u.credits_used_today = int(u.credits_used_today or 0) + int(credits_used)
+        u.credits_used_total = int(u.credits_used_total or 0) + int(credits_used)
+        u.last_active_at = utcnow()
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
