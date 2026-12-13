@@ -2426,9 +2426,18 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
     in_stock = [s["size"] for s in sizes if s.get("in_stock")]
     oos = [s["size"] for s in sizes if not s.get("in_stock")]
     if sizes:
-        in_txt = ", ".join(in_stock[:8]) if in_stock else "None"
-        out_txt = ", ".join(oos[:8]) if oos else "None"
-        size_line = f"<b>👟 In Stock: <code>{html.escape(in_txt)}</code>  ·  Out: {html.escape(out_txt)}</b>"
+        if len(in_stock) == 1 and in_stock[0].lower() in ("one size", "free size") and not oos:
+            size_line = "<b>🟢 Status: In Stock</b>"
+        elif in_stock and oos:
+            in_txt = ", ".join(in_stock[:8])
+            out_txt = ", ".join(oos[:8])
+            size_line = f"<b>👟 In Stock: <code>{html.escape(in_txt)}</code>  ·  Out: {html.escape(out_txt)}</b>"
+        elif in_stock:
+            in_txt = ", ".join(in_stock[:8])
+            size_line = f"<b>👟 In Stock: <code>{html.escape(in_txt)}</code></b>"
+        else:
+            out_txt = ", ".join(oos[:8]) if oos else "All"
+            size_line = f"<b>🚫 Out of Stock: {html.escape(out_txt)}</b>"
     else:
         pm = get_platform_meta(getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio")
         size_line = f"<b>👟 Sizes: Check on {pm['name']}</b>"
@@ -2524,12 +2533,7 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
     if has_coupons:
         c_cnt = len(coupons)
         c_lbl = f"🎟️ Coupons ({c_cnt})" if c_cnt > 1 else "🎟️ View Coupon"
-        rows.append([
-            styled_btn(c_lbl, callback_data=f"bill:{p.id}", style="primary"),
-            styled_btn("⚖️ Compare Stores", callback_data=f"cmp:{p.id}", style="primary"),
-        ])
-    else:
-        rows.append([styled_btn("⚖️ Compare Stores", callback_data=f"cmp:{p.id}", style="primary")])
+        rows.append([styled_btn(c_lbl, callback_data=f"bill:{p.id}", style="primary")])
     rows.append([
         al_btn,
         styled_btn("↻ Refresh", callback_data=f"refresh:{p.id}", style="primary"),
@@ -3011,8 +3015,8 @@ async def _navigate_rich(
     await _send_rich_html(bot, chat_id, rich_html, fallback_html, reply_markup=reply_markup)
 
 
-async def _run_with_spinner(bot, chat_id: int, msg, frames: List[str], coro):
-    """Runs an async coroutine while showing Telegram Typing indicator + smooth animated progress bar frames."""
+async def _run_with_spinner(bot, chat_id: int, msg, frames: List[str], coro, done_text: Optional[str] = None):
+    """Runs an async coroutine with monotonic progress (never loops back to 10%/20%; 100% only on completion)."""
     stop_evt = asyncio.Event()
 
     async def _animate():
@@ -3021,24 +3025,36 @@ async def _run_with_spinner(bot, chat_id: int, msg, frames: List[str], coro):
         except Exception:
             pass
         idx = 1
+        step_delays = (1.4, 1.8, 2.2, 2.6, 3.0)
         while not stop_evt.is_set():
+            delay = step_delays[min(idx - 1, len(step_delays) - 1)] if idx < len(frames) else 4.0
             try:
-                await asyncio.wait_for(stop_evt.wait(), timeout=0.65)
+                await asyncio.wait_for(stop_evt.wait(), timeout=delay)
                 break
             except asyncio.TimeoutError:
                 pass
-            if stop_evt.is_set() or msg is None:
+            if stop_evt.is_set():
                 break
-            frame_txt = frames[idx % len(frames)]
-            idx += 1
-            try:
-                await msg.edit_text(frame_txt, parse_mode=ParseMode.HTML)
-            except Exception:
-                pass
+            if idx < len(frames) and msg is not None:
+                frame_txt = frames[idx]
+                idx += 1
+                try:
+                    await msg.edit_text(frame_txt, parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
+            else:
+                # Hold at the last stage (never reset/loop back) and keep typing indicator alive
+                try:
+                    await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+                except Exception:
+                    pass
 
     anim_task = asyncio.create_task(_animate())
+    ok = False
     try:
-        return await coro
+        res = await coro
+        ok = True
+        return res
     finally:
         stop_evt.set()
         anim_task.cancel()
@@ -3046,6 +3062,11 @@ async def _run_with_spinner(bot, chat_id: int, msg, frames: List[str], coro):
             await anim_task
         except BaseException:
             pass
+        if ok and done_text and msg is not None:
+            try:
+                await msg.edit_text(done_text, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
 
 
 async def _send_ui_text(
@@ -4237,10 +4258,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     urls = urls[:25]
     share_hint = extract_share_title_hint(text) if len(urls) == 1 else ""
     _prog_frames = [
-        f"<b>⚡ ▰▱▱▱▱ 20%  ·  Verifying {len(urls)} link(s)…</b>",
-        "<b>⚡ ▰▰▱▱▱ 45%  ·  Fetching live store page…</b>",
-        "<b>⚡ ▰▰▰▱▱ 70%  ·  Reading price, stock &amp; colours…</b>",
-        "<b>⚡ ▰▰▰▰▱ 90%  ·  Checking coupons &amp; final bill…</b>",
+        f"<b>⚡ ▰▱▱▱▱ 15%  ·  Verifying {len(urls)} link(s)…</b>",
+        "<b>⚡ ▰▰▱▱▱ 35%  ·  Fetching live store page…</b>",
+        "<b>⚡ ▰▰▰▱▱ 60%  ·  Reading price, sizes &amp; stock…</b>",
+        "<b>⚡ ▰▰▰▰▱ 85%  ·  Checking coupons &amp; final bill…</b>",
+        "<b>⚡ ▰▰▰▰▱ 95%  ·  Almost ready…</b>",
     ]
     status_msg = await update.message.reply_text(_prog_frames[0], parse_mode=ParseMode.HTML)
 
@@ -4266,6 +4288,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 status_msg,
                 _prog_frames,
                 asyncio.gather(*(_scrape_one(u) for u in urls)),
+                done_text="<b>✅ ▰▰▰▰▰ 100%  ·  Ready!</b>",
             )
             elapsed_sec = round(time.monotonic() - t0_scrape, 1)
             ok_ids = [pid for pid, err in results if pid is not None]

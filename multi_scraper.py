@@ -15,6 +15,7 @@ import html as html_lib
 import json
 import logging
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlencode, unquote, urlparse, urlunparse
 
@@ -866,6 +867,31 @@ def parse_amazon_structured_json(
             "selected": True,
         })
 
+    # Layer C2: 2026 Flipkart HTML Size section (e.g. "Size- UK/India" -> 6, 7, 8, 9, 10)
+    if not sizes:
+        for lbl_el in soup.find_all(["span", "div", "p"], string=re.compile(r"^\s*Size(?:\s*[-–:]\s*UK/India|\s*[-–:]\s*UK|\s*[-–:]\s*IND)?\s*:?\s*$", re.IGNORECASE)):
+            container = lbl_el.parent
+            for _ in range(3):
+                if not container:
+                    break
+                cand_els = container.find_all(["a", "li", "button"])
+                found_here = []
+                for el in cand_els[:30]:
+                    t = _clean_html_text(el.get_text(" ", strip=True))
+                    if not t or len(t) > 12 or not _SIZE_TOKEN_RE.match(t):
+                        continue
+                    if any(x["size"].upper() == t.upper() for x in found_here):
+                        continue
+                    cls = " ".join(el.get("class") or []).lower()
+                    is_dis = any(w in cls for w in ("disabled", "out", "oos", "unavail", "strike"))
+                    found_here.append({"size": t, "in_stock": not is_dis})
+                if len(found_here) >= 2:
+                    sizes.extend(found_here)
+                    break
+                container = container.parent
+            if sizes:
+                break
+
     if not sizes:
         sizes = [{"size": "One Size", "in_stock": cur_in_stock}]
 
@@ -1361,12 +1387,62 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
                 prods_map = obj.get("products")
                 if isinstance(attrs, list) and isinstance(attr_opts, list) and isinstance(prods_map, dict):
                     col_idx = -1
+                    size_idx = -1
                     for i, a_item in enumerate(attrs):
                         if isinstance(a_item, dict):
                             aid = str(a_item.get("id") or a_item.get("text") or a_item.get("name") or "").lower()
-                            if "color" in aid or "colour" in aid:
+                            if col_idx < 0 and ("color" in aid or "colour" in aid):
                                 col_idx = i
-                                break
+                            elif size_idx < 0 and ("size" in aid or "waist" in aid or "uk/india" in aid):
+                                size_idx = i
+                    # Extract real Flipkart sizes (e.g., 6, 7, 8, 9, 10 / S, M, L, XL) for current colour
+                    if 0 <= size_idx < len(attr_opts) and isinstance(attr_opts[size_idx], list):
+                        cur_col_i = None
+                        if col_idx >= 0:
+                            for p_key, p_info in prods_map.items():
+                                if str(p_key).upper() == pid.upper() and isinstance(p_info, dict):
+                                    ai = p_info.get("attributeIndexes")
+                                    if isinstance(ai, list) and col_idx < len(ai):
+                                        cur_col_i = ai[col_idx]
+                                        break
+                        sz_avail_map: Dict[int, bool] = {}
+                        for p_key, p_info in prods_map.items():
+                            if not isinstance(p_info, dict):
+                                continue
+                            ai = p_info.get("attributeIndexes")
+                            if not (isinstance(ai, list) and size_idx < len(ai)):
+                                continue
+                            if cur_col_i is not None and col_idx < len(ai) and ai[col_idx] != cur_col_i:
+                                continue
+                            s_i = ai[size_idx]
+                            if not isinstance(s_i, int):
+                                continue
+                            av = p_info.get("available")
+                            if av is None and "outOfStock" in p_info:
+                                av = not bool(p_info.get("outOfStock"))
+                            if av is None and p_info.get("productStatus"):
+                                ps_l = str(p_info["productStatus"]).lower()
+                                av = not any(w in ps_l for w in ("out_of_stock", "sold_out", "unavailable"))
+                            is_av = bool(av) if isinstance(av, bool) else True
+                            sz_avail_map[s_i] = sz_avail_map.get(s_i, False) or is_av
+                        for s_i, opt in enumerate(attr_opts[size_idx]):
+                            if not isinstance(opt, dict):
+                                continue
+                            sname = str(opt.get("value") or opt.get("text") or opt.get("name") or "").strip()
+                            if not sname or len(sname) > 14:
+                                continue
+                            if any(s["size"].upper() == sname.upper() for s in sizes):
+                                continue
+                            opt_av = opt.get("available")
+                            if opt_av is None and "outOfStock" in opt:
+                                opt_av = not bool(opt.get("outOfStock"))
+                            if s_i in sz_avail_map:
+                                final_av = sz_avail_map[s_i]
+                            elif isinstance(opt_av, bool):
+                                final_av = opt_av
+                            else:
+                                final_av = bool(cur_in_stock)
+                            sizes.append({"size": sname, "in_stock": final_av})
                     if 0 <= col_idx < len(attr_opts) and isinstance(attr_opts[col_idx], list):
                         col_vals = attr_opts[col_idx]
                         idx_to_prod: Dict[int, Tuple[str, Dict[str, Any]]] = {}
@@ -1398,8 +1474,19 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
                                     avail_v = not any(w in ps_l for w in ("out_of_stock", "sold_out", "unavailable"))
                                 c_st = bool(avail_v) if isinstance(avail_v, bool) else None
                                 _add_fk_col(p_key, cname, p_u, c_st, is_sel=(p_key.upper() == pid.upper()))
-                # Pattern 2: Attribute dict with title/name == Color and values/options list
+                # Pattern 2: Attribute dict with title/name == Color or Size and values/options list
                 t_lbl = str(obj.get("title") or obj.get("name") or obj.get("attributeName") or "").lower()
+                if ("size" in t_lbl) and isinstance(obj.get("values") or obj.get("options"), list):
+                    for opt in (obj.get("values") or obj.get("options") or [])[:24]:
+                        if not isinstance(opt, dict):
+                            continue
+                        sname = str(opt.get("value") or opt.get("text") or opt.get("name") or opt.get("label") or "").strip()
+                        if not sname or len(sname) > 14 or any(s["size"].upper() == sname.upper() for s in sizes):
+                            continue
+                        av = opt.get("available")
+                        if av is None and "outOfStock" in opt:
+                            av = not bool(opt.get("outOfStock"))
+                        sizes.append({"size": sname, "in_stock": bool(av) if isinstance(av, bool) else bool(cur_in_stock)})
                 if t_lbl in ("color", "colour") and isinstance(obj.get("values") or obj.get("options"), list):
                     for opt in (obj.get("values") or obj.get("options") or [])[:16]:
                         if not isinstance(opt, dict):
