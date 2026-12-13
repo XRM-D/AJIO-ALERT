@@ -45,7 +45,7 @@ from database import (
     init_db,
     set_setting,
 )
-from multi_scraper import detect_platform, extract_all_supported_urls, extract_share_title_hint, fetch_any_product, get_platform_meta
+from multi_scraper import compare_product_across_stores, detect_platform, extract_all_supported_urls, extract_share_title_hint, fetch_any_product, get_platform_meta
 from scraper import (
     DEFAULT_DELIVERY_FEE,
     DEFAULT_FREE_DELIVERY_MIN,
@@ -733,27 +733,26 @@ def main_menu_text(chat_id: int) -> str:
 
 
 def main_menu_keyboard(chat_id: int = 0, pending_count: int = 0) -> InlineKeyboardMarkup:
-    rows = [
-        [styled_btn("➕ Track Product", callback_data="menu:add", style="success")],
-        [styled_btn("📋 Watchlist", callback_data="menu:list", style="primary"),
-         styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
-    ]
     if chat_id and _is_admin(chat_id):
         adm_lbl = f"👑 Admin ({pending_count})" if pending_count > 0 else "👑 Admin"
-        rows.append([
-            styled_btn(adm_lbl, callback_data="adm:dash", style="success" if pending_count > 0 else "primary"),
-            styled_btn("📜 Logs", callback_data="menu:logs", style="primary"),
-        ])
-        rows.append([
-            styled_btn("⚙️ Settings", callback_data="menu:settings", style="primary"),
-            styled_btn("⚡ Refresh All", callback_data="menu:checknow", style="primary"),
-        ])
-        rows.append([
-            styled_btn("🧪 Experimental", callback_data="exp:home", style="primary"),
-            styled_btn("❓ Help", callback_data="menu:help", style="primary"),
-        ])
+        rows = [
+            [styled_btn("➕ Track Product", callback_data="menu:add", style="success"),
+             styled_btn("🛍️ Ajio", callback_data="exp:store:ajio", style="success")],
+            [styled_btn("📋 Watchlist", callback_data="menu:list", style="primary"),
+             styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
+            [styled_btn(adm_lbl, callback_data="adm:dash", style="success" if pending_count > 0 else "primary"),
+             styled_btn("📜 Logs", callback_data="menu:logs", style="primary")],
+            [styled_btn("⚙️ Settings", callback_data="menu:settings", style="primary"),
+             styled_btn("⚡ Refresh All", callback_data="menu:checknow", style="primary")],
+            [styled_btn("❓ Help", callback_data="menu:help", style="primary")],
+        ]
     else:
-        rows.append([styled_btn("❓ Help", callback_data="menu:help", style="primary")])
+        rows = [
+            [styled_btn("➕ Track Product", callback_data="menu:add", style="success")],
+            [styled_btn("📋 Watchlist", callback_data="menu:list", style="primary"),
+             styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
+            [styled_btn("❓ Help", callback_data="menu:help", style="primary")],
+        ]
     return InlineKeyboardMarkup(rows)
 
 
@@ -897,56 +896,135 @@ def _render_exp_price_bundle(query: str) -> Tuple[str, str, InlineKeyboardMarkup
     return rich, fb, kb
 
 
-def _render_exp_size_bundle(query: str, min_p: int, max_p: int) -> Tuple[str, str, InlineKeyboardMarkup]:
+def _render_exp_size_bundle(
+    query: str, min_p: int, max_p: int, selected_sizes: Optional[List[str]] = None
+) -> Tuple[str, str, InlineKeyboardMarkup]:
     q_esc = html.escape(query[:55])
     rng_esc = html.escape(_fmt_exp_range(min_p, max_p))
     cat = _detect_exp_size_category(query)
+    sel_list = [s.strip().upper() for s in (selected_sizes or []) if s and s.strip()]
+    sel_set = set(sel_list)
 
     if cat == "footwear":
         btn_pairs = [("UK 6", "UK 7"), ("UK 8", "UK 9"), ("UK 10", "UK 11")]
-        hint_rich = "Pick your footwear size below or type custom (e.g. 8, 9 10, UK 7.5)."
-        hint_fb = "Pick your footwear size below or type custom (e.g. <code>8</code>, <code>9 10</code>, <code>UK 7.5</code>)."
+        hint_rich = "Tap one or multiple footwear sizes, then tap Search (or type e.g. 8 9 10, UK 7.5)."
+        hint_fb = "Tap one or multiple sizes, then tap Search (or type <code>8 9 10</code>, <code>UK 7.5</code>)."
         cat_icon = "👟"
     elif cat == "waist":
         btn_pairs = [("28", "30"), ("32", "34"), ("36", "38")]
-        hint_rich = "Pick your waist size below or type custom (e.g. 30 32, 34, or M L)."
-        hint_fb = "Pick your waist size below or type custom (e.g. <code>30 32</code>, <code>34</code>, or <code>M L</code>)."
+        hint_rich = "Tap one or multiple waist sizes, then tap Search (or type e.g. 30 32, M L)."
+        hint_fb = "Tap one or multiple sizes, then tap Search (or type <code>30 32</code>, <code>M L</code>)."
         cat_icon = "👖"
     elif cat == "kids":
         btn_pairs = [("2-3Y", "4-5Y"), ("6-7Y", "8-9Y"), ("10-11Y", "12-13Y")]
-        hint_rich = "Pick kids size below or type custom (e.g. 4-5Y, 6-7Y, 8-9Y)."
-        hint_fb = "Pick kids size below or type custom (e.g. <code>4-5Y</code>, <code>6-7Y</code>, <code>8-9Y</code>)."
+        hint_rich = "Tap one or multiple kids sizes, then tap Search (or type e.g. 4-5Y 6-7Y)."
+        hint_fb = "Tap one or multiple sizes, then tap Search (or type <code>4-5Y 6-7Y</code>)."
         cat_icon = "🧒"
     else:
         btn_pairs = [("XS", "S"), ("M", "L"), ("XL", "XXL")]
-        hint_rich = "Pick your apparel size below or type custom (e.g. M L, 39, 40, 42)."
-        hint_fb = "Pick your apparel size below or type custom (e.g. <code>M L</code>, <code>39</code>, <code>40</code>, <code>42</code>)."
+        hint_rich = "Tap one or multiple sizes, then tap Search (or type e.g. M L, 39 40)."
+        hint_fb = "Tap one or multiple sizes, then tap Search (or type <code>M L</code>, <code>39 40</code>)."
         cat_icon = "👕"
 
+    sel_txt = html.escape(", ".join(sel_list)) if sel_list else "None (tap to multi-select)"
     rich = (
         f"<p><b>{cat_icon} AJIO LIVE SEARCH  ·  STEP 3/3</b></p>"
         "<table>"
         "<tr><th><b>Query</b></th><th><b>Price Range</b></th></tr>"
         f"<tr><td><b>{q_esc}</b></td><td><b>{rng_esc}</b></td></tr>"
+        f"<tr><td><b>Selected Sizes</b></td><td><b>📏 {sel_txt}</b></td></tr>"
         "</table>"
         f"<p><b>{hint_rich}</b></p>"
     )
     fb = (
         f"<b>{cat_icon} AJIO LIVE SEARCH  ·  STEP 3/3</b>\n"
         f"<b>🔍 Query: {q_esc}</b>\n"
-        f"<b>💰 Price: {rng_esc}</b>\n\n"
+        f"<b>💰 Price: {rng_esc}</b>\n"
+        f"<b>📏 Selected: {sel_txt}</b>\n\n"
         f"<b>{hint_fb}</b>"
     )
-    rows = [
-        [styled_btn(a, callback_data=f"exp:sz:{a}", style="primary"),
-         styled_btn(b, callback_data=f"exp:sz:{b}", style="primary")]
-        for a, b in btn_pairs
-    ]
-    rows.append([styled_btn("⚡ Any Size", callback_data="exp:sz:ANY", style="success")])
+    rows = []
+    for a, b in btn_pairs:
+        a_on = a.upper() in sel_set
+        b_on = b.upper() in sel_set
+        rows.append([
+            styled_btn(f"✅ {a}" if a_on else a, callback_data=f"exp:sztog:{a}", style="success" if a_on else "primary"),
+            styled_btn(f"✅ {b}" if b_on else b, callback_data=f"exp:sztog:{b}", style="success" if b_on else "primary"),
+        ])
+    if sel_list:
+        lbl_go = f"🚀 Search ({', '.join(sel_list[:4])})"
+        rows.append([styled_btn(lbl_go, callback_data="exp:szgo", style="success")])
+        rows.append([
+            styled_btn("⚡ Any Size", callback_data="exp:sz:ANY", style="primary"),
+            styled_btn("🔄 Clear", callback_data="exp:szclr", style="danger"),
+        ])
+    else:
+        rows.append([styled_btn("⚡ Any Size", callback_data="exp:sz:ANY", style="success")])
     rows.append([
         styled_btn("← Change Price", callback_data="exp:reprice", style="primary"),
         styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger"),
     ])
+    return rich, fb, InlineKeyboardMarkup(rows)
+
+
+def _get_filtered_exp_items(cache_obj: dict) -> List[dict]:
+    """Applies active Brand multi-select, Coupon-Only toggle, and Sort order over all_items."""
+    base = list(cache_obj.get("all_items") or cache_obj.get("items") or [])
+    sel_brands = {b.strip().lower() for b in (cache_obj.get("selected_brands") or []) if b and b.strip()}
+    if sel_brands:
+        base = [it for it in base if str(it.get("brand") or "").strip().lower() in sel_brands]
+    if cache_obj.get("coupon_only"):
+        base = [it for it in base if int(it.get("coupon_savings") or 0) > 0 or bool(it.get("coupon_status"))]
+    sm = str(cache_obj.get("sort_mode") or "prce-asc")
+    if sm == "discount-desc":
+        base.sort(key=lambda x: (-int(x.get("discount_pct") or 0), int(x.get("price") or 0)))
+    elif sm == "prce-desc":
+        base.sort(key=lambda x: -int(x.get("price") or 0))
+    elif sm == "deal":
+        base.sort(key=lambda x: (int(x.get("offer_price") or x.get("price") or 0), -int(x.get("discount_pct") or 0)))
+    else:
+        base.sort(key=lambda x: int(x.get("price") or 0))
+    return base
+
+
+def _render_exp_brand_picker_bundle(cache_obj: dict) -> Tuple[str, str, InlineKeyboardMarkup]:
+    brands = cache_obj.get("brands") or []
+    sel_list = [str(b) for b in (cache_obj.get("selected_brands") or [])]
+    sel_low = {b.lower() for b in sel_list}
+    sel_txt = html.escape(", ".join(sel_list)) if sel_list else "All Brands"
+    q_esc = html.escape(str(cache_obj.get("query") or "")[:45])
+    rich = (
+        "<p><b>🏷️ FILTER BY AJIO BRANDS</b></p>"
+        "<table>"
+        "<tr><th><b>Query</b></th><th><b>Selected Brands</b></th></tr>"
+        f"<tr><td><b>{q_esc}</b></td><td><b>{sel_txt}</b></td></tr>"
+        "</table>"
+        "<p><b>Tap one or multiple live Ajio brands below, then tap Apply.</b></p>"
+    )
+    fb = (
+        "<b>🏷️ FILTER BY AJIO BRANDS</b>\n"
+        f"<b>🔍 Query: {q_esc}</b>\n"
+        f"<b>✅ Selected: {sel_txt}</b>\n\n"
+        "<b>Tap one or multiple brands below, then tap Apply.</b>"
+    )
+    rows = []
+    # Show up to 14 live brands in 2-column rows using index callback (safe against long brand names)
+    shown = brands[:14]
+    for i in range(0, len(shown), 2):
+        r_pair = []
+        for j in range(i, min(i + 2, len(shown))):
+            b_obj = shown[j]
+            bn = str(b_obj.get("name") or "")
+            bc = int(b_obj.get("count") or 0)
+            on = bn.lower() in sel_low
+            lbl = f"{'✅ ' if on else ''}{bn[:16]} ({bc})"
+            r_pair.append(styled_btn(lbl, callback_data=f"exp:btog:{j}", style="success" if on else "primary"))
+        rows.append(r_pair)
+    rows.append([
+        styled_btn("✅ Apply Brands", callback_data="exp:bapply", style="success"),
+        styled_btn("🔄 All Brands", callback_data="exp:bclr", style="danger"),
+    ])
+    rows.append([styled_btn("← Back to Results", callback_data="exp:bapply", style="primary")])
     return rich, fb, InlineKeyboardMarkup(rows)
 
 
@@ -956,11 +1034,28 @@ def _render_exp_summary_bundle(cache_obj: dict) -> Tuple[str, str, InlineKeyboar
     max_p = int(cache_obj.get("max_p") or 0)
     size_f = str(cache_obj.get("size_filter") or "").strip()
     size_lbl = size_f if size_f else "Any Size"
-    items = cache_obj.get("items") or []
+    sel_brands = cache_obj.get("selected_brands") or []
+    brand_lbl = ", ".join(sel_brands[:3]) + (f" +{len(sel_brands)-3}" if len(sel_brands) > 3 else "") if sel_brands else "All Brands"
+    avail_brands = cache_obj.get("brands") or []
+    cpn_only = bool(cache_obj.get("coupon_only"))
+
+    items = _get_filtered_exp_items(cache_obj)
+    cache_obj["items"] = items
     scanned = int(cache_obj.get("total_scanned") or len(items))
     elapsed = float(cache_obj.get("elapsed_sec") or 0.0)
     rng_txt = _fmt_exp_range(min_p, max_p)
     n = len(items)
+
+    sort_mode = str(cache_obj.get("sort_mode") or "prce-asc")
+    sort_names = {
+        "prce-asc": "💰 Low → High",
+        "discount-desc": "🔥 Max Discount",
+        "deal": "🎯 Best Offer Price",
+        "prce-desc": "💎 High → Low",
+    }
+    sort_cycle = ["prce-asc", "discount-desc", "deal", "prce-desc"]
+    cur_sort_name = sort_names.get(sort_mode, "💰 Low → High")
+    next_sort = sort_cycle[(sort_cycle.index(sort_mode) + 1) % len(sort_cycle)] if sort_mode in sort_cycle else "discount-desc"
 
     if n > 0:
         lo_found = min(it["price"] for it in items)
@@ -974,27 +1069,27 @@ def _render_exp_summary_bundle(cache_obj: dict) -> Tuple[str, str, InlineKeyboar
         cpn_cnt = 0
 
     rich = (
-        "<p><b>🧪 AJIO SEARCH RESULTS</b></p>"
+        "<p><b>🛍️ AJIO FINDER RESULTS</b></p>"
         "<table>"
         "<tr><th><b>Detail</b></th><th><b>Info</b></th></tr>"
         f"<tr><td><b>Query</b></td><td><b>{html.escape(query[:48])}</b></td></tr>"
         f"<tr><td><b>Price Range</b></td><td><b>{html.escape(rng_txt)}</b></td></tr>"
-        f"<tr><td><b>Size Filter</b></td><td><b>📏 {html.escape(size_lbl)}</b></td></tr>"
+        f"<tr><td><b>Sizes</b></td><td><b>📏 {html.escape(size_lbl)}</b></td></tr>"
+        f"<tr><td><b>Brands</b></td><td><b>🏷️ {html.escape(brand_lbl)}</b></td></tr>"
+        f"<tr><td><b>Sort</b></td><td><b>{cur_sort_name}</b></td></tr>"
         f"<tr><td><b>Matched</b></td><td><b>{n} products (from {scanned} scanned)</b></td></tr>"
-        f"<tr><td><b>Found Prices</b></td><td><b>{price_span}</b></td></tr>"
-        f"<tr><td><b>With Offers</b></td><td><b>🎟️ {cpn_cnt} products</b></td></tr>"
+        f"<tr><td><b>Prices / Offers</b></td><td><b>{price_span} · 🎟️ {cpn_cnt}</b></td></tr>"
         "</table>"
-        f"<p><b>⚡ Completed in {elapsed:.1f}s · Tap Show All to load product cards with photos &amp; links.</b></p>"
+        f"<p><b>⚡ Completed in {elapsed:.1f}s · Filter Brands/Sort or tap Stream All.</b></p>"
     )
     fb = (
-        "<b>🧪 AJIO SEARCH RESULTS</b>\n"
+        "<b>🛍️ AJIO FINDER RESULTS</b>\n"
         f"<b>🔍 Query: {html.escape(query[:48])}</b>\n"
-        f"<b>💰 Range: {html.escape(rng_txt)} · 📏 Size: {html.escape(size_lbl)}</b>\n"
-        f"<b>📦 Matched: {n} products (from {scanned} scanned · ⚡ {elapsed:.1f}s)</b>\n"
-        f"<b>🎟️ With Offers: {cpn_cnt} products</b>"
+        f"<b>💰 {html.escape(rng_txt)} · 📏 {html.escape(size_lbl)}</b>\n"
+        f"<b>🏷️ Brands: {html.escape(brand_lbl)} · {cur_sort_name}</b>\n"
+        f"<b>📦 Matched: {n} products (🎟️ {cpn_cnt} offers · ⚡ {elapsed:.1f}s)</b>"
     )
     rows = []
-    sort_mode = str(cache_obj.get("sort_mode") or "price")
     if n > 0:
         show_n = min(n, 20)
         lbl_all = f"⚡ Stream All ({n})" if n <= 20 else f"⚡ Stream First 20 (of {n})"
@@ -1002,10 +1097,19 @@ def _render_exp_summary_bundle(cache_obj: dict) -> Tuple[str, str, InlineKeyboar
         row_s = []
         if n > 5:
             row_s.append(styled_btn("👁️ Stream 5", callback_data="exp:show:5:0", style="primary"))
-        next_sort = "disc" if sort_mode == "price" else "price"
-        sort_lbl = "🔥 Sort: Max Off" if sort_mode == "price" else "💰 Sort: Low Price"
-        row_s.append(styled_btn(sort_lbl, callback_data=f"exp:sort:{next_sort}", style="primary"))
-        rows.append(row_s)
+        if avail_brands:
+            b_btn_lbl = f"🏷️ Brands ({len(sel_brands)} sel)" if sel_brands else f"🏷️ Brands ({len(avail_brands)})"
+            row_s.append(styled_btn(b_btn_lbl, callback_data="exp:brands", style="success" if sel_brands else "primary"))
+        if row_s:
+            rows.append(row_s)
+    elif avail_brands:
+        b_btn_lbl = f"🏷️ Brands ({len(sel_brands)} sel)" if sel_brands else f"🏷️ Brands ({len(avail_brands)})"
+        rows.append([styled_btn(b_btn_lbl, callback_data="exp:brands", style="primary")])
+
+    rows.append([
+        styled_btn(f"🔀 {sort_names[next_sort]}", callback_data=f"exp:sort:{next_sort}", style="primary"),
+        styled_btn("🎟️ Coupon Only: ON" if cpn_only else "🎟️ Coupon Only: OFF", callback_data="exp:cpnonly", style="success" if cpn_only else "primary"),
+    ])
     rows.append([
         styled_btn("📏 Change Size", callback_data="exp:resize", style="primary"),
         styled_btn("💰 Change Price", callback_data="exp:reprice", style="primary"),
@@ -1057,7 +1161,12 @@ async def _run_exp_ajio_search(bot, chat_id: int, query: str, min_p: int, max_p:
             "min_p": min_p,
             "max_p": max_p,
             "size_filter": (size_filter or "").strip(),
-            "items": res.get("items") or [],
+            "all_items": list(res.get("items") or []),
+            "items": list(res.get("items") or []),
+            "brands": list(res.get("brands") or []),
+            "selected_brands": [],
+            "coupon_only": False,
+            "sort_mode": "prce-asc",
             "total_scanned": res.get("total_scanned") or 0,
             "total_on_ajio": res.get("total_on_ajio") or 0,
             "scanned_min_price": int(res.get("scanned_min_price") or 0),
@@ -1227,8 +1336,10 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
 
         col_line = f"<b>🎨 Colour:  {html.escape(col_txt)}{extra_col}</b>"
 
+        disc_p = int(it.get("discount_pct") or 0)
+        steal_tag = " 🔥 STEAL DEAL" if (disc_p >= 65 or (price > 0 and c_sav >= int(price * 0.25))) else ""
         cap = (
-            f"<b>⚡ {html.escape(it['brand'].upper())} · {html.escape(it['title'][:58])}  [{idx + 1}/{total}]</b>\n\n"
+            f"<b>⚡ {html.escape(it['brand'].upper())} · {html.escape(it['title'][:54])}  [{idx + 1}/{total}]{steal_tag}</b>\n\n"
             f"<blockquote>" + "\n".join(rec_lines) + "</blockquote>\n\n"
             f"{sz_line}\n"
             f"{col_line}"
@@ -1236,6 +1347,7 @@ async def _send_exp_product_batch(bot, chat_id: int, cache_obj: dict, start_idx:
         kb = InlineKeyboardMarkup([
             [styled_btn("🛒 Open on Ajio", url=it["url"], style="success"),
              styled_btn("🔍 Full Card", callback_data=f"exp:insp:{idx}", style="primary")],
+            [styled_btn("📌 Quick Track", callback_data=f"exp:track:{idx}", style="primary")],
         ])
 
         img_u = str(it.get("image_url") or "").strip()
@@ -2102,7 +2214,12 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
     if has_coupons:
         c_cnt = len(coupons)
         c_lbl = f"🎟️ Coupons ({c_cnt})" if c_cnt > 1 else "🎟️ View Coupon"
-        rows.append([styled_btn(c_lbl, callback_data=f"bill:{p.id}", style="primary")])
+        rows.append([
+            styled_btn(c_lbl, callback_data=f"bill:{p.id}", style="primary"),
+            styled_btn("⚖️ Compare Stores", callback_data=f"cmp:{p.id}", style="primary"),
+        ])
+    else:
+        rows.append([styled_btn("⚖️ Compare Stores", callback_data=f"cmp:{p.id}", style="primary")])
     rows.append([
         al_btn,
         styled_btn("↻ Refresh", callback_data=f"refresh:{p.id}", style="primary"),
@@ -4329,22 +4446,51 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 else:
                     lo = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
                     hi = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-                    PENDING_INPUT[chat_id] = {"mode": "exp_size", "store": "ajio", "query": q_str, "min_p": lo, "max_p": hi}
-                    r_h, f_h, kb_sz = _render_exp_size_bundle(q_str, lo, hi)
+                    PENDING_INPUT[chat_id] = {"mode": "exp_size", "store": "ajio", "query": q_str, "min_p": lo, "max_p": hi, "selected_sizes": []}
+                    r_h, f_h, kb_sz = _render_exp_size_bundle(q_str, lo, hi, [])
                     await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_sz)
-            elif sub == "sz":
+            elif sub == "sztog":
+                st_obj = PENDING_INPUT.get(chat_id) or {}
+                cache_prev = EXP_SEARCH_CACHE.get(chat_id) or {}
+                q_str = st_obj.get("query") or cache_prev.get("query") or ""
+                lo = int(st_obj.get("min_p") if "min_p" in st_obj else (cache_prev.get("min_p") or 0))
+                hi = int(st_obj.get("max_p") if "max_p" in st_obj else (cache_prev.get("max_p") or 0))
+                tok = (parts[2] if len(parts) > 2 else "").strip().upper()
+                if q_str and tok:
+                    cur_sel = list(st_obj.get("selected_sizes") or [])
+                    if tok in cur_sel:
+                        cur_sel.remove(tok)
+                    else:
+                        cur_sel.append(tok)
+                    st_obj.update({"mode": "exp_size", "store": "ajio", "query": q_str, "min_p": lo, "max_p": hi, "selected_sizes": cur_sel})
+                    PENDING_INPUT[chat_id] = st_obj
+                    r_h, f_h, kb_sz = _render_exp_size_bundle(q_str, lo, hi, cur_sel)
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_sz)
+            elif sub == "szclr":
+                st_obj = PENDING_INPUT.get(chat_id) or {}
+                q_str = st_obj.get("query") or (EXP_SEARCH_CACHE.get(chat_id) or {}).get("query") or ""
+                lo = int(st_obj.get("min_p") or 0)
+                hi = int(st_obj.get("max_p") or 0)
+                if q_str:
+                    st_obj["selected_sizes"] = []
+                    PENDING_INPUT[chat_id] = st_obj
+                    r_h, f_h, kb_sz = _render_exp_size_bundle(q_str, lo, hi, [])
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_sz)
+            elif sub in ("sz", "szgo"):
                 st_obj = PENDING_INPUT.pop(chat_id, None) or {}
                 cache_prev = EXP_SEARCH_CACHE.get(chat_id) or {}
                 q_str = st_obj.get("query") or cache_prev.get("query") or ""
                 lo = int(st_obj.get("min_p") if "min_p" in st_obj else (cache_prev.get("min_p") or 0))
                 hi = int(st_obj.get("max_p") if "max_p" in st_obj else (cache_prev.get("max_p") or 0))
-                raw_sz = parts[2] if len(parts) > 2 else "ANY"
-                sz_f = "" if raw_sz.upper() == "ANY" else _parse_size_filter_input(raw_sz)
+                if sub == "szgo":
+                    sz_f = ", ".join(st_obj.get("selected_sizes") or [])
+                else:
+                    raw_sz = parts[2] if len(parts) > 2 else "ANY"
+                    sz_f = "" if raw_sz.upper() == "ANY" else _parse_size_filter_input(raw_sz)
                 if not q_str:
                     r_h, f_h, kb_e = _render_exp_home_bundle()
                     await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_e)
-                elif cache_prev and cache_prev.get("query") == q_str and int(cache_prev.get("min_p") or 0) == lo and int(cache_prev.get("max_p") or 0) == hi and cache_prev.get("items") and st_obj.get("from_resize"):
-                    # Instant size filter update without re-scraping search catalog!
+                elif cache_prev and cache_prev.get("query") == q_str and int(cache_prev.get("min_p") or 0) == lo and int(cache_prev.get("max_p") or 0) == hi and cache_prev.get("all_items") and st_obj.get("from_resize"):
                     cache_prev["size_filter"] = sz_f
                     r_h, f_h, kb_s = _render_exp_summary_bundle(cache_prev)
                     await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_s)
@@ -4363,8 +4509,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if q_str:
                     lo = int(cache_prev.get("min_p") or 0)
                     hi = int(cache_prev.get("max_p") or 0)
-                    PENDING_INPUT[chat_id] = {"mode": "exp_size", "store": "ajio", "query": q_str, "min_p": lo, "max_p": hi, "from_resize": True}
-                    r_h, f_h, kb_sz = _render_exp_size_bundle(q_str, lo, hi)
+                    prev_sel = [s.strip().upper() for s in str(cache_prev.get("size_filter") or "").split(",") if s.strip()]
+                    PENDING_INPUT[chat_id] = {"mode": "exp_size", "store": "ajio", "query": q_str, "min_p": lo, "max_p": hi, "selected_sizes": prev_sel, "from_resize": True}
+                    r_h, f_h, kb_sz = _render_exp_size_bundle(q_str, lo, hi, prev_sel)
                     await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_sz)
                 else:
                     r_h, f_h, kb_e = _render_exp_home_bundle()
@@ -4379,20 +4526,86 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 else:
                     r_h, f_h, kb_e = _render_exp_home_bundle()
                     await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_e)
+            elif sub == "brands":
+                cache_obj = EXP_SEARCH_CACHE.get(chat_id)
+                if cache_obj and cache_obj.get("brands"):
+                    r_h, f_h, kb_b = _render_exp_brand_picker_bundle(cache_obj)
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_b)
+                else:
+                    await q.answer("No brands found for this search.", show_alert=True)
+            elif sub == "btog":
+                cache_obj = EXP_SEARCH_CACHE.get(chat_id)
+                b_idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
+                if cache_obj and 0 <= b_idx < len(cache_obj.get("brands") or []):
+                    bname = str(cache_obj["brands"][b_idx].get("name") or "")
+                    sel_b = list(cache_obj.get("selected_brands") or [])
+                    if any(x.lower() == bname.lower() for x in sel_b):
+                        sel_b = [x for x in sel_b if x.lower() != bname.lower()]
+                    else:
+                        sel_b.append(bname)
+                    cache_obj["selected_brands"] = sel_b
+                    r_h, f_h, kb_b = _render_exp_brand_picker_bundle(cache_obj)
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_b)
+            elif sub == "bclr":
+                cache_obj = EXP_SEARCH_CACHE.get(chat_id)
+                if cache_obj:
+                    cache_obj["selected_brands"] = []
+                    r_h, f_h, kb_s = _render_exp_summary_bundle(cache_obj)
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_s)
+            elif sub == "bapply":
+                cache_obj = EXP_SEARCH_CACHE.get(chat_id)
+                if cache_obj:
+                    r_h, f_h, kb_s = _render_exp_summary_bundle(cache_obj)
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_s)
+            elif sub == "cpnonly":
+                cache_obj = EXP_SEARCH_CACHE.get(chat_id)
+                if cache_obj:
+                    cache_obj["coupon_only"] = not bool(cache_obj.get("coupon_only"))
+                    r_h, f_h, kb_s = _render_exp_summary_bundle(cache_obj)
+                    await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_s)
             elif sub == "stop":
                 EXP_STOP_FLAGS[chat_id] = True
                 await q.answer("Stopping stream…")
             elif sub == "sort":
                 cache_obj = EXP_SEARCH_CACHE.get(chat_id)
-                if cache_obj and cache_obj.get("items"):
-                    sm = parts[2] if len(parts) > 2 else "price"
+                if cache_obj and cache_obj.get("all_items"):
+                    sm = parts[2] if len(parts) > 2 else "prce-asc"
                     cache_obj["sort_mode"] = sm
-                    if sm == "disc":
-                        cache_obj["items"].sort(key=lambda x: (-int(x.get("discount_pct") or 0), int(x.get("price") or 0)))
-                    else:
-                        cache_obj["items"].sort(key=lambda x: int(x.get("price") or 0))
                     r_h, f_h, kb_s = _render_exp_summary_bundle(cache_obj)
                     await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_s)
+            elif sub == "track":
+                cache_obj = EXP_SEARCH_CACHE.get(chat_id) or {}
+                items = cache_obj.get("items") or []
+                idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
+                if 0 <= idx < len(items):
+                    it = items[idx]
+                    await q.answer("Adding to Watchlist…")
+                    async def _bg_qtrack(target_url: str, brand_lbl: str):
+                        tdb = SessionLocal()
+                        try:
+                            p_obj = await upsert_and_scrape_product(tdb, target_url, chat_id=chat_id, trigger="EXP_TRACK")
+                            await context.bot.send_message(
+                                chat_id=chat_id,
+                                text=f"<b>✅ Added to Watchlist: {html.escape(p_obj.brand)} — {html.escape(p_obj.title[:50])} (₹{p_obj.current_price:,})</b>",
+                                parse_mode=ParseMode.HTML,
+                                reply_markup=InlineKeyboardMarkup([[
+                                    styled_btn("🔔 Set Alert", callback_data=f"al_start:{p_obj.id}", style="success"),
+                                    styled_btn("📋 Watchlist", callback_data="menu:list", style="primary"),
+                                ]]),
+                            )
+                        except Exception as exc_t:
+                            await context.bot.send_message(
+                                chat_id=chat_id,
+                                text=f"<b>❌ Quick Track failed ({html.escape(brand_lbl)}): {html.escape(str(exc_t)[:140])}</b>",
+                                parse_mode=ParseMode.HTML,
+                            )
+                        finally:
+                            tdb.close()
+                    _t = asyncio.create_task(_bg_qtrack(it["url"], it.get("brand", "Ajio")))
+                    _BG_SCRAPE_TASKS.add(_t)
+                    _t.add_done_callback(_BG_SCRAPE_TASKS.discard)
+                else:
+                    await q.answer("Search expired — run a new search.", show_alert=True)
             elif sub == "show":
                 cache_obj = EXP_SEARCH_CACHE.get(chat_id)
                 if not cache_obj or not cache_obj.get("items"):
@@ -4433,6 +4646,90 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     _t.add_done_callback(_BG_SCRAPE_TASKS.discard)
                 else:
                     await q.answer("Search expired — run a new search.", show_alert=True)
+
+        elif action == "cmp":
+            pid = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            p = db.query(Product).filter(Product.id == pid).first()
+            if not p:
+                await q.answer("Product not found.", show_alert=True)
+            else:
+                cur_plat = getattr(p, "platform", "") or detect_platform(p.url) or "ajio"
+                cur_brand = p.brand or ""
+                cur_title = p.title or ""
+                cur_price = int(p.current_price or 0)
+                cur_url = p.url
+                wait_m = await q.message.reply_text(
+                    f"<b>⚖️ Comparing {html.escape(cur_brand)} across Ajio, Myntra, Flipkart &amp; Amazon…</b>",
+                    parse_mode=ParseMode.HTML,
+                )
+                async def _bg_cmp(p_id: int, brand_s: str, title_s: str, plat_s: str, price_i: int, url_s: str, wm):
+                    cdb = SessionLocal()
+                    try:
+                        keys_c = _get_scraperapi_keys(cdb)
+                        pxs_c = _get_proxies(cdb)
+                    finally:
+                        cdb.close()
+                    try:
+                        res = await compare_product_across_stores(
+                            brand=brand_s,
+                            title=title_s,
+                            current_platform=plat_s,
+                            current_price=price_i,
+                            current_url=url_s,
+                            scraperapi_keys=keys_c,
+                            proxies=pxs_c,
+                        )
+                        rows_html = []
+                        fb_lines = []
+                        btn_links = []
+                        cheapest = res.get("cheapest")
+                        cheap_plat = cheapest["platform"] if cheapest else ""
+                        for r_item in res.get("results") or []:
+                            st_nm = r_item["store"]
+                            if r_item["found"] and r_item["price"] > 0:
+                                badge = " 🏆" if r_item["platform"] == cheap_plat else (" (Here)" if r_item.get("is_current") else "")
+                                pr_s = f"₹{r_item['price']:,}{badge}"
+                                rows_html.append(f"<tr><td><b>{html.escape(st_nm)}</b></td><td><b>{pr_s}</b></td><td><b>Matched ✅</b></td></tr>")
+                                fb_lines.append(f"<b>• {html.escape(st_nm)}: {pr_s}</b>")
+                                btn_links.append(styled_btn(f"🛒 {st_nm} · ₹{r_item['price']:,}", url=r_item["url"], style="success" if r_item["platform"] == cheap_plat else "primary"))
+                            else:
+                                rows_html.append(f"<tr><td><b>{html.escape(st_nm)}</b></td><td><b>—</b></td><td><b>Check Link</b></td></tr>")
+                                fb_lines.append(f"<b>• {html.escape(st_nm)}: No exact match</b>")
+                                if r_item.get("url"):
+                                    btn_links.append(styled_btn(f"🔍 Search {st_nm}", url=r_item["url"], style="primary"))
+
+                        sav = int(res.get("savings_vs_current") or 0)
+                        verdict = (
+                            f"🔥 Cheapest on {cheapest['store']} (Save ₹{sav:,}!)"
+                            if (cheapest and sav > 0)
+                            else (f"✅ Best price is already on {cheapest['store']} (₹{cheapest['price']:,})" if cheapest else "Checked all 4 stores.")
+                        )
+                        rich_c = (
+                            "<p><b>⚖️ CROSS-STORE PRICE COMPARE</b></p>"
+                            f"<p><b>{html.escape(brand_s)} — {html.escape(title_s[:52])}</b></p>"
+                            "<table>"
+                            "<tr><th><b>Store</b></th><th><b>Price</b></th><th><b>Status</b></th></tr>"
+                            + "".join(rows_html) +
+                            "</table>"
+                            f"<p><b>{html.escape(verdict)} · ⚡ {res.get('elapsed_sec', 0):.1f}s</b></p>"
+                        )
+                        fb_c = (
+                            "<b>⚖️ CROSS-STORE PRICE COMPARE</b>\n"
+                            f"<b>{html.escape(brand_s)} — {html.escape(title_s[:52])}</b>\n\n"
+                            "<blockquote>" + "\n".join(fb_lines) + "</blockquote>\n\n"
+                            f"<b>{html.escape(verdict)} · ⚡ {res.get('elapsed_sec', 0):.1f}s</b>"
+                        )
+                        kb_rows = [btn_links[i:i+2] for i in range(0, len(btn_links), 2)]
+                        kb_rows.append([
+                            styled_btn("← Back to Product", callback_data=f"open:{p_id}", style="primary"),
+                            styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
+                        ])
+                        await _edit_rich_html(wm, rich_c, fb_c, InlineKeyboardMarkup(kb_rows))
+                    except Exception as exc_c:
+                        await _edit_card(wm, f"<b>❌ Store comparison failed: {html.escape(str(exc_c)[:160])}</b>")
+                _t = asyncio.create_task(_bg_cmp(p.id, cur_brand, cur_title, cur_plat, cur_price, cur_url, wait_m))
+                _BG_SCRAPE_TASKS.add(_t)
+                _t.add_done_callback(_BG_SCRAPE_TASKS.discard)
 
         elif action == "open":
             p = db.query(Product).filter(Product.id == int(parts[1])).first()

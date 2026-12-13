@@ -1819,9 +1819,44 @@ def _parse_ajio_search_json(
             pv = _parse_int(po.get("value") or po.get("formattedValue") or prod.get("price"))
             if pv > 0:
                 all_scanned_prices.append(pv)
+    # Collect live brand counts from matched items + Ajio search facets
+    brand_counts: Dict[str, int] = {}
+    for it in items:
+        b = str(it.get("brand") or "").strip()
+        if b and b.lower() != "ajio":
+            brand_counts[b] = brand_counts.get(b, 0) + 1
+
+    facet_brands: List[Dict[str, Any]] = []
+    facets = data.get("facets") if isinstance(data, dict) else None
+    if isinstance(facets, list):
+        for fc in facets:
+            if not isinstance(fc, dict):
+                continue
+            fc_id = str(fc.get("code") or fc.get("name") or "").lower()
+            if "brand" in fc_id and isinstance(fc.get("values"), list):
+                for fv in fc["values"]:
+                    if isinstance(fv, dict):
+                        bn = _clean_html_text(str(fv.get("name") or fv.get("displayName") or "")).strip()
+                        bc = _parse_int(fv.get("count"))
+                        if bn and bc > 0:
+                            facet_brands.append({"name": bn, "count": bc})
+                break
+
+    # Prioritize brands present in matched items (so filtering always yields results), then append top Ajio facet brands
+    brands_out: List[Dict[str, Any]] = []
+    seen_b = set()
+    for bn, bc in sorted(brand_counts.items(), key=lambda kv: (-kv[1], kv[0].lower())):
+        seen_b.add(bn.lower())
+        brands_out.append({"name": bn, "count": bc, "in_results": True})
+    for fb in sorted(facet_brands, key=lambda x: -x["count"]):
+        if fb["name"].lower() not in seen_b and len(brands_out) < 20:
+            seen_b.add(fb["name"].lower())
+            brands_out.append({"name": fb["name"], "count": fb["count"], "in_results": False})
+
     items.sort(key=lambda x: x["price"])
     return {
         "items": items,
+        "brands": brands_out[:18],
         "total_scanned": len(raw_products),
         "total_on_ajio": total_on_ajio,
         "scanned_min_price": min(all_scanned_prices) if all_scanned_prices else 0,
@@ -1836,6 +1871,8 @@ async def search_ajio_products(
     page_size: int = 45,
     scraperapi_keys: Optional[List[str]] = None,
     proxies: Optional[List[str]] = None,
+    sort_by: str = "prce-asc",
+    brands: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Live-searches Ajio catalog via /api/search with Direct -> Proxy -> ScraperAPI (Standard -> Premium) fallback.
@@ -1847,22 +1884,31 @@ async def search_ajio_products(
     if not q_clean:
         raise ValueError("Empty search query")
 
+    valid_sorts = {"prce-asc", "prce-desc", "discount-desc", "newn", "relevance"}
+    eff_sort = sort_by if sort_by in valid_sorts else "prce-asc"
     q_params: Dict[str, Any] = {
         "fields": "SITE",
         "currentPage": 0,
         "pageSize": min(45, max(10, int(page_size))),
         "format": "json",
-        "query": f"{q_clean}:relevance",
-        "sortBy": "prce-asc",
+        "query": f"{q_clean}:{eff_sort}",
+        "sortBy": eff_sort,
         "gridColumns": 3,
         "advfilter": "true",
         "platform": "Desktop",
         "is_ads_enable_plp": "false",
     }
+    facet_parts: List[str] = []
     if min_price > 0 or max_price > 0:
         lo = max(0, int(min_price))
         hi = int(max_price) if max_price > 0 else 999999
-        q_params["facets"] = f"price:{lo}-{hi}"
+        facet_parts.append(f"price:{lo}-{hi}")
+    for b_sel in (brands or []):
+        bs = str(b_sel or "").strip()
+        if bs:
+            facet_parts.append(f"brand:{bs}")
+    if facet_parts:
+        q_params["facets"] = ":".join(facet_parts)
 
     search_url = f"https://www.ajio.com/api/search?{urlencode(q_params)}"
     headers = {

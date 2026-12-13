@@ -2007,3 +2007,286 @@ async def fetch_any_product(
             f"{get_platform_meta(platform)['name']} page loaded ({source}, {len(html_text)}B) but price/title not found."
         )
     return parsed
+
+
+# ==================== CROSS-STORE SIDE-BY-SIDE PRICE COMPARE ====================
+_CMP_STOPWORDS = {
+    "for", "men", "mens", "man", "women", "womens", "woman", "with", "and", "the",
+    "regular", "slim", "fit", "solid", "printed", "casual", "formal", "cotton",
+    "blend", "pure", "pack", "set", "style", "brand", "new", "latest", "online",
+}
+
+
+def _build_compare_query(brand: str, title: str) -> str:
+    b = re.sub(r"\s+", " ", (brand or "").strip())
+    t = re.sub(r"\s+", " ", (title or "").strip())
+    if b and t.lower().startswith(b.lower()):
+        t = t[len(b):].strip(" -–—:|")
+    words = [w for w in re.findall(r"[A-Za-z0-9\-]+", t) if len(w) >= 2]
+    core = [w for w in words if w.lower() not in _CMP_STOPWORDS][:5]
+    if len(core) < 2:
+        core = words[:5]
+    q = f"{b} {' '.join(core)}".strip() if b and b.lower() not in ("ajio", "amazon", "flipkart", "myntra") else " ".join(core)
+    return re.sub(r"\s+", " ", q).strip()[:65]
+
+
+def _score_compare_match(brand: str, title: str, cand_brand: str, cand_title: str) -> float:
+    b_low = (brand or "").strip().lower()
+    cand_hay = f" {cand_brand} {cand_title} ".lower()
+    if b_low and b_low not in ("ajio", "amazon", "flipkart", "myntra") and len(b_low) >= 3:
+        if b_low not in cand_hay:
+            return 0.0
+    t_tokens = [w for w in re.findall(r"[a-z0-9]+", (title or "").lower()) if len(w) >= 3 and w not in _CMP_STOPWORDS]
+    if not t_tokens:
+        return 0.5
+    hits = sum(1 for tok in t_tokens if tok in cand_hay)
+    return hits / max(1, len(t_tokens))
+
+
+async def _cmp_search_myntra(query: str, brand: str, title: str, keys: List[str], proxies: List[str]) -> Optional[Dict[str, Any]]:
+    from urllib.parse import quote
+    slug = quote(re.sub(r"\s+", "-", query.strip().lower()))
+    api_url = f"https://www.myntra.com/gateway/v2/search/{slug}?p=1&rows=12&o=0"
+    headers = {
+        "User-Agent": DESKTOP_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Referer": f"https://www.myntra.com/{slug}",
+    }
+    client = _get_http_client()
+    raw_json = None
+    for key in (keys or [])[:1]:
+        try:
+            r = await client.get(
+                "https://api.scraperapi.com",
+                params={"api_key": key, "url": api_url, "country_code": "in", "device_type": "desktop"},
+                timeout=12.0,
+            )
+            if r.status_code == 200 and r.text.strip().startswith("{"):
+                raw_json = r.json()
+                break
+        except Exception:
+            pass
+    if not raw_json:
+        try:
+            r = await client.get(api_url, headers=headers, timeout=6.0)
+            if r.status_code == 200 and r.text.strip().startswith("{"):
+                raw_json = r.json()
+        except Exception:
+            pass
+    if not isinstance(raw_json, dict):
+        return None
+    prods = raw_json.get("products") or []
+    best = None
+    best_sc = 0.0
+    for p in prods[:12]:
+        if not isinstance(p, dict):
+            continue
+        cb = str(p.get("brand") or "")
+        ct = str(p.get("productName") or p.get("product") or "")
+        pr = _parse_int(p.get("price"))
+        if pr <= 0:
+            continue
+        sc = _score_compare_match(brand, title, cb, ct)
+        if sc >= 0.34 and (sc > best_sc or (sc == best_sc and best and pr < best["price"])):
+            lpu = str(p.get("landingPageUrl") or "").lstrip("/")
+            u = f"https://www.myntra.com/{lpu}" if lpu else f"https://www.myntra.com/{slug}"
+            best_sc = sc
+            best = {"platform": "myntra", "store": "Myntra", "price": pr, "title": ct[:60], "url": u, "found": True}
+    return best
+
+
+async def _cmp_search_amazon(query: str, brand: str, title: str, keys: List[str], proxies: List[str]) -> Optional[Dict[str, Any]]:
+    from urllib.parse import quote_plus
+    search_url = f"https://www.amazon.in/s?k={quote_plus(query)}"
+    html_txt = ""
+    client = _get_http_client()
+    for key in (keys or [])[:1]:
+        try:
+            r = await client.get(
+                "https://api.scraperapi.com",
+                params={"api_key": key, "url": search_url, "country_code": "in", "device_type": "desktop"},
+                timeout=13.0,
+            )
+            if r.status_code == 200 and len(r.text) > 5000:
+                html_txt = r.text
+                break
+        except Exception:
+            pass
+    if not html_txt:
+        try:
+            r = await client.get(search_url, headers={"User-Agent": DESKTOP_UA, "Accept-Language": "en-IN,en;q=0.9"}, timeout=6.0)
+            if r.status_code == 200 and len(r.text) > 5000:
+                html_txt = r.text
+        except Exception:
+            pass
+    if not html_txt:
+        return None
+    soup = BeautifulSoup(html_txt, "html.parser")
+    best = None
+    best_sc = 0.0
+    for card in soup.select("[data-component-type='s-search-result']")[:10]:
+        asin = str(card.get("data-asin") or "").strip()
+        h2 = card.select_one("h2")
+        pr_el = card.select_one(".a-price-whole")
+        if not h2 or not pr_el:
+            continue
+        ct = h2.get_text(" ", strip=True)
+        pr = _parse_int(pr_el.get_text("", strip=True))
+        if pr <= 0:
+            continue
+        sc = _score_compare_match(brand, title, "", ct)
+        if sc >= 0.34 and (sc > best_sc or (sc == best_sc and best and pr < best["price"])):
+            u = f"https://www.amazon.in/dp/{asin}" if asin else search_url
+            best_sc = sc
+            best = {"platform": "amazon", "store": "Amazon", "price": pr, "title": ct[:60], "url": u, "found": True}
+    return best
+
+
+async def _cmp_search_flipkart(query: str, brand: str, title: str, keys: List[str], proxies: List[str]) -> Optional[Dict[str, Any]]:
+    from urllib.parse import quote_plus
+    search_url = f"https://www.flipkart.com/search?q={quote_plus(query)}"
+    html_txt = ""
+    client = _get_http_client()
+    for key in (keys or [])[:1]:
+        try:
+            r = await client.get(
+                "https://api.scraperapi.com",
+                params={"api_key": key, "url": search_url, "country_code": "in", "device_type": "desktop"},
+                timeout=13.0,
+            )
+            if r.status_code == 200 and len(r.text) > 5000:
+                html_txt = r.text
+                break
+        except Exception:
+            pass
+    if not html_txt:
+        try:
+            r = await client.get(search_url, headers={"User-Agent": DESKTOP_UA, "Accept-Language": "en-IN,en;q=0.9"}, timeout=6.0)
+            if r.status_code == 200 and len(r.text) > 5000:
+                html_txt = r.text
+        except Exception:
+            pass
+    if not html_txt:
+        return None
+    soup = BeautifulSoup(html_txt, "html.parser")
+    best = None
+    best_sc = 0.0
+    for a in soup.select("a[href*='/p/']")[:24]:
+        href = str(a.get("href") or "")
+        parent = a.parent.parent if (a.parent and a.parent.parent) else a.parent
+        blk = parent.get_text(" ", strip=True) if parent else a.get_text(" ", strip=True)
+        m_pr = re.search(r"₹\s*([\d,]+)", blk)
+        if not m_pr:
+            continue
+        pr = _parse_int(m_pr.group(1))
+        ct = (a.get("title") or a.get_text(" ", strip=True) or blk)[:80]
+        if pr <= 0 or len(ct) < 4:
+            continue
+        sc = _score_compare_match(brand, title, "", ct)
+        if sc >= 0.34 and (sc > best_sc or (sc == best_sc and best and pr < best["price"])):
+            u = f"https://www.flipkart.com{href.split('?')[0]}" if href.startswith("/") else href
+            best_sc = sc
+            best = {"platform": "flipkart", "store": "Flipkart", "price": pr, "title": ct[:60], "url": u, "found": True}
+    return best
+
+
+async def _cmp_search_ajio(query: str, brand: str, title: str, keys: List[str], proxies: List[str]) -> Optional[Dict[str, Any]]:
+    from scraper import search_ajio_products
+    try:
+        res = await search_ajio_products(query=query, page_size=12, scraperapi_keys=keys, proxies=proxies)
+        best = None
+        best_sc = 0.0
+        for it in (res.get("items") or [])[:12]:
+            pr = int(it.get("price") or 0)
+            if pr <= 0:
+                continue
+            sc = _score_compare_match(brand, title, it.get("brand", ""), it.get("title", ""))
+            if sc >= 0.30 and (sc > best_sc or (sc == best_sc and best and pr < best["price"])):
+                best_sc = sc
+                best = {"platform": "ajio", "store": "Ajio", "price": pr, "title": str(it.get("title") or "")[:60], "url": it.get("url", ""), "found": True}
+        return best
+    except Exception:
+        return None
+
+
+async def compare_product_across_stores(
+    brand: str,
+    title: str,
+    current_platform: str,
+    current_price: int,
+    current_url: str,
+    scraperapi_keys: Optional[List[str]] = None,
+    proxies: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Compares a product's live price side-by-side across Ajio, Myntra, Flipkart & Amazon India in parallel.
+    Returns matched prices sorted lowest-first + direct search links for stores without an exact match.
+    """
+    from urllib.parse import quote_plus, quote
+    t0 = time.time()
+    q = _build_compare_query(brand, title)
+    cur_p = (current_platform or "ajio").lower()
+    keys = list(scraperapi_keys or [])
+    pxs = list(proxies or [])
+
+    myntra_slug = quote(re.sub(r"\s+", "-", q.lower()))
+    search_urls = {
+        "ajio": f"https://www.ajio.com/search/?text={quote_plus(q)}",
+        "myntra": f"https://www.myntra.com/{myntra_slug}",
+        "flipkart": f"https://www.flipkart.com/search?q={quote_plus(q)}",
+        "amazon": f"https://www.amazon.in/s?k={quote_plus(q)}",
+    }
+    store_names = {"ajio": "Ajio", "myntra": "Myntra", "flipkart": "Flipkart", "amazon": "Amazon"}
+
+    tasks = {}
+    if cur_p != "ajio":
+        tasks["ajio"] = asyncio.wait_for(_cmp_search_ajio(q, brand, title, keys, pxs), timeout=15.0)
+    if cur_p != "myntra":
+        tasks["myntra"] = asyncio.wait_for(_cmp_search_myntra(q, brand, title, keys, pxs), timeout=15.0)
+    if cur_p != "flipkart":
+        tasks["flipkart"] = asyncio.wait_for(_cmp_search_flipkart(q, brand, title, keys, pxs), timeout=15.0)
+    if cur_p != "amazon":
+        tasks["amazon"] = asyncio.wait_for(_cmp_search_amazon(q, brand, title, keys, pxs), timeout=15.0)
+
+    results: List[Dict[str, Any]] = [
+        {
+            "platform": cur_p,
+            "store": store_names.get(cur_p, cur_p.title()),
+            "price": int(current_price or 0),
+            "title": (title or "")[:60],
+            "url": current_url,
+            "found": True,
+            "is_current": True,
+        }
+    ]
+
+    keys_order = list(tasks.keys())
+    gathered = await asyncio.gather(*[tasks[k] for k in keys_order], return_exceptions=True)
+    for plat_k, res in zip(keys_order, gathered):
+        if isinstance(res, dict) and res.get("found") and int(res.get("price") or 0) > 0:
+            res["is_current"] = False
+            results.append(res)
+        else:
+            results.append({
+                "platform": plat_k,
+                "store": store_names.get(plat_k, plat_k.title()),
+                "price": 0,
+                "title": "",
+                "url": search_urls.get(plat_k, ""),
+                "found": False,
+                "is_current": False,
+            })
+
+    found_only = [r for r in results if r["found"] and r["price"] > 0]
+    found_only.sort(key=lambda x: x["price"])
+    cheapest = found_only[0] if found_only else None
+    savings_vs_cur = max(0, int(current_price or 0) - cheapest["price"]) if (cheapest and current_price > 0) else 0
+
+    results.sort(key=lambda x: (not x["found"], x["price"] if x["found"] else 9999999))
+    return {
+        "query": q,
+        "results": results,
+        "cheapest": cheapest,
+        "savings_vs_current": savings_vs_cur,
+        "elapsed_sec": round(time.time() - t0, 1),
+    }
