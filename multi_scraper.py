@@ -1563,31 +1563,87 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
 
         cur_in_stock = any(s.get("in_stock") for s in sizes) if sizes else None
         seen_myn_ids = set()
-        for col in (pdp.get("colours") or []):
-            if not isinstance(col, dict):
-                continue
-            cid = str(col.get("id") or "").strip()
-            cname = str(col.get("label") or col.get("baseColour") or cid).strip()
-            if not cid or cid in seen_myn_ids:
-                continue
+
+        def _add_myn_col(col_obj: Any) -> None:
+            if not isinstance(col_obj, dict):
+                return
+            cid = str(col_obj.get("id") or col_obj.get("styleId") or col_obj.get("productId") or "").strip()
+            if not cid or not cid.isdigit():
+                u_ref = str(col_obj.get("url") or col_obj.get("pdpUrl") or col_obj.get("landingPageUrl") or "")
+                m_cid = re.search(r"/(\d{5,12})(?:/buy|\?|$)", u_ref)
+                if m_cid:
+                    cid = m_cid.group(1)
+            if not cid or not cid.isdigit() or cid in seen_myn_ids:
+                return
+            cname = str(
+                col_obj.get("label")
+                or col_obj.get("baseColour")
+                or col_obj.get("colour")
+                or col_obj.get("color")
+                or col_obj.get("title")
+                or col_obj.get("name")
+                or cid
+            ).strip()
+            if len(cname) > 40:
+                cname = cname[:40]
             seen_myn_ids.add(cid)
             is_sel = (cid == style_id)
             c_st: Optional[bool] = None
             for bk in ("available", "isAvailable", "inStock"):
-                if isinstance(col.get(bk), bool):
-                    c_st = col[bk]
+                if isinstance(col_obj.get(bk), bool):
+                    c_st = col_obj[bk]
                     break
-            if c_st is None and isinstance(col.get("outOfStock"), bool):
-                c_st = not col["outOfStock"]
+            if c_st is None and isinstance(col_obj.get("outOfStock"), bool):
+                c_st = not col_obj["outOfStock"]
             if c_st is None and is_sel:
                 c_st = cur_in_stock
             colors.append({
                 "sku": f"myn_{cid}",
-                "color": cname[:40],
+                "color": cname,
                 "url": f"https://www.myntra.com/{cid}",
                 "in_stock": c_st,
                 "selected": is_sel,
             })
+
+        # Layer 1: pdpData.colours / colourVariants / styles
+        for ckey in ("colours", "colors", "colourVariants", "colorVariants", "styles"):
+            arr_c = pdp.get(ckey)
+            if isinstance(arr_c, list):
+                for col in arr_c[:20]:
+                    _add_myn_col(col)
+
+        # Layer 2: pdpData.related (Myntra 2025/2026 stores colour swatches here on many brands like Decathlon)
+        rel_obj = pdp.get("related")
+        if isinstance(rel_obj, dict):
+            for rkey in ("colours", "colors", "styles", "products", "styleOptions"):
+                arr_r = rel_obj.get(rkey)
+                if isinstance(arr_r, list):
+                    for col in arr_r[:20]:
+                        _add_myn_col(col)
+        elif isinstance(rel_obj, list):
+            for col in rel_obj[:20]:
+                if isinstance(col, dict) and (col.get("label") or col.get("baseColour") or col.get("colour")):
+                    _add_myn_col(col)
+
+        # Layer 3: Deep recursive scan inside window.__myx for nested colours/colourVariants lists
+        if len(colors) <= 1 and isinstance(myx, dict):
+            def _walk_myn_cols(node: Any, depth: int = 0) -> None:
+                if depth > 6 or len(colors) >= 16:
+                    return
+                if isinstance(node, dict):
+                    for k, v in node.items():
+                        kl = str(k).lower()
+                        if kl in ("colours", "colourvariants", "colorvariants", "relatedcolours") and isinstance(v, list):
+                            for it in v[:20]:
+                                _add_myn_col(it)
+                        elif isinstance(v, (dict, list)):
+                            _walk_myn_cols(v, depth + 1)
+                elif isinstance(node, list):
+                    for it in node[:15]:
+                        if isinstance(it, (dict, list)):
+                            _walk_myn_cols(it, depth + 1)
+            _walk_myn_cols(myx)
+
         if colors and style_id not in seen_myn_ids:
             colors.insert(0, {
                 "sku": f"myn_{style_id}",
@@ -1597,32 +1653,65 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
                 "selected": True,
             })
 
-        seen_cpn = set()
+        cpn_by_code: Dict[str, Dict[str, Any]] = {}
 
         def _add_myntra_cpn(code: str, desc: str = "", best_p: int = 0, flat_d: int = 0, min_ord: int = 0) -> None:
             c = (code or "").strip().upper()
-            if not c or len(c) < 3 or c in seen_cpn:
+            if not c or len(c) < 3:
                 return
-            seen_cpn.add(c)
+            clean_d = _clean_html_text(desc or "")
+            # Auto-extract missing flat_d / best_p / min_ord from description text
+            if flat_d <= 0 and clean_d:
+                m_fd = re.search(r"(?:extra|flat|save|get)?\s*(?:rs\.?|₹)\s*([\d,]+)\s*off", clean_d, re.IGNORECASE)
+                if m_fd:
+                    flat_d = _parse_int(m_fd.group(1))
+            if best_p <= 0 and clean_d:
+                m_bpt = re.search(r"(?:best\s*price|get\s*at)\s*[:\-]?\s*(?:rs\.?|₹)\s*([\d,]+)", clean_d, re.IGNORECASE)
+                if m_bpt:
+                    best_p = _parse_int(m_bpt.group(1))
+            if flat_d <= 0 and 0 < best_p < price:
+                flat_d = price - best_p
+            if min_ord <= 0 and clean_d:
+                m_mo = re.search(r"(?:orders?\s*above|above|min(?:imum)?\s*(?:purchase|order|cart)?\s*(?:of)?)\s*(?:rs\.?|₹)\s*([\d,]+)", clean_d, re.IGNORECASE)
+                if m_mo:
+                    min_ord = _parse_int(m_mo.group(1))
+
             d_parts = []
-            if desc:
-                d_parts.append(_clean_html_text(desc))
-            if flat_d > 0 and "off" not in desc.lower():
+            if clean_d:
+                d_parts.append(clean_d)
+            if flat_d > 0 and "off" not in clean_d.lower():
                 d_parts.append(f"Rs. {flat_d} off")
-            if min_ord > 0 and "minimum" not in desc.lower() and "above" not in desc.lower() and "min" not in desc.lower():
-                d_parts.append(f"on min order Rs. {min_ord}")
-            coupons.append({
+            if min_ord > 0 and "minimum" not in clean_d.lower() and "above" not in clean_d.lower() and "min" not in clean_d.lower():
+                d_parts.append(f"on orders above Rs. {min_ord}")
+            eff_bp = best_p if (0 < best_p < price) else 0
+            eff_fd = flat_d if (0 < flat_d < price) else 0
+            new_desc = " · ".join(d_parts) or f"Myntra coupon {c}"
+
+            if c in cpn_by_code:
+                existing = cpn_by_code[c]
+                if eff_bp > 0 and existing["best_price"] == 0:
+                    existing["best_price"] = eff_bp
+                if eff_fd > existing["flat_discount"]:
+                    existing["flat_discount"] = eff_fd
+                    existing["max_saving"] = eff_fd
+                if len(new_desc) > len(existing["description"]) and "myntra coupon" not in new_desc.lower():
+                    existing["description"] = new_desc
+                return
+
+            entry = {
                 "code": c,
-                "description": " · ".join(d_parts) or f"Myntra coupon {c}",
-                "best_price": best_p if (0 < best_p < price) else 0,
-                "flat_discount": flat_d if (0 < flat_d < price) else 0,
-                "max_saving": flat_d if (0 < flat_d < price) else 0,
-            })
+                "description": new_desc,
+                "best_price": eff_bp,
+                "flat_discount": eff_fd,
+                "max_saving": eff_fd,
+            }
+            cpn_by_code[c] = entry
+            coupons.append(entry)
 
         # Source A: pdpData.couponData (Myntra's primary 2025/2026 coupon object)
         cdata = pdp.get("couponData") or pdp.get("coupon")
         if isinstance(cdata, dict):
-            cdesc_obj = cdata.get("couponDescription") or cdata.get("coupon_description") or {}
+            cdesc_obj = cdata.get("couponDescription") or cdata.get("coupon_description") or cdata.get("couponDetails") or {}
             if not isinstance(cdesc_obj, dict):
                 cdesc_obj = {}
             c_code = str(
@@ -1635,73 +1724,94 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
             c_bp = _parse_int(
                 cdesc_obj.get("bestPrice")
                 or cdesc_obj.get("best_price")
+                or cdesc_obj.get("bestPriceText")
                 or cdata.get("bestPrice")
                 or cdata.get("best_price")
             )
             c_disc = _parse_int(
-                cdata.get("couponDiscount")
+                cdesc_obj.get("couponDiscount")
+                or cdesc_obj.get("discount")
+                or cdata.get("couponDiscount")
                 or cdata.get("coupon_discount")
                 or cdata.get("discount")
             )
-            c_min = _parse_int(cdata.get("minOrderValue") or cdata.get("minimumOrder") or cdata.get("minOrder"))
-            c_txt = str(cdesc_obj.get("description") or cdata.get("description") or "")
+            c_min = _parse_int(
+                cdesc_obj.get("minOrderValue")
+                or cdesc_obj.get("minimumOrder")
+                or cdata.get("minOrderValue")
+                or cdata.get("minimumOrder")
+                or cdata.get("minOrder")
+            )
+            c_txt = " ".join(
+                str(x).strip()
+                for x in (
+                    cdesc_obj.get("title"),
+                    cdesc_obj.get("description"),
+                    cdesc_obj.get("subtitle"),
+                    cdata.get("description"),
+                    cdata.get("title"),
+                )
+                if x
+            )
             if c_code:
                 _add_myntra_cpn(c_code, c_txt, best_p=c_bp, flat_d=c_disc, min_ord=c_min)
 
-        # Source B: pdpData.offers (COUPON / BEST_PRICE / BANK_OFFER entries)
-        for off in (pdp.get("offers") or []):
+        # Source B: pdpData.offers & bankOffers (COUPON / BEST_PRICE / MEGA_DEAL / BANK_OFFER entries)
+        all_offers = list(pdp.get("offers") or [])
+        if isinstance(pdp.get("bankOffers"), list):
+            all_offers.extend(pdp.get("bankOffers") or [])
+        for off in all_offers:
             if not isinstance(off, dict):
                 continue
-            raw_title = _clean_html_text(str(off.get("title") or ""))
-            raw_desc = _clean_html_text(str(off.get("description") or ""))
-            raw_details = _clean_html_text(str(off.get("details") or off.get("subtitle") or ""))
+            raw_title = _clean_html_text(str(off.get("title") or off.get("header") or ""))
+            raw_desc = _clean_html_text(str(off.get("description") or off.get("offerText") or ""))
+            raw_details = _clean_html_text(str(off.get("details") or off.get("subtitle") or off.get("discountText") or ""))
             combo_txt = " ".join(x for x in (raw_title, raw_desc, raw_details) if x)
-            code = str(off.get("couponCode") or off.get("code") or "").strip()
+            code = str(off.get("couponCode") or off.get("code") or (off.get("couponDetails") or {}).get("couponCode") or "").strip()
             if not code:
-                m_c = re.search(r"(?:coupon\s*code|use\s*code|code)\s*[:\-]?\s*([A-Z0-9]{4,20})", combo_txt, re.IGNORECASE)
-                if m_c:
+                m_c = re.search(r"(?:coupon\s*code|use\s*code|coupon|code)\s*[:\-]?\s*([A-Z0-9]{4,20})", combo_txt, re.IGNORECASE)
+                if m_c and m_c.group(1).upper() not in ("CODE", "OFFER", "DISCOUNT", "APPLICABLE", "AVAILABLE"):
                     code = m_c.group(1)
             off_bp = _parse_int(off.get("bestPrice") or off.get("discountedPrice") or off.get("best_price"))
-            if off_bp <= 0:
-                m_bp = re.search(r"best\s*price\s*[:\-]?\s*(?:rs\.?|₹)\s*([\d,]+)", combo_txt, re.IGNORECASE)
-                if m_bp:
-                    off_bp = _parse_int(m_bp.group(1))
-            off_disc = _parse_int(off.get("discount") or off.get("maxDiscount") or off.get("saving") or off.get("couponDiscount"))
-            if off_disc <= 0 and off_bp > 0 and off_bp < price:
-                off_disc = price - off_bp
+            off_disc = _parse_int(off.get("discount") or off.get("maxDiscount") or off.get("saving") or off.get("couponDiscount") or off.get("discountAmount"))
             if code:
                 _add_myntra_cpn(code, combo_txt, best_p=off_bp, flat_d=off_disc)
-            elif (0 < off_bp < price) or (0 < off_disc < price):
-                _add_myntra_cpn("MYNTRA_OFFER", combo_txt, best_p=off_bp, flat_d=off_disc)
+            elif (0 < off_bp < price) or (0 < off_disc < price) or re.search(r"(?:rs\.?|₹)\s*\d+\s*off|get\s*at\s*(?:rs\.?|₹)\s*\d+", combo_txt, re.I):
+                lbl_code = "BANK_OFFER" if "bank" in combo_txt.lower() or "card" in combo_txt.lower() else "MYNTRA_OFFER"
+                _add_myntra_cpn(lbl_code, combo_txt, best_p=off_bp, flat_d=off_disc)
 
-        # Source A2: list-form couponData or discounts array
+        # Source A2: list-form couponData / coupons / discounts / applicableCoupons
         for extra_list_key in ("couponData", "coupons", "discounts", "applicableCoupons"):
             arr = pdp.get(extra_list_key)
             if isinstance(arr, list):
                 for item in arr[:10]:
                     if not isinstance(item, dict):
                         continue
-                    cc = str(item.get("couponCode") or item.get("code") or (item.get("couponDescription") or {}).get("couponCode") or "").strip()
-                    cbp = _parse_int(item.get("bestPrice") or (item.get("couponDescription") or {}).get("bestPrice"))
-                    cdi = _parse_int(item.get("couponDiscount") or item.get("discount") or item.get("maxDiscount"))
-                    cmin = _parse_int(item.get("minOrderValue") or item.get("minimumOrder"))
-                    cdesc = str(item.get("description") or item.get("title") or (item.get("couponDescription") or {}).get("description") or "")
+                    cd_sub = item.get("couponDescription") or item.get("couponDetails") or {}
+                    if not isinstance(cd_sub, dict):
+                        cd_sub = {}
+                    cc = str(item.get("couponCode") or item.get("code") or cd_sub.get("couponCode") or "").strip()
+                    cbp = _parse_int(item.get("bestPrice") or cd_sub.get("bestPrice"))
+                    cdi = _parse_int(item.get("couponDiscount") or item.get("discount") or item.get("maxDiscount") or cd_sub.get("discount"))
+                    cmin = _parse_int(item.get("minOrderValue") or item.get("minimumOrder") or cd_sub.get("minOrderValue"))
+                    cdesc = str(item.get("description") or item.get("title") or cd_sub.get("description") or "")
                     if cc:
                         _add_myntra_cpn(cc, cdesc, best_p=cbp, flat_d=cdi, min_ord=cmin)
 
-        # Source C: Deep JSON scan inside entire window.__myx for ALL nested couponCode / bestPrice pairs
-        if not coupons:
-            raw_myx = json.dumps(myx if isinstance(myx, dict) else pdp)
-            for m_cc in re.finditer(r'"(?:couponCode|coupon_code)"\s*:\s*"([A-Z0-9_-]{4,22})"', raw_myx):
-                c_code = m_cc.group(1)
-                win = raw_myx[max(0, m_cc.start() - 350):min(len(raw_myx), m_cc.end() + 450)]
-                m_bp = re.search(r'"(?:bestPrice|best_price)"\s*:\s*"?(?:₹|Rs\.?\s*)?(\d{2,7})"?', win)
-                m_cd = re.search(r'"(?:couponDiscount|coupon_discount|discount|maxDiscount)"\s*:\s*(\d{1,6})', win)
-                m_min = re.search(r'"(?:minOrderValue|minimumOrder|minOrder|minPurchase)"\s*:\s*(\d{2,6})', win)
-                bp_v = int(m_bp.group(1)) if m_bp else 0
-                cd_v = int(m_cd.group(1)) if m_cd else 0
-                min_v = int(m_min.group(1)) if m_min else 0
-                _add_myntra_cpn(c_code, f"Myntra coupon {c_code}", best_p=bp_v, flat_d=cd_v, min_ord=min_v)
+        # Source C (ALWAYS runs to enrich 0-saving coupons or discover nested offers inside window.__myx!)
+        raw_myx = json.dumps(myx if isinstance(myx, dict) else pdp)
+        for m_cc in re.finditer(r'"(?:couponCode|coupon_code)"\s*:\s*"([A-Z0-9_-]{4,22})"', raw_myx):
+            c_code = m_cc.group(1)
+            win = raw_myx[max(0, m_cc.start() - 450):min(len(raw_myx), m_cc.end() + 550)]
+            m_bp = re.search(r'"(?:bestPrice|best_price|bestPriceText)"\s*:\s*"?(?:₹|Rs\.?\s*)?(\d{2,7})"?', win)
+            m_cd = re.search(r'"(?:couponDiscount|coupon_discount|discount|maxDiscount|discountAmount|saving)"\s*:\s*"?(?:₹|Rs\.?\s*)?(\d{1,6})"?', win)
+            m_min = re.search(r'"(?:minOrderValue|minimumOrder|minOrder|minPurchase)"\s*:\s*"?(?:₹|Rs\.?\s*)?(\d{2,6})"?', win)
+            m_ds = re.search(r'"(?:description|offerText|title)"\s*:\s*"([^"]{4,160})"', win)
+            bp_v = int(m_bp.group(1)) if m_bp else 0
+            cd_v = int(m_cd.group(1)) if m_cd else 0
+            min_v = int(m_min.group(1)) if m_min else 0
+            ds_v = m_ds.group(1) if m_ds else f"Myntra coupon {c_code}"
+            _add_myntra_cpn(c_code, ds_v, best_p=bp_v, flat_d=cd_v, min_ord=min_v)
 
     if not title or price <= 0:
         soup = BeautifulSoup(html_text, "html.parser")
@@ -1720,22 +1830,68 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
             if isinstance(offers, dict) and price <= 0:
                 price = _parse_int(offers.get("price"))
 
-    # Source D: Visible HTML fallback for Myntra Best Price / Coupon Code (runs AFTER JSON-LD so price is always populated!)
-    if not coupons and price > 0:
-        m_hc = re.search(r"(?:Coupon\s*code|Use\s*code)\s*[:\-]?\s*([A-Z0-9]{4,20})", html_text, re.IGNORECASE)
+    # Layer 4 HTML colour swatches fallback (e.g. .colors-container a[href*="/buy"])
+    if len(colors) <= 1:
+        try:
+            _csoup = BeautifulSoup(html_text, "html.parser")
+            _seen_hc = {str(c.get("sku") or "").replace("myn_", "") for c in colors}
+            for a_el in _csoup.select('a.colors-imageLink, .colors-container a[href], [class*="colors-"] a[href]'):
+                href = str(a_el.get("href") or "")
+                m_hc_id = re.search(r"/(\d{5,12})(?:/buy|\?|$)", href)
+                if not m_hc_id:
+                    continue
+                hc_id = m_hc_id.group(1)
+                if hc_id in _seen_hc:
+                    continue
+                _seen_hc.add(hc_id)
+                img_el = a_el.find("img")
+                hc_nm = str(a_el.get("title") or (img_el.get("title") if img_el else "") or (img_el.get("alt") if img_el else "") or hc_id).strip()
+                colors.append({
+                    "sku": f"myn_{hc_id}",
+                    "color": hc_nm[:40],
+                    "url": f"https://www.myntra.com/{hc_id}",
+                    "in_stock": None,
+                    "selected": (hc_id == style_id),
+                })
+            if len(colors) > 1 and not any(c.get("selected") for c in colors):
+                colors.insert(0, {
+                    "sku": f"myn_{style_id}",
+                    "color": (color or "Current")[:40],
+                    "url": canon_url,
+                    "in_stock": any(s.get("in_stock") for s in sizes) if sizes else None,
+                    "selected": True,
+                })
+        except Exception:
+            pass
+
+    # Source D: Visible HTML fallback / enrichment for Myntra Best Price / MEGA DEAL / Coupon Code
+    has_priced_cpn = any((int(c.get("flat_discount") or 0) > 0 or int(c.get("best_price") or 0) > 0) for c in coupons)
+    if (not coupons or not has_priced_cpn) and price > 0:
+        m_hc = re.search(r"(?:Coupon\s*code|Use\s*code|Coupon)\s*[:\-]?\s*([A-Z0-9]{4,20})", html_text, re.IGNORECASE)
         m_hbp = re.search(r"(?:Best\s*Price|Get\s*at)\s*[:\-]?\s*(?:Rs\.?|₹)\s*([\d,]+)", html_text, re.IGNORECASE)
         bp_v = _parse_int(m_hbp.group(1)) if m_hbp else 0
-        m_hd = re.search(r"(?:Extra|Flat|Save)\s*(?:Rs\.?|₹)\s*([\d,]+)\s*Off", html_text, re.IGNORECASE)
+        m_hd = re.search(r"(?:Extra|Flat|Save)?\s*(?:Rs\.?|₹)\s*([\d,]+)\s*Off", html_text, re.IGNORECASE)
         hd_v = _parse_int(m_hd.group(1)) if m_hd else (price - bp_v if (0 < bp_v < price) else 0)
         if m_hc or (0 < bp_v < price) or (0 < hd_v < price):
             hc = m_hc.group(1).upper() if m_hc else "MYNTRA_OFFER"
-            coupons.append({
-                "code": hc,
-                "description": f"Rs. {hd_v} off" if hd_v > 0 else f"Myntra offer {hc}",
-                "best_price": bp_v if (0 < bp_v < price) else 0,
-                "flat_discount": hd_v if (0 < hd_v < price) else 0,
-                "max_saving": hd_v if (0 < hd_v < price) else 0,
-            })
+            if hc in ("CODE", "OFFER", "DISCOUNT", "APPLICABLE", "AVAILABLE"):
+                hc = "MYNTRA_OFFER"
+            existing_c = next((c for c in coupons if str(c.get("code") or "").upper() == hc), None)
+            if existing_c:
+                if 0 < bp_v < price and not existing_c.get("best_price"):
+                    existing_c["best_price"] = bp_v
+                if 0 < hd_v < price and not existing_c.get("flat_discount"):
+                    existing_c["flat_discount"] = hd_v
+                    existing_c["max_saving"] = hd_v
+                    existing_c["description"] = f"Rs. {hd_v} off"
+            else:
+                coupons.append({
+                    "code": hc,
+                    "description": f"Rs. {hd_v} off" if hd_v > 0 else f"Myntra offer {hc}",
+                    "best_price": bp_v if (0 < bp_v < price) else 0,
+                    "flat_discount": hd_v if (0 < hd_v < price) else 0,
+                    "max_saving": hd_v if (0 < hd_v < price) else 0,
+                })
 
     if not title and price <= 0:
         return None

@@ -2383,7 +2383,7 @@ def alert_notification_keyboard(p: Product, al: Alert, coupon_code: str = "") ->
     if coupons:
         c_lbl = f"Coupons ({len(coupons)})"
         rows.append([
-            styled_btn(c_lbl, callback_data=f"coupons:{p.id}", style="primary"),
+            styled_btn(c_lbl, callback_data=f"bill:{p.id}", style="primary"),
             styled_btn("Edit Alert", callback_data=f"al_mg:{al.id}", style="primary"),
         ])
         rows.append([
@@ -3245,6 +3245,9 @@ def _render_bill_card_and_kb(p: Product, db, selected_coupon: str = ""):
                     style="danger",
                 )
             )
+        else:
+            ev_desc = html.escape(str(ev.get("description") or "Available on store checkout")[:90])
+            lines.append(f"<b>• <code>{esc_code}</code> — {ev_desc}</b>")
 
     body = "\n".join(lines[:6]) if lines else "<b>• No active coupons for this product.</b>"
     note = f"\n<b>⚠️ {html.escape(bill['coupon_note'])}</b>" if bill["coupon_note"] else ""
@@ -3695,7 +3698,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 _rcode = _rb.get("best_coupon_code", "") if _rb.get("best_coupon_savings", 0) > 0 else ""
                 await _edit_rich_html(q.message, format_product_card_rich(p, db=db, selected_coupon=sel, active_alert=al), format_product_card(p, db=db, selected_coupon=sel, active_alert=al), product_keyboard(p, active_alert=al, coupon_code=_rcode))
 
-        elif action == "bill":
+        elif action in ("bill", "coupons"):
             p = db.query(Product).filter(Product.id == int(parts[1])).first()
             if p:
                 sel = SELECTED_COUPON.get((chat_id, p.id), "")
@@ -3716,14 +3719,24 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             p = db.query(Product).filter(Product.id == pid).first()
             if p:
                 sel = SELECTED_COUPON.get((chat_id, pid), "")
-                await _send_product_card(context.bot, chat_id, p, db, selected_coupon=sel)
+                al = _get_user_alert(db, chat_id, p.id)
+                _bc = json.loads(p.coupons_json or "[]")
+                _bd, _bfm, _bp = _plat_fees(db, getattr(p, "platform", ""), getattr(p, "url", ""))
+                _bb = calculate_final_bill(p.current_price, _bc, _bd, _bfm, _bp, selected_coupon=sel)
+                _bcode = _bb.get("best_coupon_code", "") if _bb.get("best_coupon_savings", 0) > 0 else ""
+                await _edit_rich_html(
+                    q.message,
+                    format_product_card_rich(p, db=db, selected_coupon=sel, active_alert=al),
+                    format_product_card(p, db=db, selected_coupon=sel, active_alert=al),
+                    product_keyboard(p, active_alert=al, coupon_code=_bcode),
+                )
 
         elif action == "colors":
             pid = int(parts[1])
             p = db.query(Product).filter(Product.id == pid).first()
             if p:
                 r_html, fb_html, kb = _render_color_picker_rich_bundle(p)
-                await _send_rich_html(context.bot, chat_id, r_html, fb_html, reply_markup=kb)
+                await _navigate_rich(context.bot, chat_id, q.message, r_html, fb_html, kb)
 
         elif action == "pick_col":
             pid, cidx = int(parts[1]), int(parts[2])
@@ -3732,17 +3745,33 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
                 if 0 <= cidx < len(colors):
                     target_c = colors[cidx]
-                    c_name = str(target_c.get("color") or target_c.get("sku") or "Colour")
-                    c_url = str(target_c.get("url") or f"https://www.ajio.com/p/{target_c.get('sku', '')}")
-                    wait = await q.message.reply_text(
-                        f"<b>🎨 Scraping {html.escape(c_name)} live...</b>",
-                        parse_mode=ParseMode.HTML,
-                    )
-                    try:
-                        new_p = await upsert_and_scrape_product(db, c_url, chat_id=chat_id, trigger="COLOR_SWITCH")
-                        await _send_product_card(context.bot, chat_id, new_p, db, delete_msg=wait, keep_prev=True)
-                    except Exception as exc:
-                        await _edit_card(wait, f"<b>❌ {html.escape(c_name)} scrape error: {html.escape(str(exc)[:180])}</b>")
+                    c_sku = str(target_c.get("sku") or "")
+                    c_name = str(target_c.get("color") or c_sku or "Colour")
+                    # If user tapped the already-open colour, return in-place without wasting a scrape!
+                    if (c_sku and c_sku.lower() == (p.sku or "").lower()) or bool(target_c.get("selected")):
+                        sel = SELECTED_COUPON.get((chat_id, p.id), "")
+                        al = _get_user_alert(db, chat_id, p.id)
+                        _bc = json.loads(p.coupons_json or "[]")
+                        _bd, _bfm, _bp = _plat_fees(db, getattr(p, "platform", ""), getattr(p, "url", ""))
+                        _bb = calculate_final_bill(p.current_price, _bc, _bd, _bfm, _bp, selected_coupon=sel)
+                        _bcode = _bb.get("best_coupon_code", "") if _bb.get("best_coupon_savings", 0) > 0 else ""
+                        await _edit_rich_html(
+                            q.message,
+                            format_product_card_rich(p, db=db, selected_coupon=sel, active_alert=al),
+                            format_product_card(p, db=db, selected_coupon=sel, active_alert=al),
+                            product_keyboard(p, active_alert=al, coupon_code=_bcode),
+                        )
+                    else:
+                        c_url = str(target_c.get("url") or f"https://www.ajio.com/p/{c_sku}")
+                        wait = await q.message.reply_text(
+                            f"<b>🎨 Checking {html.escape(c_name)} live…</b>",
+                            parse_mode=ParseMode.HTML,
+                        )
+                        try:
+                            new_p = await upsert_and_scrape_product(db, c_url, chat_id=chat_id, trigger="COLOR_SWITCH")
+                            await _send_product_card(context.bot, chat_id, new_p, db, delete_msg=wait, keep_prev=True)
+                        except Exception as exc:
+                            await _edit_card(wait, f"<b>❌ {html.escape(c_name)} scrape error: {html.escape(str(exc)[:180])}</b>")
 
         elif action == "track_all_col":
             pid = int(parts[1])
