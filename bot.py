@@ -2387,6 +2387,32 @@ def _get_user_alert(db, chat_id: Optional[int], product_id: int) -> Optional[Ale
     )
 
 
+def _color_dot_emoji(color_name: str) -> str:
+    """Returns a matching colour dot emoji for the product's colour name."""
+    c = str(color_name or "").lower()
+    if any(w in c for w in ("black", "charcoal", "ebony", "jet", "obsidian", "onyx", "carbon", "graphite", "midnight")):
+        return "⚫"
+    if any(w in c for w in ("white", "silver", "ivory", "cream", "pearl", "grey", "gray", "ash", "slate", "platinum", "off-white")):
+        return "⚪"
+    if any(w in c for w in ("blue", "navy", "indigo", "cobalt", "denim", "cyan", "teal", "aqua", "sky", "turquoise", "azure")):
+        return "🔵"
+    if any(w in c for w in ("red", "maroon", "burgundy", "crimson", "wine", "scarlet", "ruby", "rust", "cherry")):
+        return "🔴"
+    if any(w in c for w in ("green", "olive", "mint", "emerald", "lime", "sage", "forest", "khaki", "pistachio")):
+        return "🟢"
+    if any(w in c for w in ("yellow", "gold", "mustard", "lemon", "amber", "beige", "sand", "champagne", "tan")):
+        return "🟡"
+    if any(w in c for w in ("orange", "coral", "peach", "terracotta", "apricot", "tangerine")):
+        return "🟠"
+    if any(w in c for w in ("purple", "violet", "lavender", "lilac", "plum", "mauve", "magenta")):
+        return "🟣"
+    if any(w in c for w in ("brown", "chocolate", "coffee", "camel", "mocha", "walnut", "chestnut", "bronze", "copper")):
+        return "🟤"
+    if any(w in c for w in ("pink", "rose", "blush", "fuchsia", "salmon")):
+        return "🩷"
+    return "🎨"
+
+
 def _clean_display_title(brand: str, title: str, max_len: int = 65) -> str:
     """Strips redundant leading brand name (e.g. 'EVOFOX — EVOFOX One S' -> 'One S') and trims cleanly."""
     t = str(title or "").strip()
@@ -2411,14 +2437,22 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
     col_name = getattr(p, "color", "") or ""
     col_line = ""
     if col_name or len(colors) > 1:
+        _cdot = _color_dot_emoji(col_name)
         extra_c = f"  ·  {len(colors)} Colours" if len(colors) > 1 else ""
-        col_line = f"<b>🎨 Colour: {html.escape(col_name or 'Default')}{extra_c}</b>\n\n"
+        col_line = f"<b>{_cdot} Colour: {html.escape(col_name or 'Default')}{extra_c}</b>\n\n"
 
-    # 1) OUT OF STOCK CARD (No MRP, no "One Size" clutter, clean breathing space)
+    deal_badge = " 🔥" if p.discount_pct >= 50 else (" ✨" if p.discount_pct >= 30 else "")
+
+    # 1) OUT OF STOCK CARD (Colour -> Crossed MRP + Last Price -> Clean OOS Box)
     if is_oos:
         real_oos = [str(s.get("size") or "").strip() for s in sizes[:10] if str(s.get("size") or "").strip().lower() not in ("", "one size", "free size")]
         last_p = p.current_price if p.current_price and p.current_price > 0 else p.mrp
-        price_line = f"<b>💰 Last Price: ₹{last_p:,}</b>" if last_p else ""
+        if p.mrp and last_p and p.mrp > last_p:
+            price_line = f"<b>💰 <s>₹{p.mrp:,}</s>  ₹{last_p:,} ({p.discount_pct}% OFF)</b>"
+        elif last_p:
+            price_line = f"<b>💰 Last Price: ₹{last_p:,}</b>"
+        else:
+            price_line = ""
         al_line = (
             f"<b>✅ Alert Active: {_fmt_price_cond(active_alert.target_price)}  ·  Every {active_alert.check_interval_min or 5}m</b>"
             if active_alert
@@ -2426,7 +2460,7 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         )
         oos_body = ["<b>🚫 CURRENTLY OUT OF STOCK</b>"]
         if real_oos:
-            oos_body.append(f"<b>📏 Sold Out Sizes: <code>{html.escape(', '.join(real_oos))}</code></b>")
+            oos_body.append(f"<b>❌ Out OS: <code>{html.escape(', '.join(real_oos))}</code></b>")
         oos_body.append("")
         oos_body.append(al_line)
         return (
@@ -2448,22 +2482,21 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
     oos = [s["size"] for s in sizes if not s.get("in_stock")]
     if sizes:
         if len(in_stock) == 1 and in_stock[0].lower() in ("one size", "free size") and not oos:
-            size_line = "<b>🟢 Status: In Stock</b>"
+            size_line = "<b>✅ In Stock</b>"
         elif in_stock and oos:
             in_txt = ", ".join(in_stock[:8])
             out_txt = ", ".join(oos[:8])
-            size_line = f"<b>📏 Sizes Available: <code>{html.escape(in_txt)}</code></b>\n<b>🚫 Out of Stock: <code>{html.escape(out_txt)}</code></b>"
+            size_line = f"<b>✅ Size: <code>{html.escape(in_txt)}</code></b>\n<b>❌ Out OS: <code>{html.escape(out_txt)}</code></b>"
         elif in_stock:
             in_txt = ", ".join(in_stock[:8])
             _is_pack = any(w in in_txt.lower() for w in ("pack", " g", "kg", "ml", "ltr", "gm", "pcs", "gb", "tb"))
-            _sz_lbl = "📦 Variant" if _is_pack else "📏 Sizes Available"
+            _sz_lbl = "✅ Pack" if _is_pack else "✅ Size"
             size_line = f"<b>{_sz_lbl}: <code>{html.escape(in_txt)}</code></b>"
         else:
             out_txt = ", ".join(oos[:8]) if oos else "All"
-            size_line = f"<b>🚫 Out of Stock: {html.escape(out_txt)}</b>"
+            size_line = f"<b>❌ Out OS: <code>{html.escape(out_txt)}</code></b>"
     else:
-        pm = get_platform_meta(getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio")
-        size_line = f"<b>📏 Sizes: Check on {pm['name']}</b>"
+        size_line = f"<b>✅ In Stock</b>"
 
     deal_badge = "  🔥" if p.discount_pct >= 50 else ("  ✨" if p.discount_pct >= 30 else "")
     sep = "─" * 24
@@ -2500,9 +2533,8 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         else ""
     )
 
-    if bill["best_coupon_code"] and bill["best_coupon_savings"] > 0:
-        _o_lbl = "With Offer" if any(ev.get("is_bank_offer") for ev in bill.get("evaluated_coupons", []) if ev.get("code", "").upper() == bill["best_coupon_code"].upper()) else f"With {bill['best_coupon_code']}"
-        price_hdr = f"<b>💰 Price: ₹{p.current_price:,}  ·  ✨ {_o_lbl}: ₹{bill['final_payable']:,}</b>"
+    if p.mrp and p.mrp > p.current_price:
+        price_hdr = f"<b>💰 <s>₹{p.mrp:,}</s>  ₹{p.current_price:,} ({p.discount_pct}% OFF){deal_badge}</b>"
     else:
         price_hdr = f"<b>💰 Price: ₹{p.current_price:,}</b>"
     al_part = f"\n{al_badge}" if al_badge else ""
@@ -2716,10 +2748,10 @@ def format_product_card_rich(
     rows = [
         "<tr><th><b>Detail</b></th><th><b>Info</b></th></tr>",
     ]
-    rows.append(f"<tr><td><b>Price</b></td><td><b>₹{bill['selling_price']:,}</b></td></tr>")
+    rows.append(f"<tr><td><b>💰 Price</b></td><td><b>{_strike_text(f'₹{p.mrp:,}') + '  ' if (p.mrp and p.mrp > bill['selling_price']) else ''}₹{bill['selling_price']:,}{disc_txt}</b></td></tr>")
     rows.append(f"<tr><td><b>Stock</b></td><td><b>{html.escape(stock_val)}</b></td></tr>")
     if oos:
-        rows.append(f"<tr><td><b>Sold Out</b></td><td><b>⚪ {html.escape(', '.join(oos[:8]))}</b></td></tr>")
+        rows.append(f"<tr><td><b>❌ Out OS</b></td><td><b>{html.escape(', '.join(oos[:8]))}</b></td></tr>")
     if col_name or len(colors) > 1:
         c_txt = f"{col_name or 'Default'}" + (f" (+{len(colors) - 1} more)" if len(colors) > 1 else "")
         rows.append(f"<tr><td><b>Colour</b></td><td><b>🎨 {html.escape(c_txt)}</b></td></tr>")
@@ -3426,25 +3458,26 @@ def format_alert_notification_card(p: Product, al: Alert, badge_line: str, db=No
     in_stock = [s["size"] for s in sizes if s.get("in_stock")]
     oos = [s["size"] for s in sizes if not s.get("in_stock")]
     if len(in_stock) == 1 and in_stock[0].lower() in ("one size", "free size") and not oos:
-        size_line = "<b>🟢 Status: In Stock</b>"
+        size_line = "<b>✅ In Stock</b>"
     elif in_stock and oos:
         in_txt = ", ".join(in_stock[:8])
         out_txt = ", ".join(oos[:6])
-        size_line = f"<b>📏 Sizes Available: <code>{html.escape(in_txt)}</code></b>\n<b>🚫 Out of Stock: <code>{html.escape(out_txt)}</code></b>"
+        size_line = f"<b>✅ Size: <code>{html.escape(in_txt)}</code></b>\n<b>❌ Out OS: <code>{html.escape(out_txt)}</code></b>"
     elif in_stock:
         in_txt = ", ".join(in_stock[:8])
         _is_pack = any(w in in_txt.lower() for w in ("pack", " g", "kg", "ml", "ltr", "gm", "pcs", "gb", "tb"))
-        _sz_lbl = "📦 Variant" if _is_pack else "📏 Sizes Available"
+        _sz_lbl = "✅ Pack" if _is_pack else "✅ Size"
         size_line = f"<b>{_sz_lbl}: <code>{html.escape(in_txt)}</code></b>"
     else:
-        size_line = "<b>🟢 Status: In Stock</b>"
+        size_line = "<b>✅ In Stock</b>"
 
-    if bill["best_coupon_code"] and bill["best_coupon_savings"] > 0:
-        price_line = f"<b>💰 Price: ₹{p.current_price:,}  ·  ✨ With {html.escape(bill['best_coupon_code'])}: ₹{bill['final_payable']:,}</b>"
+    al_deal = " 🔥" if p.discount_pct >= 50 else (" ✨" if p.discount_pct >= 30 else "")
+    if p.mrp and p.mrp > p.current_price:
+        price_line = f"<b>💰 <s>₹{p.mrp:,}</s>  ₹{p.current_price:,} ({p.discount_pct}% OFF){al_deal}</b>"
     else:
         price_line = f"<b>💰 Price: ₹{p.current_price:,}</b>"
     al_col = getattr(p, "color", "") or ""
-    al_col_line = f"<b>🎨 Colour: {html.escape(al_col)}</b>\n\n" if al_col else ""
+    al_col_line = f"<b>{_color_dot_emoji(al_col)} Colour: {html.escape(al_col)}</b>\n\n" if al_col else ""
 
     sep = "─" * 24
     sp_val = f"₹{bill['selling_price']:,}"
