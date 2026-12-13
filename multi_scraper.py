@@ -490,21 +490,23 @@ def _is_blocked_html(platform: str, text: str) -> bool:
     return False
 
 
-async def _record_sapi_credits(key: str, before_info: Dict[str, Any], params: Dict[str, Any]) -> Tuple[int, str]:
+async def _record_sapi_credits(key: str, before_info: Dict[str, Any], params: Dict[str, Any], min_cost: int = 0, resp_headers: Optional[Any] = None, endpoint: str = "") -> Tuple[int, str]:
     masked = mask_api_key(key)
     before_rem = before_info["remaining"] if before_info.get("ok") else _KEY_LAST_REMAINING.get(key)
     after_info = await check_scraperapi_key_detail(key)
     after_rem = after_info["remaining"] if after_info.get("ok") else None
     lim = after_info.get("limit") or before_info.get("limit") or 5000
+    est_cost = max(int(min_cost or 0), _estimate_sapi_credits(params, resp_headers=resp_headers, endpoint=endpoint))
     if before_rem is not None and after_rem is not None:
-        cr_used = max(0, before_rem - after_rem)
+        api_delta = max(0, before_rem - after_rem)
+        cr_used = max(api_delta, est_cost)
     else:
-        cr_used = _estimate_sapi_credits(params)
+        cr_used = est_cost
     if after_rem is not None:
         _KEY_LAST_REMAINING[key] = after_rem
         note = f"Key {masked} · -{cr_used} cr · Left: {after_rem:,}/{lim:,}"
     else:
-        note = f"Key {masked} · ~{cr_used} cr"
+        note = f"Key {masked} · -{cr_used} cr"
     return cr_used, note
 
 
@@ -538,7 +540,7 @@ async def _fetch_amazon_structured(
                 if resp.status_code == 200:
                     data = resp.json()
                     if isinstance(data, dict) and (data.get("name") or data.get("pricing")):
-                        cr_used, cr_note = await _record_sapi_credits(key, before_info, params)
+                        cr_used, cr_note = await _record_sapi_credits(key, before_info, params, resp_headers=resp.headers, endpoint="structured")
                         return parse_amazon_structured_json(data, asin, credits_used=cr_used, credit_note=cr_note)
                 elif resp.status_code in (401, 403):
                     # Try next param variant if 403 was caused by geo restriction; stop key on 401
@@ -639,9 +641,8 @@ async def _fetch_html_multi(
                 body = resp.text or ""
                 sa_final = resp.headers.get("sa-final-url") or resp.headers.get("x-final-url") or ""
                 if resp.status_code == 200:
-                    total_billed_cr += step_cost
-                    if key in _KEY_LAST_REMAINING:
-                        _KEY_LAST_REMAINING[key] = max(0, _KEY_LAST_REMAINING[key] - step_cost)
+                    _real_step = max(step_cost, _estimate_sapi_credits(params, resp.headers))
+                    total_billed_cr += _real_step
 
                 # If target_url was still a short link and body/header revealed the real PDP URL, normalize & re-fetch!
                 if _is_short_link(target_url):
@@ -673,7 +674,29 @@ async def _fetch_html_multi(
                     continue
 
                 if resp.status_code == 200 and not _is_blocked_html(platform, body):
-                    cr_note = f"Key {masked} ({total_billed_cr} cr · {mode_name})"
+                    _prev_rem = _KEY_LAST_REMAINING.get(key)
+                    _after_rem = None
+                    _lim = 5000
+                    try:
+                        _post = await check_scraperapi_key_detail(key)
+                        if _post.get("ok"):
+                            _after_rem = int(_post["remaining"])
+                            _lim = int(_post.get("limit") or 5000)
+                            if _prev_rem is not None and _prev_rem >= _after_rem:
+                                _api_delta = _prev_rem - _after_rem
+                                if _api_delta > total_billed_cr:
+                                    total_billed_cr = _api_delta
+                            _KEY_LAST_REMAINING[key] = _after_rem
+                    except Exception:
+                        pass
+                    if _after_rem is not None:
+                        cr_note = f"Key {masked} · -{total_billed_cr} cr · Left: {_after_rem:,}/{_lim:,}"
+                    else:
+                        if key in _KEY_LAST_REMAINING:
+                            _KEY_LAST_REMAINING[key] = max(0, _KEY_LAST_REMAINING[key] - total_billed_cr)
+                            cr_note = f"Key {masked} · -{total_billed_cr} cr · Left: {_KEY_LAST_REMAINING[key]:,}/5,000"
+                        else:
+                            cr_note = f"Key {masked} · -{total_billed_cr} cr ({mode_name})"
                     eff_u = _normalize_store_url(sa_final, platform) if (sa_final and detect_platform(sa_final)) else target_url
                     return body, eff_u, f"{mode_name}_{platform}", total_billed_cr, cr_note, ""
 
@@ -1052,6 +1075,7 @@ async def verify_myntra_cart_coupons(
     selling_price: int,
     existing_coupons: List[Dict[str, Any]],
     proxies: Optional[List[str]] = None,
+    scraperapi_keys: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     3-Layer Myntra Coupon & Cart-Check Engine (mirrors Ajio's root-fix):
@@ -1066,6 +1090,7 @@ async def verify_myntra_cart_coupons(
     if style_id and str(style_id).isdigit() and selling_price > 0:
         client = _get_http_client()
         gw_urls = [
+            f"https://www.myntra.com/gateway/v2/product/{style_id}/best-price",
             f"https://www.myntra.com/gateway/v2/product/{style_id}/offers",
             f"https://www.myntra.com/gateway/v2/checkout/coupons?styleId={style_id}",
         ]
@@ -1094,7 +1119,7 @@ async def verify_myntra_cart_coupons(
                                     raw_items.extend(x for x in sv if isinstance(x, dict))
                 for it in raw_items[:15]:
                     cc = str(it.get("couponCode") or it.get("code") or "").strip().upper()
-                    if not cc or len(cc) < 3:
+                    if not cc or len(cc) < 4 or cc.startswith(("SERVICE", "INTERNAL", "TEST", "BANK_")) or cc in ("NULL", "NONE", "OFFER", "COUPON"):
                         continue
                     desc = _clean_html_text(str(it.get("description") or it.get("title") or it.get("message") or ""))
                     min_p = _parse_int(it.get("minOrderValue") or it.get("minimumOrder") or it.get("minPurchase") or it.get("minCartValue"))
@@ -1159,7 +1184,17 @@ async def verify_myntra_cart_coupons(
                 c["description"] = f"Save ₹{fd:,} at Myntra checkout"
             elif mp > 0:
                 c["description"] = f"Applicable on orders above ₹{mp:,}"
-    return merged
+    # Final hygiene: never return internal SERVICEONPDP or bank/card offers in Myntra coupons
+    clean_out = []
+    for c in merged:
+        cc = str(c.get("code") or "").strip().upper()
+        dl = str(c.get("description") or "").lower()
+        if not cc or cc.startswith(("SERVICE", "INTERNAL", "TEST", "BANK_")) or cc in ("SERVICEONPDP", "BANK_OFFER", "MYNTRA_OFFER"):
+            continue
+        if c.get("is_bank_offer") or any(w in dl for w in ("credit card", "debit card", "kotak bank", "hdfc bank", "icici bank", "sbi card", "axis bank")):
+            continue
+        clean_out.append(c)
+    return clean_out
 
 
 def parse_amazon_html(html_text: str, url: str, source: str = "amazon", credits_used: int = 0, credit_note: str = "") -> Optional[Dict[str, Any]]:
@@ -2016,11 +2051,26 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
 
         cpn_by_code: Dict[str, Dict[str, Any]] = {}
 
+        _BAD_MYN_CODES = {
+            "SERVICEONPDP", "SERVICE", "INTERNAL", "TEST", "DEFAULT", "DUMMY", "SAMPLE",
+            "SYSTEM", "DEBUG", "NULL", "NONE", "CODE", "OFFER", "COUPON", "DISCOUNT",
+            "APPLICABLE", "AVAILABLE", "BANK_OFFER", "MYNTRA_OFFER",
+        }
+        def _is_valid_myntra_code(code_u: str, desc_txt: str = "") -> bool:
+            if not code_u or len(code_u) < 4 or len(code_u) > 24:
+                return False
+            if code_u in _BAD_MYN_CODES or any(code_u.startswith(p) for p in ("SERVICE", "INTERNAL", "TEST_", "DUMMY", "BANK_")):
+                return False
+            dl = (desc_txt or "").lower()
+            if any(w in dl for w in ("credit card", "debit card", "kotak bank", "hdfc bank", "icici bank", "sbi card", "axis bank", "instant bank discount")):
+                return False
+            return True
+
         def _add_myntra_cpn(code: str, desc: str = "", best_p: int = 0, flat_d: int = 0, min_ord: int = 0) -> None:
             c = (code or "").strip().upper()
-            if not c or len(c) < 3:
-                return
             clean_d = _clean_html_text(desc or "")
+            if not _is_valid_myntra_code(c, clean_d):
+                return
             # Auto-extract missing flat_d / best_p / min_ord from description text
             if flat_d <= 0 and clean_d:
                 m_fd = re.search(r"(?:extra|flat|save|get)?\s*(?:rs\.?|₹)\s*([\d,]+)\s*off", clean_d, re.IGNORECASE)
@@ -2065,6 +2115,7 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
                 "best_price": eff_bp,
                 "flat_discount": eff_fd,
                 "max_saving": eff_fd,
+                "min_purchase": min_ord if min_ord > 0 else 0,
             }
             cpn_by_code[c] = entry
             coupons.append(entry)
@@ -2117,10 +2168,8 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
             if c_code:
                 _add_myntra_cpn(c_code, c_txt, best_p=c_bp, flat_d=c_disc, min_ord=c_min)
 
-        # Source B: pdpData.offers & bankOffers (COUPON / BEST_PRICE / MEGA_DEAL / BANK_OFFER entries)
+        # Source B: pdpData.offers (ONLY real coupon codes — skip bank/card offers on Myntra)
         all_offers = list(pdp.get("offers") or [])
-        if isinstance(pdp.get("bankOffers"), list):
-            all_offers.extend(pdp.get("bankOffers") or [])
         for off in all_offers:
             if not isinstance(off, dict):
                 continue
@@ -2137,9 +2186,6 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
             off_disc = _parse_int(off.get("discount") or off.get("maxDiscount") or off.get("saving") or off.get("couponDiscount") or off.get("discountAmount"))
             if code:
                 _add_myntra_cpn(code, combo_txt, best_p=off_bp, flat_d=off_disc)
-            elif (0 < off_bp < price) or (0 < off_disc < price) or re.search(r"(?:rs\.?|₹)\s*\d+\s*off|get\s*at\s*(?:rs\.?|₹)\s*\d+", combo_txt, re.I):
-                lbl_code = "BANK_OFFER" if "bank" in combo_txt.lower() or "card" in combo_txt.lower() else "MYNTRA_OFFER"
-                _add_myntra_cpn(lbl_code, combo_txt, best_p=off_bp, flat_d=off_disc)
 
         # Source A2: list-form couponData / coupons / discounts / applicableCoupons
         for extra_list_key in ("couponData", "coupons", "discounts", "applicableCoupons"):
@@ -2176,6 +2222,19 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
             min_v = int(m_min.group(1)) if m_min else 0
             ds_v = m_ds.group(1) if m_ds else f"Myntra coupon {c_code}"
             _add_myntra_cpn(c_code, ds_v, best_p=bp_v, flat_d=cd_v, min_ord=min_v)
+
+        # Source D: Rendered PDP Mega Deal / Coupon HTML text (e.g. "Coupon EORSEXCLUSIVE35  ₹335 off  On orders above ₹300")
+        _vis_txt = _clean_html_text(BeautifulSoup(html_text, "html.parser").get_text(" ", strip=True))
+        for m_md in re.finditer(
+            r"Coupon\s+([A-Z0-9]{4,22})\s*(?:₹|Rs\.?)\s*([1-9][0-9,]{1,4})\s*off(?:[^₹\n]{0,60}?(?:above|min(?:imum)?\s*(?:order|purchase)?(?:\s*of)?)\s*(?:₹|Rs\.?)\s*([1-9][0-9,]{1,5}))?",
+            _vis_txt,
+            re.IGNORECASE,
+        ):
+            md_code = m_md.group(1).upper()
+            md_amt = _parse_int(m_md.group(2))
+            md_min = _parse_int(m_md.group(3)) if m_md.group(3) else 0
+            md_desc = f"Flat ₹{md_amt:,} off" + (f" on orders above ₹{md_min:,}" if md_min > 0 else "")
+            _add_myntra_cpn(md_code, md_desc, flat_d=md_amt, min_ord=md_min)
 
     if not title or price <= 0:
         soup = BeautifulSoup(html_text, "html.parser")
@@ -2373,6 +2432,7 @@ async def fetch_any_product(
                 int(parsed["current_price"]),
                 parsed.get("coupons") or [],
                 proxies=proxies,
+                scraperapi_keys=scraperapi_keys,
             )
     else:
         parsed = None
