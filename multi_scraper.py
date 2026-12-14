@@ -2916,6 +2916,47 @@ async def fetch_any_product(
                             parsed["credit_note"] = f"Key {mask_api_key(_v_key)} · -{parsed['credits_used']} cr · Left: {_KEY_LAST_REMAINING[_v_key]:,}/5,000"
                 except Exception as _mc_exc:
                     logger.debug("Myntra coupon verify skipped: %s", _mc_exc)
+            # Myntra Mega Deal per-product coupon reader (myntra_coupons.py V8)
+            try:
+                from myntra_coupons import get_myntra_coupon_data
+                _mc_url = eff_url or parsed.get("resolved_url") or expanded_url
+                _mc_data = get_myntra_coupon_data(_mc_url, html=html_text)
+                if not _mc_data.get("found"):
+                    _mc_data = await asyncio.wait_for(
+                        asyncio.to_thread(get_myntra_coupon_data, _mc_url),
+                        timeout=5.0,
+                    )
+                if _mc_data and _mc_data.get("found"):
+                    parsed["myntra_mega_deal"] = _mc_data
+                    try:
+                        _mc_list = json.loads(_mc_data.get("coupons_json") or "[]")
+                    except Exception:
+                        _mc_list = []
+                    if _mc_list:
+                        _norm_mc = []
+                        for _it in _mc_list:
+                            _sv = int(_it.get("savings") or 0)
+                            _cd = str(_it.get("code") or "").strip()
+                            _ds = str(_it.get("description") or "").strip()
+                            if not _cd and not _ds:
+                                continue
+                            _norm_mc.append({
+                                "code": _cd or "OFFER",
+                                "description": _ds,
+                                "savings": _sv,
+                                "flat_discount": _sv,
+                                "max_saving": _sv,
+                                "best_price": max(0, _cur_p - _sv) if _sv > 0 else 0,
+                                "min_purchase": 0,
+                                "cart_verified": True,
+                                "cart_eligible": True,
+                                "cart_savings": _sv,
+                                "cart_shortfall": 0,
+                            })
+                        if _norm_mc:
+                            parsed["coupons"] = _norm_mc
+            except Exception as _mc_err:
+                logger.warning("Myntra coupon fetch failed: %s", _mc_err)
     else:
         parsed = None
 

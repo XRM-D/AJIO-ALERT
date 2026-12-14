@@ -1121,6 +1121,14 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
         free_delivery_min=free_min_cfg,
         platform_fee_cfg=eff_plat,
     )
+    _md = scraped.get("myntra_mega_deal") if isinstance(scraped, dict) else None
+    if plat == "myntra" and isinstance(_md, dict) and _md.get("found"):
+        if _md.get("best_coupon_code"):
+            bill["best_coupon_code"] = str(_md["best_coupon_code"])
+            bill["best_coupon_savings"] = int(_md.get("best_coupon_savings") or 0)
+        _md_fp = int(_md.get("final_payable") or 0)
+        if 0 < _md_fp <= price:
+            bill["final_payable"] = _md_fp
 
     prod = None
     if product_id is not None:
