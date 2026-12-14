@@ -60,15 +60,23 @@ def _clean_product_url_for_history(product_url: str) -> str:
         return ""
     try:
         p = urllib.parse.urlsplit(raw)
+        netloc = p.netloc
+        nl_low = netloc.lower()
+        if nl_low in ("m.ajio.com", "ajio.com"):
+            netloc = "www.ajio.com"
+        elif nl_low in ("m.flipkart.com", "flipkart.com"):
+            netloc = "www.flipkart.com"
         if p.query:
             qs = urllib.parse.parse_qsl(p.query, keep_blank_values=False)
-            kept = [(k, v) for k, v in qs if k.lower() not in _STRIP_QS_KEYS and not k.lower().startswith("utm_")]
+            if "flipkart.com" in netloc.lower():
+                kept = [(k, v) for k, v in qs if k.lower() == "pid"]
+            elif "ajio.com" in netloc.lower() or "myntra.com" in netloc.lower():
+                kept = []
+            else:
+                kept = [(k, v) for k, v in qs if k.lower() not in _STRIP_QS_KEYS and not k.lower().startswith("utm_")]
             new_q = urllib.parse.urlencode(kept)
         else:
             new_q = ""
-        netloc = p.netloc
-        if netloc.lower() in ("m.ajio.com", "ajio.com"):
-            netloc = "www.ajio.com"
         return urllib.parse.urlunsplit((p.scheme, netloc, p.path, new_q, ""))
     except Exception:
         return raw
@@ -133,8 +141,8 @@ def _http_get_text(url: str, accept: str = "", timeout: float = 20.0, max_bytes:
     return 0, url, ""
 
 
-def _get_active_scraperapi_key(db) -> str:
-    """Gets the highest-priority (expiry-first) ScraperAPI key from BotSetting or env."""
+def _get_active_scraperapi_keys(db) -> List[str]:
+    """Gets all ScraperAPI keys ordered by expiry-first priority (healthy keys before exhausted ones)."""
     import os
     keys: List[str] = []
     if db is not None:
@@ -151,13 +159,18 @@ def _get_active_scraperapi_key(db) -> str:
         env_raw = os.environ.get("SCRAPER_API_KEY") or os.environ.get("SCRAPERAPI_KEY") or ""
         keys = [k.strip() for k in env_raw.split(",") if k.strip()]
     if not keys:
-        return ""
+        return []
     try:
         import scraper as _sc
         rotated = _sc._rotate_keys(keys)
-        return rotated[0] if rotated else keys[0]
+        return rotated if rotated else keys
     except Exception:
-        return keys[0]
+        return keys
+
+
+def _get_active_scraperapi_key(db) -> str:
+    keys = _get_active_scraperapi_keys(db)
+    return keys[0] if keys else ""
 
 
 def _decode_sveltekit_devalue(payload: Any) -> List[Any]:
@@ -826,46 +839,62 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
             except Exception:
                 pass
 
-        # --- Tier 3: ScraperAPI SSR (1 credit, 25s — Free & Paid compatible, no follow_redirect bug) ---
-        api_key = _get_active_scraperapi_key(db) if (allow_paid and len(pts_map) < 2 and db is not None) else ""
-        if len(pts_map) < 2 and api_key:
+        # --- Tier 3: ScraperAPI SSR with multi-key rotation (1 credit, 22s) ---
+        api_keys = _get_active_scraperapi_keys(db) if (allow_paid and len(pts_map) < 2 and db is not None) else []
+        working_key = ""
+        if len(pts_map) < 2 and api_keys:
             t3_target = canon_url if "price-in-india-" in canon_url else entry_url
-            for extra_q in ("", "&country_code=in"):
+            for ak in api_keys[:3]:
                 if len(pts_map) >= 2:
                     break
                 try:
                     sapi_ssr_url = (
-                        f"https://api.scraperapi.com/?api_key={urllib.parse.quote(api_key)}"
-                        f"&url={urllib.parse.quote(t3_target, safe='')}{extra_q}"
+                        f"https://api.scraperapi.com/?api_key={urllib.parse.quote(ak)}"
+                        f"&url={urllib.parse.quote(t3_target, safe='')}"
                     )
-                    st3, _, ssr_html = _urllib_get_text(sapi_ssr_url, headers=_BH_HEADERS, timeout=25.0, max_bytes=6_000_000)
+                    st3, _, ssr_html = _urllib_get_text(sapi_ssr_url, headers=_BH_HEADERS, timeout=22.0, max_bytes=6_000_000)
                     t3_status = st3
                     if st3 == 200 and ssr_html:
+                        working_key = ak
                         _ingest_html(ssr_html)
-                    elif st3 == 403:
                         break
+                    elif st3 == 403:
+                        continue
+                except urllib.error.HTTPError as he:
+                    t3_status = int(getattr(he, "code", 0) or 0)
+                    logger.info("[HIST] tier3 HTTP %s on key ...%s", t3_status, ak[-4:])
+                    if t3_status == 403:
+                        continue
                 except Exception as exc:
-                    logger.info("[HIST] tier3 sapi-ssr(%s) failed: %s", extra_q or "std", exc)
+                    t3_status = -1
+                    logger.info("[HIST] tier3 sapi-ssr failed: %s", exc)
+                    break
 
-        # --- Tier 4: ScraperAPI render=true fallback (JS + Highcharts SVG — exact 7:25 AM fallback) ---
-        if len(pts_map) < 2 and not stats["atl"] and api_key:
+        # --- Tier 4: ScraperAPI render=true fallback (JS + Highcharts SVG) ---
+        ren_key = working_key or (api_keys[0] if api_keys else "")
+        if len(pts_map) < 2 and not stats["atl"] and ren_key:
             t4_target = canon_url if "price-in-india-" in canon_url else entry_url
             try:
                 sapi_ren_url = (
-                    f"https://api.scraperapi.com/?api_key={urllib.parse.quote(api_key)}"
+                    f"https://api.scraperapi.com/?api_key={urllib.parse.quote(ren_key)}"
                     f"&url={urllib.parse.quote(t4_target, safe='')}&render=true"
                 )
-                t4_status, _, rendered_html = _urllib_get_text(sapi_ren_url, headers=_BH_HEADERS, timeout=30.0, max_bytes=6_000_000)
+                t4_status, _, rendered_html = _urllib_get_text(sapi_ren_url, headers=_BH_HEADERS, timeout=28.0, max_bytes=6_000_000)
                 if t4_status == 200 and rendered_html:
                     _ingest_html(rendered_html)
+            except urllib.error.HTTPError as he:
+                t4_status = int(getattr(he, "code", 0) or 0)
+                logger.info("[HIST] tier4 HTTP %s", t4_status)
             except Exception as exc:
+                t4_status = -1
                 logger.info("[HIST] tier4 sapi-render failed: %s", exc)
 
         res = _finalize_history_result(pts_map, stats, comp)
+        diag_str = f"T1:{t1_status} T2:{t2_status} T3:{t3_status} T4:{t4_status} len:{last_len//1024}k pd:{int(has_pd)} k:{len(api_keys)}"
+        res["diag"] = diag_str
         logger.info(
-            "[HIST] t1=%s t2=%s t3=%s t4_ren=%s len=%d pd=%s pts=%d atl=%d ath=%d avg=%d cmp=%d",
-            t1_status, t2_status, t3_status, t4_status, last_len, int(has_pd),
-            len(res["points"]), res["atl"], res["ath"], res["avg"], len(res["compare"]),
+            "[HIST] %s pts=%d atl=%d ath=%d avg=%d cmp=%d url=%s",
+            diag_str, len(res["points"]), res["atl"], res["ath"], res["avg"], len(res["compare"]), clean_u[:90],
         )
 
         has_useful = bool(res.get("points") or res.get("compare") or res.get("atl"))
@@ -1093,6 +1122,8 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
         "avg": avg,
         "compare": bh_compare,
         "has_bh": has_bh,
+        "bh_pts": len(bh_pts),
+        "diag": str(bh_data.get("diag") or ""),
         "elapsed_s": round(time.monotonic() - t0, 1),
     }
 
@@ -1641,9 +1672,8 @@ async function loadAsyncHistory() {{
     const d = await r.json();
     clearInterval(iv);
     const totalS = d.elapsed_s != null ? d.elapsed_s : ((performance.now() - tStart) / 1000).toFixed(1);
-    pct.textContent = "100%";
+    pct.textContent = d && d.has_bh ? "100%" : "";
     bar.style.width = "100%";
-    txt.textContent = `✅ History synced in ${{totalS}}s`;
     if (d && Array.isArray(d.points) && d.points.length) {{
       DATA.points = d.points;
       if (d.avg > 0) DATA.avg = d.avg;
@@ -1654,12 +1684,22 @@ async function loadAsyncHistory() {{
       if (eAth && d.ath > 0) eAth.textContent = "₹" + Number(d.ath).toLocaleString("en-IN");
       if (eAvg && d.avg > 0) eAvg.textContent = "₹" + Number(d.avg).toLocaleString("en-IN");
       if (d.has_bh) {{
+        txt.textContent = `✅ Full history synced in ${{totalS}}s (${{d.bh_pts || d.points.length}} pts)`;
         const bw = document.getElementById("srcBadgeWrap");
         if (bw) bw.innerHTML = '<span class="badge pill-green">⚡ Full History</span>';
+        setTimeout(() => {{ box.style.display = "none"; }}, 1200);
+      }} else {{
+        const dg = d.diag ? ` · ${{d.diag}}` : "";
+        txt.textContent = `⚠️ Archive empty (${{totalS}}s${{dg}}) — tap to retry`;
+        bar.style.background = "#f59e0b";
+        box.style.cursor = "pointer";
+        box.onclick = () => {{ box.onclick = null; bar.style.background = ""; loadAsyncHistory(); }};
       }}
       setRangeDays(curDays);
+    }} else {{
+      txt.textContent = `⚠️ Archive empty (${{totalS}}s) — tap to retry`;
+      bar.style.background = "#f59e0b";
     }}
-    setTimeout(() => {{ box.style.display = "none"; }}, 1200);
   }} catch (e) {{
     clearInterval(iv);
     txt.textContent = "⚠️ Live history unavailable — showing tracked points";
