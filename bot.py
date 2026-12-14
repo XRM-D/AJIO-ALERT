@@ -15,7 +15,7 @@ import hashlib
 import hmac
 from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlparse, urlsplit, urlunsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from webapp_views import get_history_data_json, render_dashboard_page, render_history_page
+from webapp_views import get_history_data_json, prewarm_history_async, render_dashboard_page, render_history_page
 import webapp_app
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1230,6 +1230,10 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
     prod.best_coupon_savings = bill["best_coupon_savings"]
     prod.pre_sale_hike = price > int(avg_p * 1.12) and len(prices) >= 3
     prod.last_checked_at = now
+    try:
+        prewarm_history_async(final_url)
+    except Exception:
+        pass
 
     if chat_id is not None:
         exists_watch = (
