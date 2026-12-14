@@ -66,7 +66,10 @@ def _clean_product_url_for_history(product_url: str) -> str:
             new_q = urllib.parse.urlencode(kept)
         else:
             new_q = ""
-        return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, new_q, ""))
+        netloc = p.netloc
+        if netloc.lower() in ("m.ajio.com", "ajio.com"):
+            netloc = "www.ajio.com"
+        return urllib.parse.urlunsplit((p.scheme, netloc, p.path, new_q, ""))
     except Exception:
         return raw
 
@@ -542,8 +545,10 @@ def _parse_buyhatke_html(raw_html: str) -> Dict[str, object]:
         except Exception:
             pass
 
-    # 0b) Real BuyHatke SSR format (exact 1bh.py match): predictedData:{history:[{from:"...",to:"...",price:N},...]}
-    hist_m = re.search(r'predictedData"?\s*:\s*\{\s*"?history"?\s*:\s*\[(.*?)\]', raw_html, re.DOTALL)
+    # 0b) Real BuyHatke SSR format: predictedData:{...history:[{from:"...",to:"...",price:N},...]}
+    hist_m = re.search(r'predictedData"?\s*:\s*\{[^{}]{0,400}"?history"?\s*:\s*\[(.*?)\]', raw_html, re.DOTALL)
+    if not hist_m:
+        hist_m = re.search(r'"?history"?\s*:\s*\[(\s*\{\s*"?from"?\s*:.*?)\]', raw_html, re.DOTALL)
     if hist_m:
         hist_chunk = hist_m.group(1)
         def _parse_bh_dt_ms(d_str: str) -> int:
@@ -693,10 +698,22 @@ def prewarm_history_async(product_url: str) -> None:
         if clean_u in _HIST_INFLIGHT:
             return
     def _runner():
+        _pw_db = None
         try:
-            _fetch_buyhatke_history(product_url, db=None)
+            from database import SessionLocal as _SL
+            _pw_db = _SL()
+        except Exception:
+            _pw_db = None
+        try:
+            _fetch_buyhatke_history(product_url, db=_pw_db)
         except Exception:
             pass
+        finally:
+            if _pw_db is not None:
+                try:
+                    _pw_db.close()
+                except Exception:
+                    pass
     threading.Thread(target=_runner, daemon=True, name="hist-prewarm").start()
 
 
@@ -730,9 +747,14 @@ def _fetch_buyhatke_history(product_url: str, db=None) -> Dict[str, object]:
     if wait_ev is not None:
         wait_ev.wait(timeout=18.0)
         cached2 = _HIST_CACHE.get(clean_u)
-        if cached2 and (time.time() - cached2[0]) < cached2[1]:
+        if cached2 and (time.time() - cached2[0]) < cached2[1] and (cached2[2].get("points") or cached2[2].get("atl")):
             return cached2[2]
-        return {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
+        # If the in-flight call returned empty (e.g. direct IP blocked), fall through and retry with db/ScraperAPI
+        if db is None:
+            return {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
+        with _HIST_INFLIGHT_LOCK:
+            own_ev = threading.Event()
+            _HIST_INFLIGHT[clean_u] = own_ev
 
     try:
         pts_map: Dict[int, int] = {}
@@ -799,26 +821,36 @@ def _fetch_buyhatke_history(product_url: str, db=None) -> Dict[str, object]:
             except Exception:
                 pass
 
-        # --- Tier 2b: curl_cffi Chrome124 only if Tier 1 didn't return 200 HTML (0 credits, 4.5s) ---
-        if len(pts_map) < 2 and t1_status != 200 and _cffi_requests is not None:
+        # --- Tier 2b: curl_cffi Chrome124 whenever Tier 1 yielded <2 points (even if HTTP 200 challenge/shell) ---
+        if len(pts_map) < 2 and _cffi_requests is not None:
             try:
-                t2_status, fu2, body2 = _cffi_get_text(entry_url, timeout=10.0, max_bytes=6_000_000)
+                t2_target = canon_url if "price-in-india-" in canon_url else entry_url
+                t2_status, fu2, body2 = _cffi_get_text(t2_target, timeout=12.0, max_bytes=6_000_000)
                 if fu2 and not canon_url:
                     canon_url = fu2
                 if body2:
                     _ingest_html(body2)
+                    if len(pts_map) < 2 and "price-in-india-" in canon_url:
+                        base_u2 = canon_url.split("?", 1)[0].rstrip("/")
+                        try:
+                            dj_st2, _, dj_text2 = _cffi_get_text(f"{base_u2}/__data.json", accept="application/json,*/*;q=0.8", timeout=8.0)
+                            if dj_st2 == 200 and dj_text2.lstrip().startswith("{"):
+                                _merge(_parse_buyhatke_html(dj_text2))
+                        except Exception:
+                            pass
             except Exception as exc:
                 logger.info("[HIST] tier2 cffi failed: %s", exc)
 
-        # --- Tier 3: ScraperAPI Standard SSR (1 credit, 7.0s, Free-plan compatible) ---
+        # --- Tier 3: ScraperAPI Standard SSR (1 credit, 20s, Free-plan compatible) ---
         api_key = _get_active_scraperapi_key(db) if (len(pts_map) < 2 and db is not None) else ""
         if len(pts_map) < 2 and api_key:
             try:
+                t3_target = canon_url if "price-in-india-" in canon_url else entry_url
                 sapi_ssr_url = (
                     f"https://api.scraperapi.com/?api_key={urllib.parse.quote(api_key)}"
-                    f"&url={urllib.parse.quote(entry_url, safe='')}&follow_redirect=true"
+                    f"&url={urllib.parse.quote(t3_target, safe='')}&follow_redirect=true"
                 )
-                t3_status, _, ssr_html = _urllib_get_text(sapi_ssr_url, headers=_BH_HEADERS, timeout=12.0, max_bytes=6_000_000)
+                t3_status, _, ssr_html = _urllib_get_text(sapi_ssr_url, headers=_BH_HEADERS, timeout=20.0, max_bytes=6_000_000)
                 if t3_status == 200 and ssr_html:
                     _ingest_html(ssr_html)
             except Exception as exc:
@@ -835,7 +867,7 @@ def _fetch_buyhatke_history(product_url: str, db=None) -> Dict[str, object]:
         if has_useful:
             _HIST_CACHE[clean_u] = (time.time(), _HIST_TTL_OK, res)
         elif db is not None:
-            _HIST_CACHE[clean_u] = (time.time(), 20.0, res)
+            _HIST_CACHE[clean_u] = (time.time(), 5.0, res)
         return res
     finally:
         if own_ev is not None:
