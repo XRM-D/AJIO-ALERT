@@ -102,6 +102,7 @@ class PriceSnapshot(Base):
     mrp = Column(Integer, default=0)
     final_payable = Column(Integer, default=0)
     best_coupon_code = Column(String(100), default="")
+    best_coupon_savings = Column(Integer, default=0)
     in_stock_sizes = Column(Text, default="[]")
     recorded_at = Column(DateTime(timezone=True), default=utcnow, index=True)
 
@@ -119,6 +120,10 @@ class Alert(Base):
     target_size = Column(String(64), nullable=True)  # "ALL" or specific size
     check_interval_min = Column(Integer, default=5)
     is_active = Column(Boolean, default=True)
+    coupon_alert = Column(Boolean, default=False)
+    coupon_remove_alert = Column(Boolean, default=False)
+    last_seen_coupon = Column(String(100), default="")
+    last_seen_coupon_savings = Column(Integer, default=0)
     last_triggered_at = Column(DateTime(timezone=True), nullable=True)
     snoozed_until = Column(DateTime(timezone=True), nullable=True)
     last_alerted_price = Column(Integer, nullable=True)
@@ -185,11 +190,21 @@ def _auto_migrate_columns():
                 ("last_alerted_payable", "INTEGER NULL"),
                 ("last_alerted_coupon", "VARCHAR(100) DEFAULT ''"),
                 ("last_seen_in_stock", f"BOOLEAN DEFAULT {bool_false}"),
+                ("coupon_alert", f"BOOLEAN DEFAULT {bool_false}"),
+                ("coupon_remove_alert", f"BOOLEAN DEFAULT {bool_false}"),
+                ("last_seen_coupon", "VARCHAR(100) DEFAULT ''"),
+                ("last_seen_coupon_savings", "INTEGER DEFAULT 0"),
             ]
             with engine.begin() as conn:
                 for col_name, col_ddl in alert_migrations:
                     if col_name not in cols:
                         conn.execute(sa_text(f"ALTER TABLE alerts ADD COLUMN {col_name} {col_ddl}"))
+
+        if "price_snapshots" in tables:
+            scols = {c["name"] for c in insp.get_columns("price_snapshots")}
+            with engine.begin() as conn:
+                if "best_coupon_savings" not in scols:
+                    conn.execute(sa_text("ALTER TABLE price_snapshots ADD COLUMN best_coupon_savings INTEGER DEFAULT 0"))
 
         if "products" in tables:
             pcols = {c["name"] for c in insp.get_columns("products")}

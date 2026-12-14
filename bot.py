@@ -293,6 +293,7 @@ async def _maybe_post_loot_deal(bot, db, prod: Product) -> bool:
 
 # Interactive chat input states & runtime monitor telemetry
 PENDING_INPUT: Dict[int, dict] = {}
+PENDING_SIZE_PICK: Dict[Tuple[int, int, int], List[str]] = {}
 _BG_SCRAPE_TASKS: set = set()
 EXP_SEARCH_CACHE: Dict[int, dict] = {}
 EXP_STOP_FLAGS: Dict[int, bool] = {}
@@ -1189,6 +1190,7 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
             mrp=mrp,
             final_payable=bill["final_payable"],
             best_coupon_code=bill["best_coupon_code"],
+            best_coupon_savings=int(bill.get("best_coupon_savings") or 0),
             in_stock_sizes=json.dumps(in_stock),
             recorded_at=now,
         )
@@ -4085,11 +4087,18 @@ def speed_keyboard(current_min: int) -> InlineKeyboardMarkup:
 
 # ==================== 3-STEP ALERT WIZARD & ALERT MANAGER ====================
 def _fmt_price_cond(target_price: Optional[int]) -> str:
+    if target_price == -1:
+        return "🎟️ Any New Coupon"
     return "Any Price (On Stock)" if (not target_price or target_price <= 0) else f"≤ ₹{target_price:,}"
 
 
 def _fmt_size_cond(target_size: Optional[str]) -> str:
-    return "Any Size (All)" if (not target_size or target_size == "ALL") else f"Size {target_size}"
+    if not target_size or target_size.upper() == "ALL":
+        return "Any Size (All)"
+    parts = [x.strip() for x in str(target_size).split(",") if x.strip()]
+    if len(parts) > 1:
+        return "Sizes " + ", ".join(parts)
+    return f"Size {parts[0]}" if parts else "Any Size (All)"
 
 
 def _format_alert_coupons_block(p: Product, db=None) -> Tuple[dict, str, str, str]:
@@ -4141,6 +4150,7 @@ async def _prompt_alert_price_step(reply_fn, chat_id: int, p: Product, edit_aid:
             [styled_btn(f"📉 -10% · ≤ ₹{p10:,}", callback_data=f"{prefix}:{p10}", style="primary"),
              styled_btn(f"📉 -20% · ≤ ₹{p20:,}", callback_data=f"{prefix}:{p20}", style="primary")],
             [styled_btn("⚡ Any Price (On Stock)", callback_data=f"{prefix}:0", style="primary")],
+            [styled_btn("🎟️ Coupon Alert (New / Extra Off)", callback_data=f"{prefix}:-1", style="success")],
             [styled_btn(f"🛒 Open on {get_platform_meta(getattr(p, 'platform', 'ajio'))['name']}", url=p.url, style="primary"),
              styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")],
         ]
@@ -4182,44 +4192,60 @@ async def _prompt_alert_price_step(reply_fn, chat_id: int, p: Product, edit_aid:
         await reply_fn(fb, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
-async def _prompt_alert_size_step(reply_fn, p: Product, target_price: int, edit_aid: int = 0, bot=None, chat_id: int = 0, msg=None):
+async def _prompt_alert_size_step(reply_fn, p: Product, target_price: int, edit_aid: int = 0, bot=None, chat_id: int = 0, msg=None, preselect: Optional[List[str]] = None):
     sizes = json.loads(p.sizes_json or "[]")
-    prefix = f"al_es:{edit_aid}" if edit_aid else f"al_sz:{p.id}:{target_price}"
+    pk = (int(chat_id or 0), int(p.id), int(edit_aid or 0))
+    if preselect is not None:
+        sel_list = [x.strip() for x in preselect if x and x.strip().upper() != "ALL"]
+        PENDING_SIZE_PICK[pk] = sel_list
+    else:
+        sel_list = list(PENDING_SIZE_PICK.get(pk) or [])
+    sel_set = set(sel_list)
+
+    all_cb = f"al_es:{edit_aid}:ALL" if edit_aid else f"al_sz:{p.id}:{target_price}:ALL"
     rows = [
-        [styled_btn("✅ Any Size (All)", callback_data=f"{prefix}:ALL", style="success")]
+        [styled_btn("✅ Any Size (All)", callback_data=all_cb, style="success")]
     ]
     sz_btns = []
-    for s in sizes[:15]:
-        sz = str(s.get("size") or "").strip().replace(":", "")[:12]
+    for s in sizes[:18]:
+        sz = str(s.get("size") or "").strip().replace(":", "").replace(",", "")[:12]
         if not sz:
             continue
         dot = "🟢" if s.get("in_stock") else "🔴"
-        sz_btns.append(
-            styled_btn(
-                f"{dot} {sz}",
-                callback_data=f"{prefix}:{sz}",
-                style="primary",
-            )
-        )
+        is_sel = sz in sel_set
+        lbl = f"☑️ {dot} {sz}" if is_sel else f"{dot} {sz}"
+        cb = f"al_szt:{p.id}:{target_price}:{edit_aid}:{sz}"
+        sz_btns.append(styled_btn(lbl, callback_data=cb, style="success" if is_sel else "primary"))
     for i in range(0, len(sz_btns), 3):
         rows.append(sz_btns[i : i + 3])
+    if sel_list:
+        sel_preview = ", ".join(sel_list[:5]) + ("…" if len(sel_list) > 5 else "")
+        rows.append([
+            styled_btn(
+                f"✅ Confirm ({sel_preview})",
+                callback_data=f"al_szok:{p.id}:{target_price}:{edit_aid}",
+                style="success",
+            )
+        ])
     rows.append([styled_btn(f"🛒 Open on {get_platform_meta(getattr(p, 'platform', 'ajio'))['name']}", url=p.url, style="primary"), styled_btn("✕ Cancel", callback_data="cfg:cancel", style="danger")])
     kb = InlineKeyboardMarkup(rows)
 
-    hdr = "📏 EDIT TARGET SIZE" if edit_aid else "📏 ALERT SETUP · STEP 2/3"
+    hdr = "📏 EDIT TARGET SIZES" if edit_aid else "📏 ALERT SETUP · STEP 2/3"
     pname = f"{p.brand} — {p.title[:36]}"
+    sel_line = f"Selected: {', '.join(sel_list)}" if sel_list else "Tap 1 or multiple sizes, then Confirm"
     rich = (
         f"<p><b>🔔 {hdr}</b></p>"
         f"<table>"
         f"<tr><th><b>Product</b></th><th><b>Price Rule</b></th></tr>"
         f"<tr><td><b>{html.escape(pname)}</b></td><td><b>{html.escape(_fmt_price_cond(target_price))}</b></td></tr>"
         f"</table>"
-        f"<p><b>🟢 In Stock  ·  ⛔ Sold Out</b></p>"
+        f"<p><b>🟢 In Stock  ·  🔴 Sold Out  ·  {html.escape(sel_line)}</b></p>"
     )
     fb = (
         f"<b>🔔 {hdr}</b>\n"
         f"<b>{html.escape(pname)} · {_fmt_price_cond(target_price)}</b>\n"
-        f"<b>🟢 In Stock · ⛔ Sold Out</b>"
+        f"<b>🟢 In Stock · 🔴 Sold Out</b>\n"
+        f"<b>{html.escape(sel_line)}</b>"
     )
     if bot is not None and msg is not None:
         await _navigate_rich(bot, chat_id, msg, rich, fb, kb)
@@ -4230,7 +4256,7 @@ async def _prompt_alert_size_step(reply_fn, p: Product, target_price: int, edit_
 
 
 async def _prompt_alert_time_step(reply_fn, chat_id: int, p: Product, target_price: int, target_size: str, edit_aid: int = 0, bot=None, msg=None):
-    clean_sz = (target_size or "ALL").replace(":", "")[:12]
+    clean_sz = (target_size or "ALL").replace(":", "")[:60]
     PENDING_INPUT[chat_id] = {
         "mode": "alert_time",
         "product_id": p.id,
@@ -4238,7 +4264,8 @@ async def _prompt_alert_time_step(reply_fn, chat_id: int, p: Product, target_pri
         "target_size": clean_sz,
         "edit_aid": edit_aid,
     }
-    prefix = f"al_et:{edit_aid}" if edit_aid else f"al_save:{p.id}:{target_price}:{clean_sz}"
+    cb_sz = clean_sz if len(clean_sz) <= 20 else "__PENDING__"
+    prefix = f"al_et:{edit_aid}" if edit_aid else f"al_save:{p.id}:{target_price}:{cb_sz}"
     kb = InlineKeyboardMarkup(
         [
             [styled_btn("⚡ 5 min", callback_data=f"{prefix}:5", style="success"),
@@ -4297,9 +4324,11 @@ def format_alert_notification_card(p: Product, al: Alert, badge_line: str, db=No
         size_line = "<b>📦 In Stock</b>"
 
     if p.mrp and p.mrp > p.current_price:
-        price_line = f"<b>🔥 Now ₹{p.current_price:,}</b> <s>₹{p.mrp:,}</s> <b>· {p.discount_pct}% OFF</b>"
+        price_line = f"<b>🏷️ ₹{p.current_price:,}</b> <s>₹{p.mrp:,}</s> <b>· {p.discount_pct}% OFF</b>"
     else:
-        price_line = f"<b>🏷️ Now ₹{p.current_price:,}</b>"
+        price_line = f"<b>🏷️ ₹{p.current_price:,}</b>"
+    if p.all_time_low and p.current_price > 0 and p.current_price <= p.all_time_low:
+        price_line += "\n<b>🏆 ALL-TIME LOW PRICE!</b>"
     al_col = getattr(p, "color", "") or ""
     al_col_line = f"<b>🎨 {html.escape(al_col)}</b>\n" if al_col else ""
 
@@ -4311,7 +4340,7 @@ def format_alert_notification_card(p: Product, al: Alert, badge_line: str, db=No
         f"<b><code>{html.escape(_receipt_line('Selling Price', sp_val, 24))}</code></b>",
     ]
     if bill["best_coupon_code"] and bill["best_coupon_savings"] > 0:
-        c_lbl = f"Coupon ({bill['best_coupon_code'][:8]})"
+        c_lbl = f"Coupon ({bill['best_coupon_code'][:11]})"
         c_val = f"-₹{bill['best_coupon_savings']:,}"
         rec_rows.append(f"<b><code>{html.escape(_receipt_line(c_lbl, c_val, 24))}</code></b>")
     deliv_val = "FREE" if bill["delivery_fee"] == 0 else f"₹{bill['delivery_fee']}"
@@ -4350,6 +4379,7 @@ def alert_notification_keyboard(p: Product, al: Alert, coupon_code: str = "") ->
     rows = [
         [styled_btn(f"Buy on {pm['name']} Now" if lid else f"🛒 Buy on {pm['name']} Now", url=buy_url, style="success", icon_custom_emoji_id=lid)],
     ]
+    hist_url = _build_history_url(p.id)
     if coupons:
         _has_bank = any(c.get("is_bank_offer") for c in coupons)
         if _has_bank or eff_plat in ("flipkart", "amazon"):
@@ -4358,22 +4388,24 @@ def alert_notification_keyboard(p: Product, al: Alert, coupon_code: str = "") ->
             c_lbl = f"🎟️ Coupons ({len(coupons)})" if len(coupons) > 1 else "🎟️ View Coupon"
         rows.append([
             styled_btn(c_lbl, callback_data=f"bill:{p.id}", style="primary"),
-            styled_btn("⚙️ Edit Alert", callback_data=f"al_mg:{al.id}", style="primary"),
+            styled_btn("📊 Analytics", callback_data=f"p_stats:{p.id}:{al.id}", style="primary"),
         ])
-        rows.append([
-            styled_btn("🔕 Snooze 6h", callback_data=f"al_snooze:{al.id}", style="primary"),
-            styled_btn("⏸️ Pause Alert", callback_data=f"al_pause:{al.id}", style="danger"),
-        ])
-        rows.append([styled_btn("🏠 Home", callback_data="menu:home", style="primary")])
     else:
         rows.append([
-            styled_btn("🔕 Snooze 6h", callback_data=f"al_snooze:{al.id}", style="primary"),
-            styled_btn("⏸️ Pause Alert", callback_data=f"al_pause:{al.id}", style="danger"),
-        ])
-        rows.append([
+            styled_btn("📊 Analytics", callback_data=f"p_stats:{p.id}:{al.id}", style="primary"),
             styled_btn("⚙️ Edit Alert", callback_data=f"al_mg:{al.id}", style="primary"),
-            styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
         ])
+    row_mid = []
+    if hist_url:
+        row_mid.append(styled_btn("📈 Price History", web_app_url=hist_url, style="primary"))
+    if coupons:
+        row_mid.append(styled_btn("⚙️ Edit Alert", callback_data=f"al_mg:{al.id}", style="primary"))
+    if row_mid:
+        rows.append(row_mid)
+    rows.append([
+        styled_btn("🔕 Snooze 6h", callback_data=f"al_snooze:{al.id}", style="primary"),
+        styled_btn("⏸️ Pause Alert", callback_data=f"al_pause:{al.id}", style="danger"),
+    ])
     return InlineKeyboardMarkup(rows)
 
 
@@ -4382,6 +4414,16 @@ def _render_single_alert_manager_bundle(a: Alert) -> Tuple[str, str, InlineKeybo
     pname = f"{p.brand} — {p.title[:45]}" if p else f"Product #{a.product_id}"
     status = "🟢 Active" if a.is_active else "⏸ Paused"
     mins = a.check_interval_min or 5
+    cpn_new = bool(getattr(a, "coupon_alert", False) or (a.alert_type or "").lower() == "coupon" or (a.target_price == -1))
+    cpn_rem = bool(getattr(a, "coupon_remove_alert", False))
+    if cpn_new and cpn_rem:
+        cpn_lbl = "🟢 New + Removed"
+    elif cpn_new:
+        cpn_lbl = "🟢 New / Extra Off"
+    elif cpn_rem:
+        cpn_lbl = "🟠 On Removed"
+    else:
+        cpn_lbl = "⚪ OFF"
     rich = (
         f"<p><b>🔔 ALERT #{a.id}  ·  {status}</b></p>"
         f"<p><b>{html.escape(pname)}</b></p>"
@@ -4389,6 +4431,7 @@ def _render_single_alert_manager_bundle(a: Alert) -> Tuple[str, str, InlineKeybo
         f"<tr><th><b>Condition</b></th><th><b>Value</b></th></tr>"
         f"<tr><td><b>Target Price</b></td><td><b>{html.escape(_fmt_price_cond(a.target_price))}</b></td></tr>"
         f"<tr><td><b>Target Size</b></td><td><b>{html.escape(_fmt_size_cond(a.target_size))}</b></td></tr>"
+        f"<tr><td><b>Coupon Alerts</b></td><td><b>{cpn_lbl}</b></td></tr>"
         f"<tr><td><b>Check Interval</b></td><td><b>Every {mins} min</b></td></tr>"
         f"</table>"
     )
@@ -4398,25 +4441,67 @@ def _render_single_alert_manager_bundle(a: Alert) -> Tuple[str, str, InlineKeybo
         f"{html.escape(pname)}\n"
         f"Price: {_fmt_price_cond(a.target_price)}\n"
         f"Size: {html.escape(_fmt_size_cond(a.target_size))}\n"
+        f"Coupon Alerts: {cpn_lbl}\n"
         f"Interval: Every {mins} min"
         f"</b></blockquote>"
     )
     kb = InlineKeyboardMarkup(
-        [
+        [r for r in [
             [styled_btn("📦 View Product", callback_data=f"open:{a.product_id}", style="primary"),
              styled_btn("📊 Track Analytics", callback_data=f"p_stats:{a.product_id}:{a.id}", style="success")],
             [styled_btn("💰 Edit Price", callback_data=f"al_mg_p:{a.id}", style="primary"),
-             styled_btn("📏 Edit Size", callback_data=f"al_mg_s:{a.id}", style="primary")],
-            [styled_btn("⏱️ Edit Interval", callback_data=f"al_mg_t:{a.id}", style="primary")]
-            + ([styled_btn(f"🛒 Open on {get_platform_meta(getattr(p, 'platform', 'ajio'))['name']}", url=p.url, style="success")] if (p and p.url) else []),
+             styled_btn("📏 Edit Sizes", callback_data=f"al_mg_s:{a.id}", style="primary")],
+            [styled_btn("🎟️ Coupon Alerts", callback_data=f"al_cmenu:{a.id}", style="success" if (cpn_new or cpn_rem) else "primary"),
+             styled_btn("⏱️ Edit Interval", callback_data=f"al_mg_t:{a.id}", style="primary")],
+            ([styled_btn(f"🛒 Open on {get_platform_meta(getattr(p, 'platform', 'ajio'))['name']}", url=p.url, style="success")] if (p and p.url) else []),
             [styled_btn("⏸ Pause" if a.is_active else "▶ Resume", callback_data=f"al_tog:{a.id}", style="danger" if a.is_active else "success"),
              styled_btn("🗑️ Delete", callback_data=f"del_al:{a.id}", style="danger")],
             [styled_btn("← Alerts", callback_data="menu:alerts", style="primary"),
              styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
-        ]
+        ] if r]
     )
     return rich, fb, kb
 
+
+def _render_coupon_alert_menu_bundle(a: Alert) -> Tuple[str, str, InlineKeyboardMarkup]:
+    """Dedicated Coupon Alert Settings menu for an Alert (New/Better Coupon + Coupon Removed)."""
+    p = a.product
+    pname = f"{p.brand} — {p.title[:42]}" if p else f"Product #{a.product_id}"
+    cpn_new = bool(getattr(a, "coupon_alert", False) or (a.alert_type or "").lower() == "coupon" or (a.target_price == -1))
+    cpn_rem = bool(getattr(a, "coupon_remove_alert", False))
+    cur_c = (getattr(p, "best_coupon_code", "") or "").strip().upper() if p else ""
+    cur_s = int(getattr(p, "best_coupon_savings", 0) or 0) if p else 0
+    live_cpn = f"{cur_c} (-₹{cur_s:,})" if (cur_c and cur_s > 0) else "No active coupon"
+    all_on = cpn_new and cpn_rem
+
+    rich = (
+        f"<p><b>🎟️ COUPON ALERT SETTINGS · #{a.id}</b></p>"
+        f"<p><b>{html.escape(pname)}</b></p>"
+        f"<table>"
+        f"<tr><th><b>Rule</b></th><th><b>Status</b></th></tr>"
+        f"<tr><td><b>Live Coupon</b></td><td><b>{html.escape(live_cpn)}</b></td></tr>"
+        f"<tr><td><b>🆕 New / Higher Coupon</b></td><td><b>{'🟢 ON' if cpn_new else '⚪ OFF'}</b></td></tr>"
+        f"<tr><td><b>❌ Coupon Removed</b></td><td><b>{'🟢 ON' if cpn_rem else '⚪ OFF'}</b></td></tr>"
+        f"</table>"
+        f"<p><b>Get instant product-card alerts with discount &amp; sizes whenever a coupon arrives, improves, or gets removed.</b></p>"
+    )
+    fb = (
+        f"<b>🎟️ COUPON ALERT SETTINGS · #{a.id}</b>\n"
+        f"<b>{html.escape(pname)}</b>\n\n"
+        f"<blockquote><b>"
+        f"Live Coupon: {html.escape(live_cpn)}\n"
+        f"🆕 New / Higher Coupon: {'🟢 ON' if cpn_new else '⚪ OFF'}\n"
+        f"❌ Coupon Removed: {'🟢 ON' if cpn_rem else '⚪ OFF'}"
+        f"</b></blockquote>"
+    )
+    kb = InlineKeyboardMarkup([
+        [styled_btn("🆕 New / Higher Coupon: ON" if cpn_new else "🆕 New / Higher Coupon: OFF", callback_data=f"al_cnew:{a.id}", style="success" if cpn_new else "primary")],
+        [styled_btn("❌ Coupon Removed Alert: ON" if cpn_rem else "❌ Coupon Removed Alert: OFF", callback_data=f"al_crem:{a.id}", style="success" if cpn_rem else "primary")],
+        [styled_btn("🔇 Turn Off All" if all_on else "⚡ Enable All Coupon Alerts", callback_data=f"al_call:{a.id}", style="danger" if all_on else "success")],
+        [styled_btn("← Back to Alert", callback_data=f"al_mg:{a.id}", style="primary"),
+         styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
+    ])
+    return rich, fb, kb
 
 
 def _fmt_dur_hm(seconds: float) -> str:
@@ -4436,8 +4521,8 @@ def _fmt_dur_hm(seconds: float) -> str:
     return " ".join(parts) or "<1m"
 
 
-def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> Tuple[str, str, InlineKeyboardMarkup]:
-    """Deep per-product tracking analytics inside a single Telegram blockquote (3 aligned tree cards) with exact IST times."""
+def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, scope: str = "auto") -> Tuple[str, str, InlineKeyboardMarkup]:
+    """Super-readable per-product/per-alert tracking analytics inside a single Telegram blockquote."""
     p = db.query(Product).filter(Product.id == product_id).first()
     if not p:
         kb_nf = InlineKeyboardMarkup([[styled_btn("🏠 Home", callback_data="menu:home", style="primary")]])
@@ -4445,6 +4530,7 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
 
     now = datetime.now(timezone.utc)
     pm = get_platform_meta(getattr(p, "platform", "") or "ajio")
+    al_obj = db.query(Alert).filter(Alert.id == alert_id).first() if alert_id > 0 else None
 
     def _aware(dt):
         if dt is None:
@@ -4452,10 +4538,13 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
     def _ist_hm(dt) -> str:
-        return dt.astimezone(IST).strftime("%I:%M%p").lstrip("0")
-
-    def _ist_hm_space(dt) -> str:
         return dt.astimezone(IST).strftime("%I:%M %p").lstrip("0")
+
+    def _ist_date_hm(dt) -> str:
+        d_ist = dt.astimezone(IST)
+        if d_ist.date() == now.astimezone(IST).date():
+            return "Today " + d_ist.strftime("%I:%M %p").lstrip("0")
+        return d_ist.strftime("%d %b, %I:%M %p").replace(", 0", ", ")
 
     def _exact_dur(secs: float) -> str:
         s = max(0, int(round(secs)))
@@ -4465,8 +4554,6 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
         hrs, rem_m = divmod(mins, 60)
         days, rem_h = divmod(hrs, 24)
         if days > 0:
-            if rem_h and rem_m:
-                return f"{days}d {rem_h}h {rem_m}m"
             if rem_h:
                 return f"{days}d {rem_h}h"
             return f"{days}d {rem_m}m" if rem_m else f"{days}d"
@@ -4474,36 +4561,49 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
             return f"{hrs}h {rem_m}m" if rem_m else f"{hrs}h"
         return f"{rem_m}m"
 
-    snaps = (
+    # Decide scope: when opened from an alert, default to "alert" (fresh since alert created!)
+    use_alert_scope = (al_obj is not None) and (scope != "all")
+    since_dt = _aware(al_obj.created_at) if use_alert_scope else None
+
+    all_snaps = (
         db.query(PriceSnapshot)
         .filter(PriceSnapshot.product_id == p.id)
         .order_by(PriceSnapshot.recorded_at.asc())
         .all()
     )
+    if since_dt is not None:
+        snaps = [s for s in all_snaps if _aware(s.recorded_at) >= (since_dt - timedelta(seconds=15))]
+        started_dt = since_dt
+    else:
+        snaps = all_snaps
+        started_dt = _aware(snaps[0].recorded_at) if snaps else _aware(p.created_at)
 
-    started_dt = _aware(snaps[0].recorded_at) if snaps else _aware(p.created_at)
-    last_snap_dt = _aware(snaps[-1].recorded_at) if snaps else _aware(p.last_checked or p.created_at)
+    last_snap_dt = _aware(snaps[-1].recorded_at) if snaps else _aware(p.last_checked or started_dt)
     tracked_sec = max(0.0, (now - started_dt).total_seconds())
-    started_compact = started_dt.astimezone(IST).strftime("%d %b %I:%M%p").replace(" 0", " ")
-    last_chk_str = _ist_hm_space(last_snap_dt)
+    started_str = _ist_date_hm(started_dt)
+    last_chk_str = _ist_hm(last_snap_dt) if snaps else "Waiting..."
 
-    # Active alert check: if actively monitored (or checked within 30m), extend last segment to now; otherwise cap at last_snap_dt
     has_active_alert = (
-        db.query(Alert)
-        .filter(Alert.product_id == p.id, Alert.is_active == True)
-        .first()
-        is not None
+        (al_obj is not None and bool(al_obj.is_active))
+        or (
+            db.query(Alert)
+            .filter(Alert.product_id == p.id, Alert.is_active == True)
+            .first()
+            is not None
+        )
     )
     tail_end_dt = now if (has_active_alert or (now - last_snap_dt).total_seconds() <= 1800) else last_snap_dt
 
-    # Credits & checks from ActivityLog matching this product's URL or title
+    # Credits & checks from ActivityLog matching this product (filtered by since_dt in Alert scope!)
     title_key = (p.title or "")[:36].strip()
     url_key = (p.url or "").split("?")[0].strip()
     log_q = db.query(ActivityLog).filter(
         ActivityLog.event_type.in_(("TRACK", "AUTO_CHECK", "REFRESH", "COLOR_SWITCH", "EXP_TRACK"))
     )
+    if since_dt is not None:
+        log_q = log_q.filter(ActivityLog.created_at >= (since_dt - timedelta(seconds=15)))
     matched_logs = []
-    for lg in log_q.order_by(ActivityLog.id.desc()).limit(1500).all():
+    for lg in log_q.order_by(ActivityLog.id.desc()).limit(1000).all():
         lu = (lg.site_url or "").split("?")[0].strip()
         lt = (lg.product_title or "").strip()
         if (url_key and lu and (url_key == lu or (p.sku and p.sku.split("_")[-1] in lu))) or (
@@ -4513,33 +4613,28 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
 
     total_checks = max(len(snaps), len(matched_logs))
     total_credits = sum(int(lg.credits_used or 0) for lg in matched_logs)
-    avg_cr = (total_credits / total_checks) if total_checks > 0 else 0.0
 
-    # --- PRICE MOVEMENT & EXACT FLICK SEGMENTS ---
+    # --- PRICE MOVEMENT ---
     valid_snaps = [(s, int(s.selling_price or 0), _aware(s.recorded_at)) for s in snaps if int(s.selling_price or 0) > 0]
     cur_p = int(p.current_price or 0)
     if valid_snaps:
-        first_p = valid_snaps[0][1]
         min_p = min(x[1] for x in valid_snaps)
         max_p = max(x[1] for x in valid_snaps)
     else:
-        first_p = cur_p
-        min_p = int(p.all_time_low or cur_p)
-        max_p = int(p.all_time_high or cur_p)
+        min_p = cur_p
+        max_p = cur_p
 
-    # Collapse consecutive identical prices into exact runs: [price, start_dt, end_dt, prev_price]
-    price_runs = []
+    price_runs = []  # [price, start_dt, end_dt, prev_price]
     for _s, sp, ts in valid_snaps:
         if not price_runs:
             price_runs.append([sp, ts, tail_end_dt, None])
         elif price_runs[-1][0] != sp:
             price_runs[-1][2] = ts
-            prev_sp = price_runs[-1][0]
-            price_runs.append([sp, ts, tail_end_dt, prev_sp])
+            price_runs.append([sp, ts, tail_end_dt, price_runs[-1][0]])
 
     drops_cnt = 0
     hikes_cnt = 0
-    flicks = []  # (prev_p, new_p, diff, start_dt, dur_sec, is_live)
+    flicks = []  # (new_p, diff, start_dt, end_dt, dur_sec, is_live)
     for idx_r, (rp, r_start, r_end, prev_rp) in enumerate(price_runs):
         dur_r = max(0.0, (r_end - r_start).total_seconds())
         if prev_rp is not None:
@@ -4548,9 +4643,27 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
                 drops_cnt += 1
             elif diff_r > 0:
                 hikes_cnt += 1
-            flicks.append((prev_rp, rp, diff_r, r_start, dur_r, idx_r == len(price_runs) - 1))
+            flicks.append((rp, diff_r, r_start, r_end, dur_r, idx_r == len(price_runs) - 1))
 
-    # --- PER-SIZE STOCK & EXACT STAY TIMELINE ---
+    # --- COUPON HISTORY ---
+    cpn_runs = []  # [code, savings, sp, fp, start_dt, end_dt]
+    for s in snaps:
+        ts = _aware(s.recorded_at)
+        c_code = (getattr(s, "best_coupon_code", "") or "").strip().upper()
+        sp_v = int(s.selling_price or 0)
+        fp_v = int(s.final_payable or 0)
+        c_sav = int(getattr(s, "best_coupon_savings", 0) or 0)
+        if c_code and c_sav <= 0 and sp_v > 0 and fp_v > 0 and sp_v > fp_v:
+            c_sav = max(0, sp_v - fp_v)
+        if not c_code:
+            c_sav = 0
+        if not cpn_runs:
+            cpn_runs.append([c_code, c_sav, sp_v, fp_v, ts, tail_end_dt])
+        elif cpn_runs[-1][0] != c_code or (c_code and cpn_runs[-1][1] != c_sav):
+            cpn_runs[-1][5] = ts
+            cpn_runs.append([c_code, c_sav, sp_v, fp_v, ts, tail_end_dt])
+
+    # --- PER-SIZE STOCK & STAY ---
     sz_total_sec: Dict[str, float] = {}
     sz_restocks: Dict[str, int] = {}
     sz_last_in_dt: Dict[str, datetime] = {}
@@ -4577,119 +4690,111 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
                 sz_live[sz_n] = (sz_n in cur_sz_set)
         prev_sz_set = cur_sz_set
 
-    if not sz_total_sec:
-        try:
-            for x in json.loads(p.sizes_json or "[]"):
-                if x.get("in_stock") and str(x.get("size") or "").strip():
-                    sn = str(x.get("size")).strip()
-                    sz_total_sec[sn] = max(0.0, (tail_end_dt - started_dt).total_seconds())
-                    sz_live[sn] = True
-                    sz_last_in_dt[sn] = started_dt
-        except Exception:
-            pass
-
-    # Other colours comparison
+    cur_live_sizes = []
+    cur_oos_sizes = []
     try:
-        cols_arr = json.loads(getattr(p, "colors_json", "[]") or "[]")
+        for x in json.loads(p.sizes_json or "[]"):
+            sn = str(x.get("size") or "").strip()
+            if not sn:
+                continue
+            if x.get("in_stock"):
+                cur_live_sizes.append(sn)
+            else:
+                cur_oos_sizes.append(sn)
     except Exception:
-        cols_arr = []
-    col_val = "Single colour"
-    if isinstance(cols_arr, list) and len(cols_arr) > 1:
-        sib_skus = [str(c.get("sku") or "") for c in cols_arr if c.get("sku") and str(c.get("sku")) != p.sku]
-        sib_prods = db.query(Product).filter(Product.sku.in_(sib_skus)).all() if sib_skus else []
-        cheaper = [sp for sp in sib_prods if int(sp.current_price or 0) > 0 and int(sp.current_price) < cur_p]
-        if cheaper:
-            best_sib = min(cheaper, key=lambda x: int(x.current_price))
-            c_name = (best_sib.color or "Other")[:7]
-            col_val = f"{len(cols_arr)} · {c_name} ₹{best_sib.current_price:,}"
-        else:
-            in_c = sum(1 for c in cols_arr if c.get("in_stock") is not False)
-            col_val = f"{len(cols_arr)} ({in_c} avail)"
+        pass
 
-    # --- BUILD SINGLE BLOCKQUOTE WITH 3 TREE-BORDER SECTIONS (24-char aligned) ---
-    W = 24
-    sep = "─" * W
+    # --- CLEAN, EASY-TO-READ SINGLE BLOCKQUOTE ---
+    def _sec(title_html: str, lines: List[str]) -> str:
+        body = "\n".join(lines)
+        return f"<b>{title_html}</b>\n{body}"
 
-    def _tree_section(title_html: str, lines: List[str]) -> str:
-        inner = "\n".join("│ " + html.escape(ln) for ln in lines)
-        return f"<b>┌ {title_html}</b>\n<b><code>│ {sep}\n{inner}</code></b>\n<b>└</b>"
-
-    # Section 1: Tracking Summary
-    chk_val = f"{total_checks:,} ({avg_cr:.1f}/chk)" if total_credits > 0 else f"{total_checks:,}"
-    c1_lines = [
-        _receipt_line("Started", started_compact, W),
-        _receipt_line("Duration", _exact_dur(tracked_sec), W),
-        _receipt_line("Last Chk", last_chk_str, W),
-        _receipt_line("Checks", chk_val, W),
-        _receipt_line("Credits", f"{total_credits:,} cr", W),
+    # 1. Summary
+    s1 = [
+        f"• Started: <b>{html.escape(started_str)}</b>",
+        f"• Tracked: <b>{_exact_dur(tracked_sec)}</b> · Last Check: <b>{html.escape(last_chk_str)}</b>",
+        f"• Checks: <b>{total_checks:,}</b> · Credits: <b>{total_credits:,} cr</b>",
     ]
 
-    # Section 2: Price & Flicks
-    s2n_val = f"₹{first_p:,} → ₹{cur_p:,}" if (first_p > 0 and cur_p != first_p) else f"₹{cur_p:,} (Stable)"
-    c2_lines = [
-        _receipt_line("Start→Now", s2n_val, W),
-        _receipt_line("Low / High", f"₹{min_p:,} / ₹{max_p:,}", W),
-        _receipt_line("Drops/Hikes", f"{drops_cnt} / {hikes_cnt}", W),
-        sep,
+    # 2. Price Moves
+    s2 = [
+        f"• Live: <b>₹{cur_p:,}</b> · Low–High: <b>₹{min_p:,} – ₹{max_p:,}</b>",
     ]
     if flicks:
-        for _prev_p, new_p, diff_r, f_dt, f_dur, f_live in reversed(flicks[-3:]):
-            arr = "▼" if diff_r < 0 else "▲"
-            sgn = "-" if diff_r < 0 else "+"
-            left_f = f"{arr}₹{new_p:,}({sgn}{abs(diff_r):,})"
-            t_str = _ist_hm(f_dt)
-            right_f = f"Live·{_exact_dur(f_dur)}" if f_live else f"{_exact_dur(f_dur)}·{t_str}"
-            if len(left_f) + len(right_f) + 1 > W:
-                t_short = t_str.replace("AM", "A").replace("PM", "P")
-                right_f = f"Live {_exact_dur(f_dur)}" if f_live else f"{_exact_dur(f_dur)}·{t_short}"
-            c2_lines.append(_receipt_line(left_f, right_f, W))
-    else:
-        c2_lines.append(_receipt_line("Flicks", "None yet", W))
-
-    # Section 3: Size Stock & Stay
-    c3_lines = []
-    if sz_total_sec:
-        ordered_sz = sorted(
-            sz_total_sec.keys(),
-            key=lambda k: (sz_restocks.get(k, 0) > 0, sz_live.get(k, False), sz_total_sec.get(k, 0.0)),
-            reverse=True,
-        )
-        for sz_n in ordered_sz[:5]:
-            rc = sz_restocks.get(sz_n, 0)
-            dur_s = _exact_dur(sz_total_sec.get(sz_n, 0.0))
-            is_l = sz_live.get(sz_n, False)
-            if rc > 0:
-                lbl_s = f"★ {sz_n[:6]} ({rc}×)"
-                t_str = _ist_hm(sz_last_in_dt.get(sz_n, last_snap_dt))
-                val_s = f"Live·{dur_s}" if is_l else f"{dur_s}·{t_str}"
-                if len(lbl_s) + len(val_s) + 1 > W:
-                    val_s = f"Live {dur_s}" if is_l else f"{dur_s}·{t_str.replace('AM', 'A').replace('PM', 'P')}"
-            elif is_l:
-                lbl_s = f"● {sz_n[:8]}"
-                val_s = f"Live · {dur_s}"
+        s2.append(f"• Changes: <b>{drops_cnt} Drop{'s' if drops_cnt != 1 else ''} · {hikes_cnt} Hike{'s' if hikes_cnt != 1 else ''}</b>")
+        for new_p, diff_r, f_st, f_en, f_dur, f_live in reversed(flicks[-3:]):
+            if diff_r < 0:
+                s2.append(f"  ▼ Dropped to <b>₹{new_p:,}</b> (-₹{abs(diff_r):,})")
             else:
-                lbl_s = f"○ {sz_n[:8]}"
-                val_s = f"OOS · {dur_s}"
-            c3_lines.append(_receipt_line(lbl_s, val_s, W))
+                s2.append(f"  ▲ Hiked to <b>₹{new_p:,}</b> (+₹{abs(diff_r):,})")
+            en_s = "Now" if f_live else _ist_hm(f_en)
+            s2.append(f"     <code>{_ist_hm(f_st)} → {en_s} ({_exact_dur(f_dur)})</code>")
     else:
-        c3_lines.append(_receipt_line("Sizes", "All OOS", W))
-    c3_lines.append(sep)
-    c3_lines.append(_receipt_line("Colours", col_val, W))
+        s2.append("• Status: <b>Stable (no price change yet)</b>")
 
-    # Clean word-boundary product title (never cuts mid-word)
+    # 3. Coupon Tracker
+    s3 = []
+    cur_c_code = (getattr(p, "best_coupon_code", "") or "").strip().upper()
+    cur_c_sav = int(getattr(p, "best_coupon_savings", 0) or 0)
+    if cpn_runs:
+        last_r = cpn_runs[-1]
+        cur_dur = _exact_dur(max(0.0, (last_r[5] - last_r[4]).total_seconds()))
+        if last_r[0]:
+            s3.append(f"• Now: <b>🟢 {html.escape(last_r[0])}</b> (-₹{last_r[1]:,}) · Live {cur_dur}")
+        else:
+            s3.append(f"• Now: <b>⚪ No Coupon</b> ({cur_dur})")
+
+        active_runs = [r for r in cpn_runs if r[0]]
+        if active_runs:
+            best_r = max(active_runs, key=lambda x: (x[1], -x[3] if x[3] > 0 else 0))
+            s3.append(f"• Best Seen: <b>{html.escape(best_r[0])} (-₹{best_r[1]:,})</b>")
+            for idx_cr, cr in enumerate(reversed(cpn_runs[-4:])):
+                r_code, r_sav, r_sp, _r_fp, r_st, r_en = cr
+                r_dur = _exact_dur(max(0.0, (r_en - r_st).total_seconds()))
+                en_s = "Now" if idx_cr == 0 else _ist_hm(r_en)
+                if r_code:
+                    sav_txt = f" (-₹{r_sav:,})" if r_sav > 0 else ""
+                    s3.append(f"  🟢 <b>{html.escape(r_code)}</b>{sav_txt} @ ₹{r_sp:,}")
+                else:
+                    s3.append(f"  🔴 <b>Coupon Removed</b> @ ₹{r_sp:,}")
+                s3.append(f"     <code>{_ist_hm(r_st)} → {en_s} ({r_dur})</code>")
+        else:
+            s3.append("• History: <b>No coupon detected yet</b>")
+    elif cur_c_code and cur_c_sav > 0:
+        s3.append(f"• Now: <b>🟢 {html.escape(cur_c_code)} (-₹{cur_c_sav:,})</b>")
+    else:
+        s3.append("• Now: <b>⚪ No coupon detected yet</b>")
+
+    # 4. Size Availability
+    s4 = []
+    restocked_list = [k for k, v in sz_restocks.items() if v > 0]
+    for rsz in restocked_list[:4]:
+        rc = sz_restocks[rsz]
+        dur_s = _exact_dur(sz_total_sec.get(rsz, 0.0))
+        st_lbl = "Live" if sz_live.get(rsz, False) else "Sold Out"
+        s4.append(f"• ★ <b>{html.escape(rsz)}</b> (Restocked {rc}×) · {st_lbl} {dur_s}")
+    if cur_live_sizes:
+        s4.append(f"• 🟢 In Stock: <b>{html.escape(', '.join(cur_live_sizes[:10]))}</b>")
+    else:
+        s4.append("• 🔴 In Stock: <b>None (All OOS)</b>")
+    if cur_oos_sizes:
+        s4.append(f"• ⛔ Out of Stock: <b>{html.escape(', '.join(cur_oos_sizes[:10]))}</b>")
+
     raw_title = _clean_display_title(p.brand, p.title, max_len=46)
     pname = f"{(p.brand or pm['name']).upper()} · {raw_title}" if (p.brand and p.brand.lower() not in raw_title.lower()) else raw_title
+    scope_badge = f"🔔 Since Alert #{alert_id}" if use_alert_scope else "📅 All-Time History"
+
     inner_quote = "\n\n".join([
-        _tree_section("⏱️ TRACKING SUMMARY", c1_lines),
-        _tree_section("💰 PRICE &amp; FLICKS", c2_lines),
-        _tree_section("📦 SIZE STOCK &amp; STAY", c3_lines),
+        _sec("⏱️ SUMMARY", s1),
+        _sec("💰 PRICE MOVES", s2),
+        _sec("🎟️ COUPON TRACKER", s3),
+        _sec("📦 SIZE AVAILABILITY", s4),
     ])
     fb = (
-        f"<b>📊 TRACKING ANALYTICS</b>\n\n"
+        f"<b>📊 TRACKING ANALYTICS · {scope_badge}</b>\n"
         f"<b>{pm['icon']} {html.escape(pname)}</b>\n\n"
         f"<blockquote>{inner_quote}</blockquote>"
     )
-    # Pass rich="" so Telegram sends clean ParseMode.HTML (preserving every newline & monospace space without rich_message collapsing)
     rich = ""
 
     hist_url = _build_history_url(p.id)
@@ -4698,12 +4803,15 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
         if alert_id > 0
         else styled_btn("← Back to Product", callback_data=f"open:{p.id}", style="primary")
     )
+    cur_scope_arg = "alert" if use_alert_scope else "all"
     kb_rows = [
-        [styled_btn("🔄 Refresh Stats", callback_data=f"p_stats:{p.id}:{alert_id}", style="success")]
-        + ([styled_btn("📈 Price Chart", web_app_url=hist_url, style="primary")] if hist_url else []),
+        [styled_btn("🔄 Refresh", callback_data=f"p_stats:{p.id}:{alert_id}:{cur_scope_arg}", style="success")]
+        + ([styled_btn("📅 All-Time" if use_alert_scope else "🔔 Since Alert", callback_data=f"p_stats:{p.id}:{alert_id}:{'all' if use_alert_scope else 'alert'}", style="primary")] if al_obj is not None else [])
+        + ([styled_btn("📈 Chart", web_app_url=hist_url, style="primary")] if hist_url else []),
         [back_btn, styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
     ]
     return rich, fb, InlineKeyboardMarkup(kb_rows)
+
 
 def _render_single_alert_manager(a: Alert) -> Tuple[str, InlineKeyboardMarkup]:
     _, fb, kb = _render_single_alert_manager_bundle(a)
@@ -5714,13 +5822,18 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     target_size = state_obj["target_size"]
                     p = db.query(Product).filter(Product.id == pid).first()
                     if p:
+                        _is_cpn_mode = (int(target_price or 0) == -1)
                         al = Alert(
                             chat_id=chat_id,
                             product_id=pid,
-                            alert_type="combo",
+                            alert_type="coupon" if _is_cpn_mode else "combo",
                             target_price=target_price,
                             target_size=target_size,
                             check_interval_min=mins,
+                            coupon_alert=_is_cpn_mode,
+                            coupon_remove_alert=_is_cpn_mode,
+                            last_seen_coupon=(p.best_coupon_code or "").strip().upper(),
+                            last_seen_coupon_savings=int(p.best_coupon_savings or 0),
                             is_active=True,
                         )
                         db.add(al)
@@ -7006,28 +7119,68 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif action == "al_p":
             pid, target = int(parts[1]), int(parts[2])
             PENDING_INPUT.pop(chat_id, None)
+            PENDING_SIZE_PICK.pop((chat_id, pid, 0), None)
             p = db.query(Product).filter(Product.id == pid).first()
             if p:
-                await _prompt_alert_size_step(q.message.reply_text, p, target, bot=context.bot, chat_id=chat_id, msg=q.message)
+                await _prompt_alert_size_step(q.message.reply_text, p, target, bot=context.bot, chat_id=chat_id, msg=q.message, preselect=[])
+
+        elif action == "al_szt":
+            pid, target, edit_aid, sz = int(parts[1]), int(parts[2]), int(parts[3]), parts[4]
+            pk = (chat_id, pid, edit_aid)
+            cur_sel = list(PENDING_SIZE_PICK.get(pk) or [])
+            if sz in cur_sel:
+                cur_sel.remove(sz)
+            else:
+                cur_sel.append(sz)
+            PENDING_SIZE_PICK[pk] = cur_sel
+            p = db.query(Product).filter(Product.id == pid).first()
+            if p:
+                await _prompt_alert_size_step(q.message.reply_text, p, target, edit_aid=edit_aid, bot=context.bot, chat_id=chat_id, msg=q.message)
+
+        elif action == "al_szok":
+            pid, target, edit_aid = int(parts[1]), int(parts[2]), int(parts[3])
+            pk = (chat_id, pid, edit_aid)
+            sel_list = list(PENDING_SIZE_PICK.pop(pk, None) or [])
+            joined_sz = ",".join(sel_list)[:60] if sel_list else "ALL"
+            if edit_aid > 0:
+                al = db.query(Alert).filter(Alert.id == edit_aid, Alert.chat_id == chat_id).first()
+                if al:
+                    al.target_size = joined_sz
+                    db.commit()
+                    db.refresh(al)
+                    rich_h, fb_h, kb = _render_single_alert_manager_bundle(al)
+                    await _navigate_rich(context.bot, chat_id, q.message, "<p><b>✅ Sizes updated!</b></p>" + rich_h, "<b>✅ Sizes updated!</b>\n\n" + fb_h, kb)
+            else:
+                p = db.query(Product).filter(Product.id == pid).first()
+                if p:
+                    await _prompt_alert_time_step(q.message.reply_text, chat_id, p, target, joined_sz, bot=context.bot, msg=q.message)
 
         elif action == "al_sz":
             pid, target, sz = int(parts[1]), int(parts[2]), parts[3]
+            PENDING_SIZE_PICK.pop((chat_id, pid, 0), None)
             p = db.query(Product).filter(Product.id == pid).first()
             if p:
                 await _prompt_alert_time_step(q.message.reply_text, chat_id, p, target, sz, bot=context.bot, msg=q.message)
 
         elif action == "al_save":
             pid, target, sz, mins = int(parts[1]), int(parts[2]), parts[3], max(1, int(parts[4]))
-            PENDING_INPUT.pop(chat_id, None)
+            st_prev = PENDING_INPUT.pop(chat_id, None) or {}
+            if sz == "__PENDING__":
+                sz = str(st_prev.get("target_size") or "ALL")[:60]
             p = db.query(Product).filter(Product.id == pid).first()
             if p:
+                _is_cpn_mode = (target == -1)
                 al = Alert(
                     chat_id=chat_id,
                     product_id=pid,
-                    alert_type="combo",
+                    alert_type="coupon" if _is_cpn_mode else "combo",
                     target_price=target,
                     target_size=sz,
                     check_interval_min=mins,
+                    coupon_alert=_is_cpn_mode,
+                    coupon_remove_alert=_is_cpn_mode,
+                    last_seen_coupon=(p.best_coupon_code or "").strip().upper(),
+                    last_seen_coupon_savings=int(p.best_coupon_savings or 0),
                     is_active=True,
                 )
                 db.add(al)
@@ -7048,8 +7201,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # --- PRODUCT TRACKING ANALYTICS / INSIGHTS ---
         elif action == "p_stats":
             pid = int(parts[1])
-            aid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-            rich_h, fb_h, kb = _render_product_analytics_bundle(db, pid, alert_id=aid)
+            aid = int(parts[2]) if len(parts[2]) > 0 and parts[2].isdigit() else 0
+            sc_arg = parts[3] if len(parts) > 3 else "auto"
+            rich_h, fb_h, kb = _render_product_analytics_bundle(db, pid, alert_id=aid, scope=sc_arg)
             await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
 
         # --- MANAGE EXISTING ALERTS ---
@@ -7074,16 +7228,77 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             al = db.query(Alert).filter(Alert.id == aid, Alert.chat_id == chat_id).first()
             if al:
                 al.target_price = target
+                if target == -1:
+                    al.alert_type = "coupon"
+                    al.coupon_alert = True
+                elif (al.alert_type or "").lower() == "coupon":
+                    al.alert_type = "combo"
                 db.commit()
                 db.refresh(al)
-                t_msg, kb = _render_single_alert_manager(al)
-                await _edit_card(q.message, "<b>✅ Price updated!</b>\n\n" + t_msg, kb)
+                rich_h, fb_h, kb = _render_single_alert_manager_bundle(al)
+                await _navigate_rich(context.bot, chat_id, q.message, "<p><b>✅ Price rule updated!</b></p>" + rich_h, "<b>✅ Price rule updated!</b>\n\n" + fb_h, kb)
+
+        elif action == "al_cmenu":
+            aid = int(parts[1])
+            al = db.query(Alert).filter(Alert.id == aid, Alert.chat_id == chat_id).first()
+            if al:
+                rich_h, fb_h, kb = _render_coupon_alert_menu_bundle(al)
+                await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
+
+        elif action in ("al_cnew", "al_coup"):
+            aid = int(parts[1])
+            al = db.query(Alert).filter(Alert.id == aid, Alert.chat_id == chat_id).first()
+            if al:
+                cur_on = bool(getattr(al, "coupon_alert", False) or (al.alert_type or "").lower() == "coupon" or al.target_price == -1)
+                al.coupon_alert = not cur_on
+                if not al.coupon_alert and (al.alert_type or "").lower() == "coupon":
+                    al.alert_type = "combo"
+                    if al.target_price == -1:
+                        al.target_price = 0
+                db.commit()
+                db.refresh(al)
+                rich_h, fb_h, kb = _render_coupon_alert_menu_bundle(al)
+                await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
+
+        elif action == "al_crem":
+            aid = int(parts[1])
+            al = db.query(Alert).filter(Alert.id == aid, Alert.chat_id == chat_id).first()
+            if al:
+                al.coupon_remove_alert = not bool(getattr(al, "coupon_remove_alert", False))
+                if al.coupon_remove_alert and al.product:
+                    al.last_seen_coupon = (al.product.best_coupon_code or "").strip().upper()
+                    al.last_seen_coupon_savings = int(al.product.best_coupon_savings or 0)
+                db.commit()
+                db.refresh(al)
+                rich_h, fb_h, kb = _render_coupon_alert_menu_bundle(al)
+                await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
+
+        elif action == "al_call":
+            aid = int(parts[1])
+            al = db.query(Alert).filter(Alert.id == aid, Alert.chat_id == chat_id).first()
+            if al:
+                both_on = bool(getattr(al, "coupon_alert", False)) and bool(getattr(al, "coupon_remove_alert", False))
+                new_state = not both_on
+                al.coupon_alert = new_state
+                al.coupon_remove_alert = new_state
+                if not new_state and (al.alert_type or "").lower() == "coupon":
+                    al.alert_type = "combo"
+                    if al.target_price == -1:
+                        al.target_price = 0
+                if new_state and al.product:
+                    al.last_seen_coupon = (al.product.best_coupon_code or "").strip().upper()
+                    al.last_seen_coupon_savings = int(al.product.best_coupon_savings or 0)
+                db.commit()
+                db.refresh(al)
+                rich_h, fb_h, kb = _render_coupon_alert_menu_bundle(al)
+                await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
 
         elif action == "al_mg_s":
             aid = int(parts[1])
             al = db.query(Alert).filter(Alert.id == aid, Alert.chat_id == chat_id).first()
             if al and al.product:
-                await _prompt_alert_size_step(lambda t, **kw: _edit_card(q.message, t, kw.get("reply_markup")), al.product, al.target_price or 0, edit_aid=aid)
+                existing_sz = [x.strip() for x in (al.target_size or "").split(",") if x.strip() and x.strip().upper() != "ALL"]
+                await _prompt_alert_size_step(q.message.reply_text, al.product, al.target_price or 0, edit_aid=aid, bot=context.bot, chat_id=chat_id, msg=q.message, preselect=existing_sz)
 
         elif action == "al_es":
             aid, sz = int(parts[1]), parts[2]
@@ -7393,8 +7608,11 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                 verdicts: List[str] = []
                 for al in alerts:
                     tgt_sz_raw = (al.target_size or "ALL").strip()
-                    tgt_sz_norm = "ALL" if tgt_sz_raw.upper() == "ALL" else _normalize_size_token(tgt_sz_raw)
-                    size_ok = (not is_oos) and ((not tgt_sz_norm) or (tgt_sz_norm == "ALL") or (tgt_sz_norm in in_stock_norm))
+                    tgt_parts = [x.strip() for x in tgt_sz_raw.split(",") if x.strip()]
+                    is_all_sz = (not tgt_parts) or any(x.upper() == "ALL" for x in tgt_parts)
+                    matched_sz_list = [] if is_all_sz else [x for x in tgt_parts if _normalize_size_token(x) in in_stock_norm]
+                    size_ok = (not is_oos) and (is_all_sz or bool(matched_sz_list))
+                    matched_sz_lbl = "In Stock" if is_all_sz else f"Size {', '.join(matched_sz_list)} In Stock"
                     was_in_stock = bool(getattr(al, "last_seen_in_stock", False))
                     just_restocked = (not was_in_stock) and size_ok and (al.last_triggered_at is not None)
                     if was_in_stock != size_ok:
@@ -7408,10 +7626,38 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                     reason = ""
                     skip_why = ""
                     _atype = (al.alert_type or "combo").strip().lower()
-                    if _atype not in ("price", "restock"):
+                    _cpn_alert_on = bool(getattr(al, "coupon_alert", False) or _atype == "coupon" or (al.target_price == -1))
+                    _cpn_rem_on = bool(getattr(al, "coupon_remove_alert", False))
+                    _last_al_cpn = (getattr(al, "last_alerted_coupon", "") or "").strip().upper()
+                    _prev_seen_cpn = (getattr(al, "last_seen_coupon", "") or prev_coupon or "").strip().upper()
+                    _prev_seen_sav = int(getattr(al, "last_seen_coupon_savings", 0) or prev_savings or 0)
+                    _has_active_cpn = bool(new_coupon) and new_savings > 0
+                    _cpn_removed = _cpn_rem_on and bool(_prev_seen_cpn) and (_prev_seen_sav > 0) and (not _has_active_cpn)
+                    _cpn_new_or_better = _has_active_cpn and (
+                        (new_coupon != _last_al_cpn)
+                        or (new_savings > _prev_seen_sav)
+                        or (getattr(al, "last_alerted_payable", None) is not None and new_payable > 0 and new_payable < int(al.last_alerted_payable))
+                    )
+                    # Persist latest seen coupon state on alert so next check detects removal accurately
+                    if _prev_seen_cpn != new_coupon or _prev_seen_sav != new_savings:
+                        al.last_seen_coupon = new_coupon
+                        al.last_seen_coupon_savings = new_savings
+                        ldb.commit()
+
+                    if _atype == "coupon" or al.target_price == -1:
+                        if size_ok and _cpn_new_or_better:
+                            reason = f"<b>🎟️ NEW COUPON ALERT! {html.escape(new_coupon)} (-₹{new_savings:,}) → Final ₹{new_payable:,}</b>"
+                        else:
+                            if not size_ok:
+                                skip_why = f"⏭️ No Alert: Size {tgt_sz_raw} Out of Stock (In Stock: {avail_preview})"
+                            elif not _has_active_cpn:
+                                skip_why = "⏭️ No Alert: No active coupon yet"
+                            else:
+                                skip_why = f"⏭️ No Alert: Same coupon {new_coupon} (-₹{new_savings:,})"
+                    elif _atype not in ("price", "restock"):
                         price_ok = (not al.target_price or al.target_price <= 0) or (prod.current_price <= al.target_price)
                         if price_ok and size_ok:
-                            sz_txt = "In Stock" if (not tgt_sz_norm or tgt_sz_norm == "ALL") else f"Size {html.escape(tgt_sz_raw)} In Stock"
+                            sz_txt = html.escape(matched_sz_lbl)
                             p_txt = f"Now ₹{prod.current_price:,}" if (not al.target_price or al.target_price <= 0) else f"₹{prod.current_price:,} (≤ ₹{al.target_price:,})"
                             reason = f"<b>🔔 ALERT MATCHED! {p_txt} · {sz_txt}</b>"
                         else:
@@ -7428,17 +7674,22 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                             skip_why = f"⏭️ No Alert: Price ₹{prod.current_price:,} > Target ₹{al.target_price:,}"
                     elif _atype == "restock":
                         if size_ok:
-                            reason = f"<b>📏 SIZE BACK IN STOCK! Size {html.escape(tgt_sz_raw)} available at ₹{prod.current_price:,}</b>"
+                            reason = f"<b>📏 SIZE BACK IN STOCK! {html.escape(matched_sz_lbl)} at ₹{prod.current_price:,}</b>"
                         else:
                             skip_why = f"⏭️ No Alert: Size {tgt_sz_raw} Out of Stock (In Stock: {avail_preview})"
 
                     coupon_drop_for_al = (
-                        is_coupon_drop
-                        and size_ok
-                        and not (
-                            (getattr(al, "last_alerted_coupon", "") or "").upper() == new_coupon
-                            and getattr(al, "last_alerted_payable", None) is not None
-                            and new_payable >= int(al.last_alerted_payable)
+                        size_ok
+                        and (
+                            (_cpn_alert_on and _cpn_new_or_better)
+                            or (
+                                is_coupon_drop
+                                and not (
+                                    _last_al_cpn == new_coupon
+                                    and getattr(al, "last_alerted_payable", None) is not None
+                                    and new_payable >= int(al.last_alerted_payable)
+                                )
+                            )
                         )
                     )
                     price_dropped_further = (
@@ -7451,10 +7702,17 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                         and new_payable > 0
                         and new_payable < int(al.last_alerted_payable)
                     )
-                    urgent_retrigger = price_dropped_further or payable_dropped_further or just_restocked or coupon_drop_for_al
+                    urgent_retrigger = price_dropped_further or payable_dropped_further or just_restocked or coupon_drop_for_al or _cpn_removed
 
-                    if not reason and coupon_drop_for_al:
-                        reason = f"<b>🎟️ NEW COUPON DROP! Code {html.escape(new_coupon)} cuts Final Payable by ₹{payable_drop:,} (₹{prev_payable:,} → ₹{new_payable:,})</b>"
+                    if _cpn_removed and not reason:
+                        reason = f"<b>❌ COUPON REMOVED! {html.escape(_prev_seen_cpn)} (-₹{_prev_seen_sav:,}) is gone · Payable now ₹{new_payable:,}</b>"
+                    elif _cpn_removed and reason:
+                        reason = f"<b>❌ COUPON REMOVED ({html.escape(_prev_seen_cpn)}) · </b>" + reason
+                    elif not reason and coupon_drop_for_al:
+                        if payable_drop > 0:
+                            reason = f"<b>🎟️ NEW COUPON ALERT! {html.escape(new_coupon)} (-₹{new_savings:,}) · Payable ₹{prev_payable:,} → ₹{new_payable:,}</b>"
+                        else:
+                            reason = f"<b>🎟️ NEW COUPON ALERT! {html.escape(new_coupon)} (-₹{new_savings:,}) → Final ₹{new_payable:,}</b>"
                     elif reason and coupon_drop_for_al:
                         reason = f"<b>🎟️ NEW COUPON DROP! ({html.escape(new_coupon)}, -₹{payable_drop:,}) · </b>" + reason
                     elif reason and price_dropped_further:
