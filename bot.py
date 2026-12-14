@@ -91,7 +91,12 @@ MAX_API_KEYS = 25
 MAX_PROXIES = 100
 LAST_PROXY_RESULTS: Dict[str, Dict[str, Any]] = {}
 LAST_UI_MSGS: Dict[int, List[int]] = {}  # Tracks active UI messages per chat for clean auto-erase
-IST = timezone(timedelta(hours=5, minutes=30))
+ALERT_NOTIF_MSGS: set = set()  # Permanent (chat_id, msg_id) protection so alert notifications are NEVER edited or deleted
+try:
+    from zoneinfo import ZoneInfo as _ZoneInfo
+    IST = _ZoneInfo("Asia/Kolkata")
+except Exception:
+    IST = timezone(timedelta(hours=5, minutes=30))
 
 # ==================== TELEGRAM MINI-APP (WEBVIEW) HMAC SIGNING ====================
 WEBAPP_BASE_URL = (
@@ -3842,8 +3847,40 @@ async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon:
 
 
 
+def _mark_alert_notif_msg(chat_id: int, msg_id: Optional[int]) -> None:
+    if not chat_id or not msg_id:
+        return
+    ALERT_NOTIF_MSGS.add((int(chat_id), int(msg_id)))
+    if len(ALERT_NOTIF_MSGS) > 2500:
+        for _ in range(500):
+            try:
+                ALERT_NOTIF_MSGS.pop()
+            except KeyError:
+                break
+
+
+def _is_alert_notif_msg(msg) -> bool:
+    """Returns True if `msg` is a live alert notification that must NEVER be edited or erased."""
+    if msg is None:
+        return False
+    cid = getattr(msg, "chat_id", None)
+    mid = getattr(msg, "message_id", None)
+    if cid and mid and (int(cid), int(mid)) in ALERT_NOTIF_MSGS:
+        return True
+    txt = (getattr(msg, "caption", None) or getattr(msg, "text", None) or "").strip()
+    if not txt:
+        return False
+    if "🔔 Alert #" in txt or txt.startswith("🚨 "):
+        if cid and mid:
+            _mark_alert_notif_msg(cid, mid)
+        return True
+    return False
+
+
 def _track_ui_msg(chat_id: int, msg_id: Optional[int]) -> None:
     if not chat_id or not msg_id:
+        return
+    if (int(chat_id), int(msg_id)) in ALERT_NOTIF_MSGS:
         return
     lst = LAST_UI_MSGS.setdefault(chat_id, [])
     if msg_id not in lst:
@@ -3857,7 +3894,11 @@ async def _cleanup_ui_msgs(bot, chat_id: int, keep_msg_id: Optional[int] = None)
     ids = list(LAST_UI_MSGS.get(chat_id) or [])
     if not ids:
         return
-    to_delete = [mid for mid in ids if not (keep_msg_id and mid == keep_msg_id)]
+    to_delete = [
+        mid for mid in ids
+        if not (keep_msg_id and mid == keep_msg_id)
+        and (int(chat_id), int(mid)) not in ALERT_NOTIF_MSGS
+    ]
     LAST_UI_MSGS[chat_id] = [keep_msg_id] if (keep_msg_id and keep_msg_id in ids) else []
     if not to_delete:
         return
@@ -3887,8 +3928,9 @@ async def _navigate_rich(
     fallback_html: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
 ) -> None:
-    """Instant in-place screen navigation (~3x faster than delete+send) with background cleanup of stale photos/cards."""
-    if msg is not None:
+    """Instant in-place screen navigation (~3x faster than delete+send) with background cleanup of stale photos/cards.
+    Never edits or deletes live alert notifications — always opens target screens in a fresh message below."""
+    if msg is not None and not _is_alert_notif_msg(msg):
         if getattr(msg, "photo", None):
             if fallback_html and len(fallback_html) <= 1020:
                 await _edit_card(msg, fallback_html, reply_markup)
@@ -4027,7 +4069,13 @@ async def _edit_rich_html(
     fallback_html: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
 ) -> bool:
-    """Edits an existing message into a Telegram Bot API 10.1+ Rich Message with automatic HTML fallback."""
+    """Edits an existing message into a Telegram Bot API 10.1+ Rich Message with automatic HTML fallback.
+    If `msg` is a live alert notification, sends a new message instead of overwriting it."""
+    if _is_alert_notif_msg(msg):
+        sent = await msg.reply_text(fallback_html, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+        if sent:
+            _track_ui_msg(msg.chat_id, sent.message_id)
+        return False
     if TELEGRAM_BOT_TOKEN and rich_html and msg is not None and not (getattr(msg, "photo", None)):
         try:
             payload: Dict[str, Any] = {
@@ -4055,7 +4103,13 @@ async def _edit_rich_html(
 
 
 async def _edit_card(msg, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None):
-    """Safely edits either a photo caption or a text message; guards 1024-char photo caption limit."""
+    """Safely edits either a photo caption or a text message; guards 1024-char photo caption limit.
+    Never overwrites a live alert notification — replies in a new message instead."""
+    if _is_alert_notif_msg(msg):
+        sent = await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+        if sent:
+            _track_ui_msg(msg.chat_id, sent.message_id)
+        return
     try:
         if msg.photo:
             if len(text) <= 1020:
@@ -4537,14 +4591,21 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
             return now
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
+    now_ist = now.astimezone(IST)
+
     def _ist_hm(dt) -> str:
-        return dt.astimezone(IST).strftime("%I:%M %p").lstrip("0")
+        d_ist = dt.astimezone(IST)
+        hm = d_ist.strftime("%I:%M %p").lstrip("0")
+        if d_ist.date() == now_ist.date():
+            return hm
+        return f"{d_ist.strftime('%d %b')} {hm}"
 
     def _ist_date_hm(dt) -> str:
         d_ist = dt.astimezone(IST)
-        if d_ist.date() == now.astimezone(IST).date():
-            return "Today " + d_ist.strftime("%I:%M %p").lstrip("0")
-        return d_ist.strftime("%d %b, %I:%M %p").replace(", 0", ", ")
+        hm = d_ist.strftime("%I:%M %p").lstrip("0")
+        if d_ist.date() == now_ist.date():
+            return f"Today {hm} IST"
+        return f"{d_ist.strftime('%d %b')}, {hm} IST"
 
     def _exact_dur(secs: float) -> str:
         s = max(0, int(round(secs)))
@@ -4565,23 +4626,45 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
     use_alert_scope = (al_obj is not None) and (scope != "all")
     since_dt = _aware(al_obj.created_at) if use_alert_scope else None
 
+    # Check if user tapped "🧹 Clear" to reset analytics baseline to a fresh moment (without deleting chart history!)
+    reset_key = f"stats_reset:a:{alert_id}" if use_alert_scope else f"stats_reset:p:{p.id}"
+    reset_dt = None
+    try:
+        raw_rst = (get_setting(db, reset_key) or "").strip()
+        if raw_rst:
+            reset_dt = datetime.fromtimestamp(float(raw_rst), tz=timezone.utc)
+    except Exception:
+        reset_dt = None
+
+    cutoff_dt = None
+    is_cleared_baseline = False
+    if since_dt is not None and reset_dt is not None:
+        cutoff_dt = max(since_dt, reset_dt)
+        is_cleared_baseline = reset_dt >= since_dt
+    elif reset_dt is not None:
+        cutoff_dt = reset_dt
+        is_cleared_baseline = True
+    elif since_dt is not None:
+        cutoff_dt = since_dt
+
     all_snaps = (
         db.query(PriceSnapshot)
         .filter(PriceSnapshot.product_id == p.id)
         .order_by(PriceSnapshot.recorded_at.asc())
         .all()
     )
-    if since_dt is not None:
-        snaps = [s for s in all_snaps if _aware(s.recorded_at) >= (since_dt - timedelta(seconds=15))]
-        started_dt = since_dt
+    if cutoff_dt is not None:
+        slack = timedelta(seconds=0) if is_cleared_baseline else timedelta(seconds=15)
+        snaps = [s for s in all_snaps if _aware(s.recorded_at) >= (cutoff_dt - slack)]
+        started_dt = cutoff_dt
     else:
         snaps = all_snaps
         started_dt = _aware(snaps[0].recorded_at) if snaps else _aware(p.created_at)
 
-    last_snap_dt = _aware(snaps[-1].recorded_at) if snaps else _aware(p.last_checked or started_dt)
+    last_snap_dt = _aware(snaps[-1].recorded_at) if snaps else _aware(getattr(p, "last_checked_at", None) or started_dt)
     tracked_sec = max(0.0, (now - started_dt).total_seconds())
-    started_str = _ist_date_hm(started_dt)
-    last_chk_str = _ist_hm(last_snap_dt) if snaps else "Waiting..."
+    started_str = _ist_date_hm(started_dt) + (" (Cleared)" if is_cleared_baseline else "")
+    last_chk_str = f"{_ist_hm(last_snap_dt)} IST" if snaps else "Waiting for next check..."
 
     has_active_alert = (
         (al_obj is not None and bool(al_obj.is_active))
@@ -4600,8 +4683,9 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
     log_q = db.query(ActivityLog).filter(
         ActivityLog.event_type.in_(("TRACK", "AUTO_CHECK", "REFRESH", "COLOR_SWITCH", "EXP_TRACK"))
     )
-    if since_dt is not None:
-        log_q = log_q.filter(ActivityLog.created_at >= (since_dt - timedelta(seconds=15)))
+    if cutoff_dt is not None:
+        _lg_slack = timedelta(seconds=0) if is_cleared_baseline else timedelta(seconds=15)
+        log_q = log_q.filter(ActivityLog.created_at >= (cutoff_dt - _lg_slack))
     matched_logs = []
     for lg in log_q.order_by(ActivityLog.id.desc()).limit(1000).all():
         lu = (lg.site_url or "").split("?")[0].strip()
@@ -4654,7 +4738,8 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
         fp_v = int(s.final_payable or 0)
         c_sav = int(getattr(s, "best_coupon_savings", 0) or 0)
         if c_code and c_sav <= 0 and sp_v > 0 and fp_v > 0 and sp_v > fp_v:
-            c_sav = max(0, sp_v - fp_v)
+            _diff_fb = sp_v - fp_v
+            c_sav = _diff_fb if _diff_fb <= int(sp_v * 0.45) else 0
         if not c_code:
             c_sav = 0
         if not cpn_runs:
@@ -4792,7 +4877,8 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
     ])
     fb = (
         f"<b>📊 TRACKING ANALYTICS · {scope_badge}</b>\n"
-        f"<b>{pm['icon']} {html.escape(pname)}</b>\n\n"
+        f"<b>{pm['icon']} {html.escape(pname)}</b>\n"
+        f"<i>🇮🇳 Delhi Time (IST)</i>\n\n"
         f"<blockquote>{inner_quote}</blockquote>"
     )
     rich = ""
@@ -4804,10 +4890,16 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
         else styled_btn("← Back to Product", callback_data=f"open:{p.id}", style="primary")
     )
     cur_scope_arg = "alert" if use_alert_scope else "all"
+    row_top = [styled_btn("🔄 Refresh", callback_data=f"p_stats:{p.id}:{alert_id}:{cur_scope_arg}", style="success")]
+    if hist_url:
+        row_top.append(styled_btn("📈 Chart", web_app_url=hist_url, style="primary"))
+    row_mid = []
+    if al_obj is not None:
+        row_mid.append(styled_btn("📅 All-Time" if use_alert_scope else "🔔 Since Alert", callback_data=f"p_stats:{p.id}:{alert_id}:{'all' if use_alert_scope else 'alert'}", style="primary"))
+    row_mid.append(styled_btn("🧹 Clear Stats", callback_data=f"p_stats_clr:{p.id}:{alert_id}:{cur_scope_arg}", style="danger"))
     kb_rows = [
-        [styled_btn("🔄 Refresh", callback_data=f"p_stats:{p.id}:{alert_id}:{cur_scope_arg}", style="success")]
-        + ([styled_btn("📅 All-Time" if use_alert_scope else "🔔 Since Alert", callback_data=f"p_stats:{p.id}:{alert_id}:{'all' if use_alert_scope else 'alert'}", style="primary")] if al_obj is not None else [])
-        + ([styled_btn("📈 Chart", web_app_url=hist_url, style="primary")] if hist_url else []),
+        row_top,
+        row_mid,
         [back_btn, styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
     ]
     return rich, fb, InlineKeyboardMarkup(kb_rows)
@@ -5331,7 +5423,7 @@ async def _send_latex_export(chat_id: int, bot):
             r"\usepackage{booktabs,longtable}" "\n"
             r"\begin{document}" "\n"
             r"\section*{AjioPulse Tracked Products \& Final Checkout Report}" "\n"
-            f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}\\\\[6pt]\n"
+            f"Generated: {datetime.now(IST).strftime('%Y-%m-%d %I:%M %p IST')}\\\\[6pt]\n"
             r"\begin{longtable}{lllllll}" "\n"
             r"\toprule" "\n"
             r"\textbf{Brand} & \textbf{Product} & \textbf{MRP} & \textbf{Live Price} & \textbf{Coupon} & \textbf{Final Bill} & \textbf{In-Stock Sizes} \\" "\n"
@@ -7201,8 +7293,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # --- PRODUCT TRACKING ANALYTICS / INSIGHTS ---
         elif action == "p_stats":
             pid = int(parts[1])
-            aid = int(parts[2]) if len(parts[2]) > 0 and parts[2].isdigit() else 0
+            aid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
             sc_arg = parts[3] if len(parts) > 3 else "auto"
+            rich_h, fb_h, kb = _render_product_analytics_bundle(db, pid, alert_id=aid, scope=sc_arg)
+            await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
+
+        elif action == "p_stats_clr":
+            pid = int(parts[1])
+            aid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+            sc_arg = parts[3] if len(parts) > 3 else "auto"
+            rst_key = f"stats_reset:a:{aid}" if (aid > 0 and sc_arg != "all") else f"stats_reset:p:{pid}"
+            set_setting(db, rst_key, str(time.time()))
             rich_h, fb_h, kb = _render_product_analytics_bundle(db, pid, alert_id=aid, scope=sc_arg)
             await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
 
@@ -7744,9 +7845,10 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                         _eff_p = getattr(prod, "platform", "") or detect_platform(getattr(prod, "url", "")) or "ajio"
                         _al_img = _upgrade_ajio_image_hd(prod.image_url or "") if _eff_p == "ajio" else (prod.image_url or "")
                         _sent_photo = False
+                        _sent_al_msg = None
                         if _al_img.startswith("http") and len(al_cap) <= 1020:
                             try:
-                                await context.bot.send_photo(
+                                _sent_al_msg = await context.bot.send_photo(
                                     chat_id=al.chat_id,
                                     photo=_al_img,
                                     caption=al_cap,
@@ -7757,13 +7859,15 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                             except Exception as _ph_exc:
                                 logger.debug("Alert send_photo failed, falling back to text card: %s", _ph_exc)
                         if not _sent_photo:
-                            await context.bot.send_message(
+                            _sent_al_msg = await context.bot.send_message(
                                 chat_id=al.chat_id,
                                 text=al_cap,
                                 parse_mode=ParseMode.HTML,
                                 reply_markup=al_kb,
                                 disable_web_page_preview=False,
                             )
+                        if _sent_al_msg is not None:
+                            _mark_alert_notif_msg(al.chat_id, _sent_al_msg.message_id)
                         al.last_triggered_at = now
                         al.last_alerted_price = prod.current_price
                         al.last_alerted_payable = new_payable
