@@ -1347,6 +1347,9 @@ def _parse_ajio_cart_vouchers_payload(payload: Dict[str, Any], selling_price: in
     return out
 
 
+_AJIO_GUEST_CART_BLOCKED_UNTIL = 0.0
+_AJIO_KEY_RECONCILE_CTR: Dict[str, int] = {}
+
 async def verify_ajio_cart_coupons(
     variant_sku: str,
     selling_price: int,
@@ -1360,8 +1363,11 @@ async def verify_ajio_cart_coupons(
     3) Fetches live cart applicable / not-applicable vouchers with exact You Save & Shop More values.
     Returns None cleanly within <=7s if Akamai blocks guest cart POST from datacenter IPs (so PDP + verified rules take over).
     """
+    global _AJIO_GUEST_CART_BLOCKED_UNTIL
     v_sku = (variant_sku or "").strip()
     if not v_sku or selling_price <= 0:
+        return None
+    if not proxies and time.time() < _AJIO_GUEST_CART_BLOCKED_UNTIL:
         return None
 
     headers = {
@@ -1523,19 +1529,27 @@ async def fetch_ajio_product(
             res["resolved_url"] = resolved_url
             res["duration_sec"] = round(time.time() - t0, 1)
             raw_k = res.pop("api_key_raw", "") or key
-            try:
-                post = await asyncio.wait_for(check_scraperapi_key_detail(raw_k), timeout=4.5)
-                if post.get("ok"):
-                    after_rem = int(post["remaining"])
-                    res["credits_remaining"] = after_rem
-                    res["credits_limit"] = int(post["limit"])
-                    if before_rem is not None and before_rem >= after_rem:
-                        delta = before_rem - after_rem
-                        if delta > 0:
-                            res["credits_used"] = max(int(res.get("credits_used") or 0), delta)
-                    _KEY_LAST_REMAINING[raw_k] = after_rem
-            except Exception:
-                pass
+            _a_cnt = _AJIO_KEY_RECONCILE_CTR.get(raw_k, 0) + 1
+            _AJIO_KEY_RECONCILE_CTR[raw_k] = _a_cnt
+            _est_a = int(res.get("credits_used") or 1)
+            if before_rem is None or (_a_cnt % 20 == 0) or before_rem < 100:
+                try:
+                    post = await asyncio.wait_for(check_scraperapi_key_detail(raw_k), timeout=4.5)
+                    if post.get("ok"):
+                        after_rem = int(post["remaining"])
+                        res["credits_remaining"] = after_rem
+                        res["credits_limit"] = int(post["limit"])
+                        if before_rem is not None and before_rem >= after_rem:
+                            delta = before_rem - after_rem
+                            if delta > 0:
+                                res["credits_used"] = max(_est_a, delta)
+                        _KEY_LAST_REMAINING[raw_k] = after_rem
+                except Exception:
+                    pass
+            else:
+                after_rem = max(0, int(before_rem) - _est_a)
+                res["credits_remaining"] = after_rem
+                _KEY_LAST_REMAINING[raw_k] = after_rem
             if verify_cart and res.get("first_in_stock_variant_sku"):
                 try:
                     cv = await asyncio.wait_for(

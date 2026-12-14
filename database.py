@@ -67,6 +67,12 @@ class Product(Base):
     best_coupon_code = Column(String(100), default="")
     best_coupon_savings = Column(Integer, default=0)
     pre_sale_hike = Column(Boolean, default=False)
+    consecutive_errors = Column(Integer, default=0)
+    last_error = Column(String(240), default="")
+    circuit_open_until = Column(DateTime(timezone=True), nullable=True)
+    circuit_paused = Column(Boolean, default=False)
+    last_loot_posted_at = Column(DateTime(timezone=True), nullable=True)
+    last_loot_price = Column(Integer, default=0)
     last_checked_at = Column(DateTime(timezone=True), default=utcnow)
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
@@ -114,6 +120,11 @@ class Alert(Base):
     check_interval_min = Column(Integer, default=5)
     is_active = Column(Boolean, default=True)
     last_triggered_at = Column(DateTime(timezone=True), nullable=True)
+    snoozed_until = Column(DateTime(timezone=True), nullable=True)
+    last_alerted_price = Column(Integer, nullable=True)
+    last_alerted_payable = Column(Integer, nullable=True)
+    last_alerted_coupon = Column(String(100), default="")
+    last_seen_in_stock = Column(Boolean, default=False)
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
     product = relationship("Product", back_populates="alerts")
@@ -161,22 +172,42 @@ def _auto_migrate_columns():
     try:
         insp = sa_inspect(engine)
         tables = set(insp.get_table_names())
+        is_pg = engine.dialect.name == "postgresql"
+        ts_type = "TIMESTAMPTZ" if is_pg else "DATETIME"
+        bool_false = "FALSE" if is_pg else "0"
+
         if "alerts" in tables:
             cols = {c["name"] for c in insp.get_columns("alerts")}
-            if "check_interval_min" not in cols:
-                with engine.begin() as conn:
-                    conn.execute(sa_text("ALTER TABLE alerts ADD COLUMN check_interval_min INTEGER DEFAULT 5"))
+            alert_migrations = [
+                ("check_interval_min", "INTEGER DEFAULT 5"),
+                ("snoozed_until", f"{ts_type} NULL"),
+                ("last_alerted_price", "INTEGER NULL"),
+                ("last_alerted_payable", "INTEGER NULL"),
+                ("last_alerted_coupon", "VARCHAR(100) DEFAULT ''"),
+                ("last_seen_in_stock", f"BOOLEAN DEFAULT {bool_false}"),
+            ]
+            with engine.begin() as conn:
+                for col_name, col_ddl in alert_migrations:
+                    if col_name not in cols:
+                        conn.execute(sa_text(f"ALTER TABLE alerts ADD COLUMN {col_name} {col_ddl}"))
+
         if "products" in tables:
             pcols = {c["name"] for c in insp.get_columns("products")}
-            if "color" not in pcols:
-                with engine.begin() as conn:
-                    conn.execute(sa_text("ALTER TABLE products ADD COLUMN color VARCHAR(120) DEFAULT ''"))
-            if "colors_json" not in pcols:
-                with engine.begin() as conn:
-                    conn.execute(sa_text("ALTER TABLE products ADD COLUMN colors_json TEXT DEFAULT '[]'"))
-            if "platform" not in pcols:
-                with engine.begin() as conn:
-                    conn.execute(sa_text("ALTER TABLE products ADD COLUMN platform VARCHAR(32) DEFAULT 'ajio'"))
+            product_migrations = [
+                ("color", "VARCHAR(120) DEFAULT ''"),
+                ("colors_json", "TEXT DEFAULT '[]'"),
+                ("platform", "VARCHAR(32) DEFAULT 'ajio'"),
+                ("consecutive_errors", "INTEGER DEFAULT 0"),
+                ("last_error", "VARCHAR(240) DEFAULT ''"),
+                ("circuit_open_until", f"{ts_type} NULL"),
+                ("circuit_paused", f"BOOLEAN DEFAULT {bool_false}"),
+                ("last_loot_posted_at", f"{ts_type} NULL"),
+                ("last_loot_price", "INTEGER DEFAULT 0"),
+            ]
+            with engine.begin() as conn:
+                for col_name, col_ddl in product_migrations:
+                    if col_name not in pcols:
+                        conn.execute(sa_text(f"ALTER TABLE products ADD COLUMN {col_name} {col_ddl}"))
     except Exception:
         pass
 

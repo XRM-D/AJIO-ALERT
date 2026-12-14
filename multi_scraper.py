@@ -11,6 +11,7 @@ Architecture & Anti-Bot Strategy:
 - Myntra: Server-rendered window.__myx (pdpData) via raw_decode + JSON-LD fallback
 """
 import asyncio
+import random
 import hashlib
 import html as html_lib
 import json
@@ -287,42 +288,53 @@ async def _follow_hops_no_body(
 
 async def _expand_via_public_unshorteners(url: str, platform: str) -> Tuple[str, str]:
     """
-    Uses free, no-auth public URL unshortener APIs (clean external IPs, 0 ScraperAPI credits).
+    Uses free, no-auth public URL unshortener APIs IN PARALLEL (0 ScraperAPI credits).
     Returns: (resolved_url_or_empty, discovered_title_hint)
     """
+    now_t = time.time()
+    cached = _SHORT_URL_CACHE.get(url)
+    if cached and (now_t - cached[0]) < _SHORT_CACHE_TTL_SEC:
+        return cached[1], cached[2]
+
     client = _get_http_client()
-    discovered_title = ""
 
-    # 1) unshorten.me JSON API (free, no key)
-    try:
-        r = await client.get(f"https://unshorten.me/json/{url}", timeout=10.0)
-        if r.status_code == 200:
-            data = r.json()
-            res_u = str(data.get("resolved_url") or "").strip()
-            if res_u:
-                nc = _normalize_store_url(res_u, platform)
-                if nc and not _is_short_link(nc) and detect_platform(nc):
-                    return nc, discovered_title
-    except Exception:
-        pass
+    async def _try_unshorten():
+        try:
+            r = await client.get(f"https://unshorten.me/json/{url}", timeout=9.0)
+            if r.status_code == 200:
+                res_u = str((r.json() or {}).get("resolved_url") or "").strip()
+                if res_u:
+                    nc = _normalize_store_url(res_u, platform)
+                    if nc and not _is_short_link(nc) and detect_platform(nc):
+                        return nc, ""
+        except Exception:
+            pass
+        return "", ""
 
-    # 2) Microlink public metadata/redirect resolver (free, no key)
-    try:
-        r = await client.get("https://api.microlink.io/", params={"url": url}, timeout=12.0)
-        if r.status_code == 200:
-            data = (r.json() or {}).get("data") or {}
-            res_u = str(data.get("url") or "").strip()
-            t_raw = str(data.get("title") or "").strip()
-            if t_raw and "flipkart" not in t_raw.lower()[:12]:
-                discovered_title = re.sub(r"\s*[-|:]\s*(?:Buy|Flipkart).*$", "", t_raw, flags=re.IGNORECASE).strip()
-            if res_u:
-                nc = _normalize_store_url(res_u, platform)
-                if nc and not _is_short_link(nc) and detect_platform(nc):
-                    return nc, discovered_title
-    except Exception:
-        pass
+    async def _try_microlink():
+        disc = ""
+        try:
+            r = await client.get("https://api.microlink.io/", params={"url": url}, timeout=10.0)
+            if r.status_code == 200:
+                data = (r.json() or {}).get("data") or {}
+                res_u = str(data.get("url") or "").strip()
+                t_raw = str(data.get("title") or "").strip()
+                if t_raw and "flipkart" not in t_raw.lower()[:12]:
+                    disc = re.sub(r"\s*[-|:]\s*(?:Buy|Flipkart).*$", "", t_raw, flags=re.IGNORECASE).strip()
+                if res_u:
+                    nc = _normalize_store_url(res_u, platform)
+                    if nc and not _is_short_link(nc) and detect_platform(nc):
+                        return nc, disc
+        except Exception:
+            pass
+        return "", disc
 
-    return "", discovered_title
+    res1, res2 = await asyncio.gather(_try_unshorten(), _try_microlink())
+    best_url = res1[0] or res2[0]
+    best_title = res2[1] or res1[1]
+    if best_url:
+        _SHORT_URL_CACHE[url] = (now_t, best_url, best_title)
+    return best_url, best_title
 
 
 def _build_search_queries(title_hint: str) -> List[str]:
@@ -500,6 +512,13 @@ def _is_blocked_html(platform: str, text: str) -> bool:
     return False
 
 
+
+_SHORT_URL_CACHE: Dict[str, Tuple[float, str, str]] = {}
+_PRODUCT_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_KEY_RECONCILE_CTR: Dict[str, int] = {}
+_SHORT_CACHE_TTL_SEC = 86400.0
+_PRODUCT_CACHE_TTL_SEC = 120.0
+
 _MYNTRA_STICKY_SESSIONS: Dict[str, Tuple[str, str]] = {}  # url/style -> (key, session_number)
 
 
@@ -543,15 +562,28 @@ def _safe_estimate_sapi_credits(params: Dict[str, Any], resp_headers: Optional[A
 async def _record_sapi_credits(key: str, before_info: Dict[str, Any], params: Dict[str, Any], min_cost: int = 0, resp_headers: Optional[Any] = None, endpoint: str = "") -> Tuple[int, str]:
     masked = mask_api_key(key)
     before_rem = before_info["remaining"] if before_info.get("ok") else _KEY_LAST_REMAINING.get(key)
-    after_info = await check_scraperapi_key_detail(key)
-    after_rem = after_info["remaining"] if after_info.get("ok") else None
-    lim = after_info.get("limit") or before_info.get("limit") or 5000
     est_cost = max(int(min_cost or 0), _safe_estimate_sapi_credits(params, resp_headers=resp_headers, endpoint=endpoint))
+    lim = before_info.get("limit") or 5000
+
+    cnt = _KEY_RECONCILE_CTR.get(key, 0) + 1
+    _KEY_RECONCILE_CTR[key] = cnt
+    need_reconcile = (before_rem is None) or (cnt % 20 == 0) or (before_rem < 100)
+
+    after_rem = None
+    if need_reconcile:
+        after_info = await check_scraperapi_key_detail(key)
+        if after_info.get("ok"):
+            after_rem = after_info["remaining"]
+            lim = after_info.get("limit") or lim
+    elif before_rem is not None:
+        after_rem = max(0, int(before_rem) - est_cost)
+
     if before_rem is not None and after_rem is not None:
         api_delta = max(0, before_rem - after_rem)
         cr_used = max(api_delta, est_cost)
     else:
         cr_used = est_cost
+
     if after_rem is not None:
         _KEY_LAST_REMAINING[key] = after_rem
         note = f"Key {masked} · -{cr_used} cr · Left: {after_rem:,}/{lim:,}"
@@ -573,11 +605,16 @@ async def _fetch_amazon_structured(
         return None
     client = _get_http_client()
     for key in keys[:3]:
-        before_info = await check_scraperapi_key_detail(key)
-        if before_info.get("ok") and before_info.get("remaining", 0) <= 0:
-            continue
+        cached_rem = _KEY_LAST_REMAINING.get(key)
+        if cached_rem is not None:
+            if cached_rem <= 0:
+                continue
+            before_info = {"ok": True, "remaining": cached_rem, "limit": 5000}
+        else:
+            before_info = await check_scraperapi_key_detail(key)
+            if before_info.get("ok") and before_info.get("remaining", 0) <= 0:
+                continue
         param_variants = [
-            {"api_key": key, "asin": asin, "tld": "in"},
             {"api_key": key, "asin": asin, "tld": "in"},
         ]
         for params in param_variants:
@@ -845,6 +882,8 @@ def _finalize_product(
     source: str,
     credits_used: int,
     credit_note: str,
+    scraped_platform_fee: Optional[int] = None,
+    scraped_delivery_fee: Optional[int] = None,
 ) -> Dict[str, Any]:
     if mrp <= 0 and current_price > 0:
         mrp = current_price
@@ -872,6 +911,8 @@ def _finalize_product(
         "source": source,
         "credits_used": credits_used,
         "credit_note": credit_note,
+        "scraped_platform_fee": scraped_platform_fee,
+        "scraped_delivery_fee": scraped_delivery_fee,
     }
 
 
@@ -1042,8 +1083,7 @@ def _extract_bank_card_offers(raw_text: str, price: int, platform: str = "") -> 
                 break
         if not bank_code:
             bank_code = "CARD OFFER"
-        if bank_code in seen_codes:
-            continue
+        # Keep best offer per bank (replace weaker earlier match if new one saves more)
         max_m = re.search(r"(?:up\s*to|upto|max(?:imum)?)\s*(?:₹|Rs\.?|INR)\s*([1-9][0-9,]{1,5})", seg, re.IGNORECASE)
         min_m = re.search(r"(?:min(?:imum)?\s*(?:order|purchase|txn|transaction|cart)?(?:\s*value)?(?:\s*of)?|orders?\s*(?:above|of))\s*(?:₹|Rs\.?|INR)\s*([1-9][0-9,]{2,5})", seg, re.IGNORECASE)
         max_d = _parse_int(max_m.group(1)) if max_m else 0
@@ -1087,14 +1127,18 @@ def _extract_color_from_specs_or_title(soup, title: str = "") -> str:
                         return val
     except Exception:
         pass
-    # Common colour token in title parentheses e.g. "(Black)" or "(White, Blue)"
-    m_par = re.search(
-        r"\(([^()]{3,32}?(?:Black|White|Blue|Red|Green|Grey|Gray|Silver|Gold|Pink|Yellow|Orange|Purple|Brown|Beige|Navy|Olive|Maroon|Teal|Carbon|Graphite|Midnight|Cosmic)[^()]{0,18})\)",
-        title or "",
+    # Common colour token in title parentheses e.g. "(Black)" or "(Red, For PC, iOS, Android)"
+    _COL_WORD_RE = re.compile(
+        r"\b(?:Black|White|Blue|Red|Green|Grey|Gray|Silver|Gold|Pink|Yellow|Orange|Purple|Brown|Beige|Navy|Olive|Maroon|Teal|Carbon|Graphite|Midnight|Cosmic|Cyan|Violet|Cream|Ivory|Khaki|Charcoal|Rose|Coral|Mint|Space|Starlight|Titanium|Phantom)\b",
         re.IGNORECASE,
     )
-    if m_par:
-        return _clean_html_text(m_par.group(1))[:35]
+    for m_par in re.finditer(r"\(([^()]{2,120})\)", title or ""):
+        inner = _clean_html_text(m_par.group(1))
+        first_tok = inner.split(",")[0].strip()
+        if first_tok and 2 <= len(first_tok) <= 32 and _COL_WORD_RE.search(first_tok):
+            return first_tok[:35]
+        if 2 <= len(inner) <= 32 and _COL_WORD_RE.search(inner):
+            return inner[:35]
     return ""
 
 
@@ -1340,8 +1384,6 @@ async def verify_myntra_cart_coupons(
             s2_urls = [
                 f"https://www.myntra.com/gateway/v2/product/{style_id}/best-price",
                 f"https://www.myntra.com/gateway/v2/product/{style_id}/offers",
-                f"https://www.myntra.com/gateway/v2/product/{style_id}",
-                f"https://www.myntra.com/gateway/v1/product/{style_id}/best-price",
             ]
             for gu in s2_urls:
                 try:
@@ -1366,7 +1408,7 @@ async def verify_myntra_cart_coupons(
                 except Exception:
                     continue
 
-        if not found_live and not merged and has_service_on_pdp and healthy_keys:
+        if not found_live and not merged and has_service_on_pdp and selling_price >= 499 and healthy_keys:
             client = _get_http_client()
             key = healthy_keys[0]
             try:
@@ -1738,8 +1780,11 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
         # Structured pageContext fields
         if isinstance(ctx, dict):
             titles = ctx.get("titles") or {}
-            if not title and isinstance(titles, dict):
-                title = _clean_html_text(str(titles.get("title") or titles.get("newTitle") or ""))
+            fk_subtitle = ""
+            if isinstance(titles, dict):
+                fk_subtitle = _clean_html_text(str(titles.get("subtitle") or titles.get("coSubtitle") or ""))
+                if not title:
+                    title = _clean_html_text(str(titles.get("title") or titles.get("newTitle") or ""))
             if not brand:
                 brand = _clean_html_text(str(ctx.get("brand") or ""))
             pr_obj = ctx.get("pricing") or {}
@@ -1861,6 +1906,23 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
 
     fk_color = ""
     fk_colors: List[Dict[str, Any]] = []
+    fk_plat_fee: Optional[int] = None
+    m_ppf = re.search(
+        r"\+?\s*(?:₹|Rs\.?)\s*(\d{1,3})\s*(?:Protect\s*Promise\s*Fee|Secured\s*Packaging\s*Fee|Platform\s*Fee|Handling\s*Fee)",
+        page_txt,
+        re.IGNORECASE,
+    )
+    if m_ppf:
+        _pf_v = _parse_int(m_ppf.group(1))
+        if 0 < _pf_v <= 299:
+            fk_plat_fee = _pf_v
+    m_sel_c = re.search(
+        r"Selected\s+Colou?r\s*:\s*([A-Za-z][A-Za-z0-9 /&+-]{1,28}?)(?:\s{2,}|$|\n|Out\s+of\s+stock)",
+        page_txt,
+        re.IGNORECASE,
+    )
+    if m_sel_c:
+        fk_color = _clean_html_text(m_sel_c.group(1))[:35]
     seen_fk_pids = set()
     cur_in_stock = (not is_oos and price > 0)
 
@@ -1912,7 +1974,7 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
     # Layer A: Extract colours from Flipkart window.__INITIAL_STATE__ swatchComponent / attributeOptions
     if isinstance(state_obj, dict):
         def _walk_fk_swatches(obj: Any, depth: int = 0) -> None:
-            if depth > 14 or len(fk_colors) >= 16:
+            if depth > 22 or len(fk_colors) >= 16:
                 return
             if isinstance(obj, dict):
                 # Pattern 1: Flipkart native swatchComponent (attributes + attributeOptions + products)
@@ -1991,9 +2053,12 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
                                     if (c_i not in idx_to_prod) or (str(p_key).upper() == pid.upper()) or (p_info.get("available") is True):
                                         idx_to_prod[c_i] = (str(p_key), p_info)
                         for c_i, opt in enumerate(col_vals):
-                            if not isinstance(opt, dict):
+                            if isinstance(opt, str):
+                                cname = opt.strip()
+                            elif isinstance(opt, dict):
+                                cname = str(opt.get("value") or opt.get("text") or opt.get("name") or opt.get("label") or "").strip()
+                            else:
                                 continue
-                            cname = str(opt.get("value") or opt.get("text") or opt.get("name") or "").strip()
                             if not cname:
                                 continue
                             p_entry = idx_to_prod.get(c_i)
@@ -2034,6 +2099,44 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
                         c_st = bool(avail_v) if isinstance(avail_v, bool) else None
                         if cname and (o_url or o_pid):
                             _add_fk_col(o_pid, cname, o_url, c_st, is_sel=bool(opt.get("selected")))
+                # Pattern 3: Flipkart 2026 renderableComponents / swatchValues / swatches list
+                for rc_key in ("renderableComponents", "swatchValues", "swatches", "colorSwatches"):
+                    rc_list = obj.get(rc_key)
+                    if isinstance(rc_list, list) and len(rc_list) >= 2:
+                        cands_rc = []
+                        for rc in rc_list[:16]:
+                            if not isinstance(rc, dict):
+                                continue
+                            val = rc.get("value") if isinstance(rc.get("value"), dict) else rc
+                            act = rc.get("action") if isinstance(rc.get("action"), dict) else (val.get("action") if isinstance(val.get("action"), dict) else {})
+                            o_url = str(act.get("url") or val.get("url") or rc.get("url") or "").strip()
+                            o_pid = str(
+                                (act.get("params") or {}).get("productId")
+                                or val.get("productId")
+                                or val.get("pid")
+                                or rc.get("pid")
+                                or ""
+                            ).strip()
+                            cname = str(
+                                val.get("text")
+                                or val.get("title")
+                                or val.get("value")
+                                or val.get("name")
+                                or val.get("label")
+                                or ""
+                            ).strip()
+                            if (o_url and ("/p/" in o_url or "pid=" in o_url)) or (o_pid and len(o_pid) >= 10):
+                                av = val.get("available")
+                                if av is None and "outOfStock" in val:
+                                    av = not bool(val.get("outOfStock"))
+                                if av is None and val.get("availability"):
+                                    av = "out" not in str(val.get("availability")).lower()
+                                c_st = bool(av) if isinstance(av, bool) else None
+                                cands_rc.append((o_pid, cname, o_url, c_st, bool(val.get("selected") or rc.get("selected"))))
+                        if len(cands_rc) >= 2:
+                            for o_pid, cname, o_url, c_st, is_s in cands_rc:
+                                if cname and not _SIZE_TOKEN_RE.match(cname):
+                                    _add_fk_col(o_pid, cname, o_url, c_st, is_sel=is_s)
                 for v in obj.values():
                     if isinstance(v, (dict, list)):
                         _walk_fk_swatches(v, depth + 1)
@@ -2071,11 +2174,15 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
         elif txt and len(txt) <= 12 and not any(s["size"] == txt for s in sizes):
             sizes.append({"size": txt, "in_stock": not is_disabled})
 
-    # Layer C: 2026 Flipkart Color section links (electronics/gamepads without id='swatch-')
+    # Layer C: 2026 Flipkart Color / "Selected Color: Red" section links (electronics/gamepads without id='swatch-')
     if len(fk_colors) <= 1:
-        for lbl_el in soup.find_all(["span", "div", "p"], string=re.compile(r"^\s*Colou?r\s*:?\s*$", re.IGNORECASE)):
+        for lbl_el in soup.find_all(["span", "div", "p", "h2", "h3"], string=re.compile(r"^\s*(?:Selected\s+)?Colou?r\s*(?::.*)?$", re.IGNORECASE)):
+            lbl_txt = _clean_html_text(lbl_el.get_text(" ", strip=True))
+            m_lc = re.search(r"Colou?r\s*:\s*([A-Za-z][A-Za-z0-9 /&+-]{1,28})", lbl_txt, re.IGNORECASE)
+            if m_lc and not fk_color:
+                fk_color = m_lc.group(1).strip()[:35]
             container = lbl_el.parent
-            for _ in range(3):
+            for _ in range(5):
                 if not container:
                     break
                 cand_links = [
@@ -2086,17 +2193,20 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
                     for a in cand_links[:16]:
                         href = str(a["href"]).strip()
                         img_t = a.find("img")
+                        raw_a_txt = _clean_html_text(a.get_text(" ", strip=True))
+                        clean_a_txt = re.sub(r"out\s*of\s*stock|currently\s*unavailable|sold\s*out", "", raw_a_txt, flags=re.IGNORECASE).strip()
                         c_lbl = _clean_html_text(
-                            str(a.get("title") or a.get("aria-label") or a.get("data-tooltip") or (img_t.get("alt") if img_t else "") or a.get_text(" ", strip=True) or "")
+                            str(a.get("title") or a.get("aria-label") or a.get("data-tooltip") or (img_t.get("alt") if img_t else "") or clean_a_txt or "")
                         )
                         if not c_lbl:
-                            # Derive colour hint from URL slug tail if alt text missing
                             m_slug = re.search(r"/([a-z0-9-]+?)/p/itm", href, re.IGNORECASE)
                             if m_slug:
-                                c_lbl = m_slug.group(1).split("-")[-1].title()
+                                toks = [t for t in m_slug.group(1).split("-") if t]
+                                c_lbl = toks[-1].title() if toks else ""
                         if c_lbl and not _SIZE_TOKEN_RE.match(c_lbl):
-                            cls = " ".join(a.get("class") or []).lower()
-                            c_st: Optional[bool] = False if any(w in cls for w in ("disabled", "out", "oos", "unavail")) else None
+                            cls = (" ".join(a.get("class") or []) + " " + " ".join((a.parent.get("class") or []) if a.parent else [])).lower()
+                            oos_txt = "out of stock" in raw_a_txt.lower() or "out of stock" in (a.parent.get_text(" ", strip=True).lower() if a.parent else "")
+                            c_st: Optional[bool] = False if (oos_txt or any(w in cls for w in ("disabled", "out", "oos", "unavail"))) else None
                             _add_fk_col("", c_lbl[:35], href, c_st)
                     break
                 container = container.parent
@@ -2144,7 +2254,12 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
         return None
 
     if not fk_color:
-        fk_color = _extract_color_from_specs_or_title(soup, title)
+        _title_with_sub = f"{title} {locals().get('fk_subtitle', '')}".strip()
+        fk_color = _extract_color_from_specs_or_title(soup, _title_with_sub)
+    if fk_colors and fk_color:
+        for _fc in fk_colors:
+            if _fc.get("selected") and (_fc.get("color") in ("Current", "", pid)):
+                _fc["color"] = fk_color[:40]
 
     return _finalize_product(
         platform="flipkart",
@@ -2162,6 +2277,7 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
         source=source,
         credits_used=credits_used,
         credit_note=credit_note,
+        scraped_platform_fee=fk_plat_fee,
     )
 
 
@@ -2602,11 +2718,25 @@ async def fetch_any_product(
     scraperapi_keys: Optional[List[str]] = None,
     proxies: Optional[List[str]] = None,
     title_hint: str = "",
+    verify_coupons: bool = True,
+    prev_price: Optional[int] = None,
+    prev_coupons: Optional[List[Dict[str, Any]]] = None,
+    force_refresh: bool = False,
 ) -> Dict[str, Any]:
     """Routes any Ajio / Amazon / Flipkart / Myntra URL to its specialized live scraper."""
     platform = detect_platform(url)
     if not platform:
         raise ValueError("Unsupported store URL. Supported: Ajio, Amazon, Flipkart, Myntra.")
+
+    cache_key = f"{platform}:{url.strip().split('#')[0]}"
+    now_t = time.time()
+    if not force_refresh:
+        c_hit = _PRODUCT_CACHE.get(cache_key)
+        if c_hit and (now_t - c_hit[0]) < _PRODUCT_CACHE_TTL_SEC:
+            cached_copy = dict(c_hit[1])
+            cached_copy["credits_used"] = 0
+            cached_copy["credit_note"] = "⚡ Cache hit (0 cr)"
+            return cached_copy
 
     if platform == "ajio":
         target_ajio_url = url
@@ -2619,8 +2749,14 @@ async def fetch_any_product(
             )
             if expanded_ajio:
                 target_ajio_url = expanded_ajio
-        data = await fetch_ajio_product(target_ajio_url, scraperapi_keys=scraperapi_keys, proxies=proxies)
+        data = await fetch_ajio_product(
+            target_ajio_url,
+            scraperapi_keys=scraperapi_keys,
+            proxies=proxies,
+            verify_cart=verify_coupons,
+        )
         data["platform"] = "ajio"
+        _PRODUCT_CACHE[cache_key] = (time.time(), dict(data))
         return data
 
     # Expand short links (dl.flipkart.com/s/..., amzn.in, fkrt.it, myntr.it) via 4-stage resolver
@@ -2682,24 +2818,34 @@ async def fetch_any_product(
     elif platform == "myntra":
         parsed = parse_myntra_html(html_text, eff_url, source=source, credits_used=cr_used, credit_note=cr_note)
         if parsed and parsed.get("current_price", 0) > 0:
-            try:
-                _m_sid = str(parsed.get("sku") or "").replace("myn_", "")
-                _v_cpns, _v_cr, _v_key = await verify_myntra_cart_coupons(
-                    _m_sid,
-                    int(parsed["current_price"]),
-                    parsed.get("coupons") or [],
-                    proxies=proxies,
-                    scraperapi_keys=scraperapi_keys,
-                    has_service_on_pdp=("SERVICEONPDP" in (html_text or "").upper()),
-                )
-                parsed["coupons"] = _v_cpns
-                if _v_cr > 0:
-                    parsed["credits_used"] = int(parsed.get("credits_used") or 0) + _v_cr
-                    if _v_key and _v_key in _KEY_LAST_REMAINING:
-                        _KEY_LAST_REMAINING[_v_key] = max(0, _KEY_LAST_REMAINING[_v_key] - _v_cr)
-                        parsed["credit_note"] = f"Key {mask_api_key(_v_key)} · -{parsed['credits_used']} cr · Left: {_KEY_LAST_REMAINING[_v_key]:,}/5,000"
-            except Exception as _mc_exc:
-                logger.debug("Myntra coupon verify skipped: %s", _mc_exc)
+            _cur_p = int(parsed["current_price"])
+            _skip_m_verify = (
+                (not verify_coupons)
+                and (prev_price is not None)
+                and (_cur_p == int(prev_price))
+                and bool(prev_coupons)
+            )
+            if _skip_m_verify:
+                parsed["coupons"] = list(prev_coupons or [])
+            else:
+                try:
+                    _m_sid = str(parsed.get("sku") or "").replace("myn_", "")
+                    _v_cpns, _v_cr, _v_key = await verify_myntra_cart_coupons(
+                        _m_sid,
+                        _cur_p,
+                        parsed.get("coupons") or [],
+                        proxies=proxies,
+                        scraperapi_keys=scraperapi_keys,
+                        has_service_on_pdp=(verify_coupons and ("SERVICEONPDP" in (html_text or "").upper())),
+                    )
+                    parsed["coupons"] = _v_cpns
+                    if _v_cr > 0:
+                        parsed["credits_used"] = int(parsed.get("credits_used") or 0) + _v_cr
+                        if _v_key and _v_key in _KEY_LAST_REMAINING:
+                            _KEY_LAST_REMAINING[_v_key] = max(0, _KEY_LAST_REMAINING[_v_key] - _v_cr)
+                            parsed["credit_note"] = f"Key {mask_api_key(_v_key)} · -{parsed['credits_used']} cr · Left: {_KEY_LAST_REMAINING[_v_key]:,}/5,000"
+                except Exception as _mc_exc:
+                    logger.debug("Myntra coupon verify skipped: %s", _mc_exc)
     else:
         parsed = None
 
@@ -2707,6 +2853,7 @@ async def fetch_any_product(
         raise RuntimeError(
             f"{get_platform_meta(platform)['name']} page loaded ({source}, {len(html_text)}B) but price/title not found."
         )
+    _PRODUCT_CACHE[cache_key] = (time.time(), dict(parsed))
     return parsed
 
 
