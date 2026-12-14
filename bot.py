@@ -6951,6 +6951,15 @@ async def post_init(app: Application) -> None:
         hist_url=_build_history_url,
         wrap_url=_wrap_affiliate_url,
         loop=asyncio.get_running_loop(),
+        get_keys=_get_scraperapi_keys,
+        add_keys=_add_scraperapi_keys,
+        remove_key=_remove_scraperapi_key,
+        get_proxies=_get_proxies,
+        add_proxies=_add_proxies,
+        clear_proxies=_clear_proxies,
+        mask_key=mask_api_key,
+        key_rem=_KEY_LAST_REMAINING,
+        key_exp=_KEY_EXPIRY,
     )
     logger.info("Registered Telegram bot slash commands & Mini App bridge.")
     await _notify_new_deploy(app.bot)

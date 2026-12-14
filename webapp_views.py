@@ -511,6 +511,30 @@ def _parse_buyhatke_html(raw_html: str) -> Dict[str, object]:
         except Exception:
             pass
 
+    # 0b) Real BuyHatke SSR format: predictedData:{history:[{from:"Y-m-d H:M:S",to:"...",price:N},...]}
+    hist_m = re.search(r'predictedData"?\s*:\s*\{\s*"?history"?\s*:\s*\[(.*?)\]', raw_html, re.DOTALL)
+    if hist_m:
+        for m in re.finditer(
+            r'from"?\s*:\s*"([\d: -]{19})"\s*,\s*"?to"?\s*:\s*"([\d: -]{19})"\s*,\s*"?price"?\s*:\s*(\d+(?:\.\d+)?)',
+            hist_m.group(1),
+        ):
+            pr_val = _parse_price_int(float(m.group(3)))
+            if not pr_val:
+                continue
+            for d_str in (m.group(1), m.group(2)):
+                try:
+                    dt = datetime.strptime(d_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
+                    pts_map[int(dt.timestamp() * 1000)] = pr_val
+                except ValueError:
+                    continue
+        head_blk = raw_html[max(0, hist_m.start() - 1500):hist_m.start()]
+        for key_out, name in (("atl", "min"), ("ath", "maxall"), ("avg", "avg"), ("avg", "yearavg")):
+            found = re.findall(r'[,{]"?' + name + r'"?\s*:\s*(\d+(?:\.\d+)?)', head_blk)
+            if found:
+                pv = _parse_price_int(float(found[-1]))
+                if pv:
+                    stats[key_out] = pv
+
     # 1) Compact tilde-delimited price history strings inside HTML/scripts
     for tm in re.finditer(r'["\']((?:\d{4}-\d{2}-\d{2}~\d{2,7}~?){2,})["\']', raw_html):
         _parse_tilde_series(tm.group(1), pts_map)
@@ -882,7 +906,7 @@ def render_history_page(
         atl = bh_atl
     if bh_ath > 0 and bh_ath > ath:
         ath = bh_ath
-    if bh_avg > 0 and (len(rows) < 5 or avg <= 0):
+    if bh_avg > 0 and (has_bh or avg <= 0):
         avg = bh_avg
     raw_cur_fp = int(prod.final_payable or 0)
     fp = raw_cur_fp if (raw_cur_fp >= int(cur * 0.25)) else cur
@@ -1180,7 +1204,8 @@ function renderChart(days) {{
   if (minV === maxV) {{ minV = Math.max(0, minV - 100); maxV = maxV + 100; }}
   const pad = Math.max(10, Math.round((maxV - minV) * 0.1));
   minV = Math.max(0, minV - pad); maxV = maxV + pad;
-  const xAt = i => pts.length === 1 ? (PL + W - PR) / 2 : PL + (i / (pts.length - 1)) * (W - PL - PR);
+  const t0 = pts[0].t, span = pts[pts.length - 1].t - t0;
+  const xAt = i => span <= 0 ? (PL + W - PR) / 2 : PL + ((pts[i].t - t0) / span) * (W - PL - PR);
   const yAt = v => PT + (1 - (v - minV) / (maxV - minV)) * (H - PT - PB);
 
   const spPath = pts.map((p, i) => (i ? "L" : "M") + xAt(i).toFixed(1) + "," + yAt(p.sp).toFixed(1)).join(" ");
@@ -1224,7 +1249,9 @@ function renderChart(days) {{
   function scrubAt(clientX) {{
     const rect = svg.getBoundingClientRect();
     const rel = Math.max(0, Math.min(1, (clientX - rect.left - rect.width * (PL / W)) / (rect.width * ((W - PL - PR) / W))));
-    const idx = Math.round(rel * (pts.length - 1));
+    const want = t0 + rel * span;
+    let idx = 0;
+    for (let i = 1; i < pts.length; i++) if (Math.abs(pts[i].t - want) < Math.abs(pts[idx].t - want)) idx = i;
     const p = pts[idx];
     const sl = document.getElementById("scrubLine");
     const sd = document.getElementById("scrubDot");
