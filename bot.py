@@ -1977,14 +1977,19 @@ async def _run_exp_ajio_search(bot, chat_id: int, query: str, min_p: int, max_p:
             frames,
             asyncio.wait_for(
                 search_ajio_products(
-                    query=query,
-                    min_price=min_p,
-                    max_price=max_p,
-                    page_size=45,
-                    scraperapi_keys=keys,
-                    proxies=proxies,
-                    start_page=0,
-                    max_pages=3,
+                    **{
+                        k: v for k, v in dict(
+                            query=query,
+                            min_price=min_p,
+                            max_price=max_p,
+                            page_size=45,
+                            scraperapi_keys=keys,
+                            proxies=proxies,
+                            start_page=0,
+                            max_pages=3,
+                        ).items()
+                        if k in inspect.signature(search_ajio_products).parameters
+                    }
                 ),
                 timeout=45.0,
             ),
@@ -7081,14 +7086,19 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         t_m0 = time.monotonic()
                         res_m = await asyncio.wait_for(
                             search_ajio_products(
-                                query=str(cache_obj.get("query") or ""),
-                                min_price=int(cache_obj.get("min_p") or 0),
-                                max_price=int(cache_obj.get("max_p") or 0),
-                                page_size=45,
-                                scraperapi_keys=keys,
-                                proxies=proxies,
-                                start_page=nxt_pg,
-                                max_pages=2,
+                                **{
+                                    k: v for k, v in dict(
+                                        query=str(cache_obj.get("query") or ""),
+                                        min_price=int(cache_obj.get("min_p") or 0),
+                                        max_price=int(cache_obj.get("max_p") or 0),
+                                        page_size=45,
+                                        scraperapi_keys=keys,
+                                        proxies=proxies,
+                                        start_page=nxt_pg,
+                                        max_pages=2,
+                                    ).items()
+                                    if k in inspect.signature(search_ajio_products).parameters
+                                }
                             ),
                             timeout=35.0,
                         )

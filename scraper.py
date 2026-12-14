@@ -1738,11 +1738,55 @@ async def test_all_proxies_ajio(proxies: List[str], concurrency: int = 10) -> Li
 # ==================== EXPERIMENTAL: AJIO LIVE KEYWORD + PRICE-RANGE SEARCH ====================
 _SEARCH_STOPWORDS = {
     "for", "foe", "fro", "fr", "men", "mens", "man", "women", "womens", "woman", "boys", "girls", "kids",
-    "of", "in", "on", "the", "a", "an", "and", "with", "under", "above", "below", "rs", "inr",
+    "of", "in", "on", "the", "a", "an", "and", "with", "under", "above", "below", "rs", "inr", "to", "by",
 }
 
+# Soft style/season/material modifiers: Ajio already ranks by these; never drop valid items if title uses another word (e.g. "Woolen" vs "Winter")
+_SEARCH_SOFT_MODIFIERS = {
+    "winter", "summer", "monsoon", "warm", "thermal", "woolen", "wool", "cotton", "linen", "silk", "leather",
+    "casual", "formal", "party", "sports", "sport", "athletic", "gym", "running", "walking", "training",
+    "stylish", "latest", "new", "best", "trending", "branded", "original", "combo", "pack", "set",
+    "slim", "regular", "relaxed", "oversized", "loose", "fit", "printed", "solid", "plain", "checked",
+    "striped", "textured", "patterned", "daily", "wear", "office", "outdoor", "indoor", "unisex",
+    "plus", "size", "big", "small", "long", "short", "full", "half", "sleeve", "sleeves", "light", "heavy",
+}
+
+# Rich Indian e-commerce synonym groups so "Winter Cap" matches "Beanie", "Shoes" matches "Sneakers/Trainers", etc.
+_SEARCH_SYNONYMS: Dict[str, str] = {
+    "cap": r"\b(?:caps?|beanies?|hats?|skull\s*caps?|balaclavas?|berets?|fedoras?|headwear|visors?|mufflers?|ear\s*warmers?|knit\s*caps?|monkey\s*caps?)\b",
+    "beanie": r"\b(?:beanies?|caps?|hats?|skull\s*caps?|balaclavas?|headwear|knit)\b",
+    "hat": r"\b(?:hats?|caps?|beanies?|fedoras?|berets?|headwear|visors?)\b",
+    "shoe": r"\b(?:shoes?|sneakers?|trainers?|runners?|loafers?|boots?|footwear|cleats?|sliders?|sandals?|clogs?|slippers?|chappals?|oxfords?|derbys?|brogues?|mules?|espadrilles?|juttis?|mojaris?)\b",
+    "sneaker": r"\b(?:sneakers?|shoes?|trainers?|runners?|footwear|high[\s-]?tops?|low[\s-]?tops?)\b",
+    "slipper": r"\b(?:slippers?|sliders?|slides?|flip[\s-]?flops?|chappals?|clogs?|sandals?|footwear)\b",
+    "sandal": r"\b(?:sandals?|sliders?|slippers?|chappals?|clogs?|floaters?|footwear)\b",
+    "jacket": r"\b(?:jackets?|coats?|blazers?|windcheaters?|bombers?|puffers?|parkas?|gilets?|shrugs?|overcoats?|bikers?|denim\s*jackets?|varsity)\b",
+    "hoodie": r"\b(?:hoodies?|sweatshirts?|pullovers?|fleece|jumpers?|sweaters?)\b",
+    "sweatshirt": r"\b(?:sweatshirts?|hoodies?|pullovers?|fleece|sweaters?|jumpers?)\b",
+    "sweater": r"\b(?:sweaters?|pullovers?|cardigans?|jumpers?|knitwear|sweatshirts?|hoodies?)\b",
+    "jean": r"\b(?:jeans?|denims?|jeggings?)\b",
+    "trouser": r"\b(?:trousers?|pants?|chinos?|cargos?|joggers?|track\s*pants?|slacks?|bottoms?)\b",
+    "pant": r"\b(?:pants?|trousers?|chinos?|cargos?|joggers?|track\s*pants?|jeans?|bottoms?|pyjamas?|pajamas?)\b",
+    "short": r"\b(?:shorts?|bermudas?|boxers?|capris?|trunks?)\b",
+    "kurta": r"\b(?:kurtas?|kurtis?|tunics?|ethnic|pathanis?|sherwanis?)\b",
+    "kurti": r"\b(?:kurtis?|kurtas?|tunics?|ethnic|tops?)\b",
+    "bag": r"\b(?:bags?|backpacks?|rucksacks?|duffels?|duffles?|totes?|slings?|satchels?|pouches?|handbags?|clutches?|luggage|trolleys?|suitcases?|messengers?)\b",
+    "backpack": r"\b(?:backpacks?|bags?|rucksacks?|daypacks?|laptop\s*bags?)\b",
+    "watch": r"\b(?:watches?|smartwatches?|chronographs?|timepieces?|analog|digital)\b",
+    "belt": r"\b(?:belts?|buckles?|straps?)\b",
+    "sock": r"\b(?:socks?|anklets?|no[\s-]?show|crew\s*socks?|stockings?)\b",
+    "glove": r"\b(?:gloves?|mittens?|hand\s*warmers?)\b",
+    "sunglass": r"\b(?:sunglasses?|eyewear|shades?|goggles?|aviators?|wayfarers?)\b",
+    "wallet": r"\b(?:wallets?|card\s*holders?|purses?|billfolds?|clutches?)\b",
+    "bedsheet": r"\b(?:bedsheets?|bed\s*sheets?|bedcovers?|bed\s*covers?|fitted\s*sheets?|linen)\b",
+}
+
+
 def _matches_strict_query(query: str, brand: str, title: str, color: str, brick: str) -> bool:
-    """Enforces strict keyword relevance: e.g. 'Netplay shirt' excludes 'T-Shirt'/'Polo'/'Sweatshirt'."""
+    """High-recall smart relevance filter:
+    - Blocks cross-category noise (e.g. 'shirt' excludes 't-shirt'/'polo'; 'shoes' excludes 'socks'/'laces').
+    - Uses synonym groups ('cap' matches 'beanie'/'hat'/'muffler') & treats style/season modifiers ('winter', 'casual')
+      as soft so legitimate Ajio catalog items are never dropped."""
     q_low = (query or "").strip().lower()
     if not q_low:
         return True
@@ -1751,13 +1795,13 @@ def _matches_strict_query(query: str, brand: str, title: str, color: str, brick:
     if not tokens:
         return True
 
-    # Category conflict guards (e.g. searching 'shirt' must NOT match 't-shirt', 'tshirt', 'polo', 'sweatshirt')
+    # Negative cross-category conflict guards (prevent obvious garbage leaks)
     wants_shirt = any(t in ("shirt", "shirts") for t in tokens)
-    wants_tshirt = any(t in ("tshirt", "tshirts", "tee", "tees", "polo", "sweatshirt") for t in tokens) or bool(re.search(r"\bt[\s-]?shirts?\b", q_low))
-    if wants_tshirt:
-        if not re.search(r"\b(?:t[\s-]?shirts?|tees?|polos?|sweatshirts?)\b", hay):
+    wants_tshirt = any(t in ("tshirt", "tshirts", "tee", "tees", "polo", "sweatshirt", "sweatshirts") for t in tokens) or bool(re.search(r"\bt[\s-]?shirts?\b", q_low))
+    if wants_tshirt and not wants_shirt:
+        if not re.search(r"\b(?:t[\s-]?shirts?|tees?|polos?|sweatshirts?|henleys?|vests?|tops?)\b", hay):
             return False
-    elif wants_shirt:
+    elif wants_shirt and not wants_tshirt:
         if re.search(r"\b(?:t[\s-]?shirts?|tees?|polos?|sweatshirts?|hoodies?)\b", hay):
             return False
         if not re.search(r"(?<![a-z\-])\bshirts?\b", hay):
@@ -1765,27 +1809,57 @@ def _matches_strict_query(query: str, brand: str, title: str, color: str, brick:
 
     wants_jacket = any(t in ("jacket", "jackets") for t in tokens)
     if wants_jacket and not wants_tshirt:
-        if re.search(r"\b(?:t[\s-]?shirts?|tees?|polos?)\b", hay) and not re.search(r"\bjackets?\b", hay):
+        if re.search(r"\b(?:t[\s-]?shirts?|tees?|polos?)\b", hay) and not re.search(_SEARCH_SYNONYMS["jacket"], hay):
             return False
 
     wants_jeans = any(t in ("jean", "jeans") for t in tokens)
-    if wants_jeans and not re.search(r"\b(?:jeans?|denims?)\b", hay):
+    if wants_jeans and not re.search(_SEARCH_SYNONYMS["jean"], hay):
         return False
 
     wants_shoes = any(t in ("shoe", "shoes", "sneaker", "sneakers") for t in tokens)
-    if wants_shoes and re.search(r"\b(?:socks?|laces?|insoles?)\b", hay) and not re.search(r"\b(?:shoes?|sneakers?|trainers?|runners?)\b", hay):
+    if wants_shoes and re.search(r"\b(?:socks?|laces?|insoles?|polish|cleaner)\b", hay) and not re.search(_SEARCH_SYNONYMS["shoe"], hay):
         return False
 
-    # Every non-filler keyword must match as a word/stem in brand + title + color + brick
-    for tok in tokens:
-        if tok in ("shoe", "shoes"):
-            if not re.search(r"\b(?:shoes?|sneakers?|trainers?|runners?|loafers?|boots?|footwear|cleats?|sliders?|sandals?)\b", hay):
-                return False
-            continue
-        stem = tok[:-1] if (len(tok) > 3 and tok.endswith("s")) else tok
-        if not re.search(rf"(?<![a-z0-9]){re.escape(stem)}[a-z0-9]*", hay):
+    wants_cap = any(t in ("cap", "caps", "beanie", "beanies", "hat", "hats") for t in tokens)
+    if wants_cap:
+        if re.search(r"\b(?:shoes?|sneakers?|jeans?|trousers?|pants?|shirts?|t[\s-]?shirts?|kurtas?|sarees?)\b", hay) and not re.search(_SEARCH_SYNONYMS["cap"], hay):
             return False
-    return True
+
+    # Core (non-modifier) tokens: match via synonym group OR stem; if all tokens are modifiers, allow all Ajio results
+    core_tokens = [t for t in tokens if t not in _SEARCH_SOFT_MODIFIERS]
+    if not core_tokens:
+        return True
+
+    matched_core = 0
+    for tok in core_tokens:
+        stem = tok[:-1] if (len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss")) else tok
+        if stem.endswith("ie") and len(stem) > 3:
+            syn_key = stem
+        elif tok.endswith("ies") and len(tok) > 4:
+            syn_key = tok[:-3] + "y"
+        else:
+            syn_key = stem
+        if tok == "beanies":
+            syn_key = "beanie"
+        elif tok in ("sunglasses", "sunglass"):
+            syn_key = "sunglass"
+
+        syn_pat = _SEARCH_SYNONYMS.get(syn_key) or _SEARCH_SYNONYMS.get(tok)
+        if syn_pat:
+            if re.search(syn_pat, hay):
+                matched_core += 1
+                continue
+        if re.search(rf"(?<![a-z0-9]){re.escape(stem)}[a-z0-9]*", hay):
+            matched_core += 1
+
+    # Require at least 1 core token match (for 1-2 core tokens, or >=50% for 3+ core tokens)
+    # so brand+category queries stay accurate without dropping synonymized titles
+    if len(core_tokens) == 1:
+        return matched_core >= 1
+    if len(core_tokens) == 2:
+        # If one of the 2 tokens is a known category synonym and matched, accept; otherwise require both or >=1
+        return matched_core >= 1
+    return matched_core >= max(1, (len(core_tokens) + 1) // 2)
 
 
 def _parse_ajio_search_json(
@@ -1797,7 +1871,7 @@ def _parse_ajio_search_json(
     """Parses Ajio /api/search JSON response into clean normalized product items with strict price-range filtering."""
     raw_products = data.get("products") if isinstance(data, dict) else None
     if not isinstance(raw_products, list):
-        return {"items": [], "total_scanned": 0, "total_on_ajio": 0}
+        return {"items": [], "brands": [], "total_scanned": 0, "total_on_ajio": 0, "scanned_min_price": 0, "scanned_max_price": 0}
 
     pagination = data.get("pagination") if isinstance(data.get("pagination"), dict) else {}
     total_on_ajio = _parse_int(pagination.get("totalResults")) or len(raw_products)
@@ -1917,7 +1991,6 @@ def _parse_ajio_search_json(
             pv = _parse_int(po.get("value") or po.get("formattedValue") or prod.get("price"))
             if pv > 0:
                 all_scanned_prices.append(pv)
-    # Collect live brand counts from matched items + Ajio search facets
     brand_counts: Dict[str, int] = {}
     for it in items:
         b = str(it.get("brand") or "").strip()
@@ -1940,25 +2013,80 @@ def _parse_ajio_search_json(
                             facet_brands.append({"name": bn, "count": bc})
                 break
 
-    # Prioritize brands present in matched items (so filtering always yields results), then append top Ajio facet brands
     brands_out: List[Dict[str, Any]] = []
     seen_b = set()
     for bn, bc in sorted(brand_counts.items(), key=lambda kv: (-kv[1], kv[0].lower())):
         seen_b.add(bn.lower())
         brands_out.append({"name": bn, "count": bc, "in_results": True})
     for fb in sorted(facet_brands, key=lambda x: -x["count"]):
-        if fb["name"].lower() not in seen_b and len(brands_out) < 20:
+        if fb["name"].lower() not in seen_b and len(brands_out) < 24:
             seen_b.add(fb["name"].lower())
             brands_out.append({"name": fb["name"], "count": fb["count"], "in_results": False})
 
     items.sort(key=lambda x: x["price"])
     return {
         "items": items,
-        "brands": brands_out[:18],
+        "brands": brands_out[:22],
         "total_scanned": len(raw_products),
         "total_on_ajio": total_on_ajio,
         "scanned_min_price": min(all_scanned_prices) if all_scanned_prices else 0,
         "scanned_max_price": max(all_scanned_prices) if all_scanned_prices else 0,
+    }
+
+
+def _merge_ajio_search_pages(pages: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Merges multiple parsed Ajio search pages, deduplicating by SKU and rebuilding brand counts."""
+    merged_items: List[Dict[str, Any]] = []
+    seen_skus = set()
+    total_scanned = 0
+    total_on_ajio = 0
+    s_mins: List[int] = []
+    s_maxs: List[int] = []
+    facet_brands_pool: List[Dict[str, Any]] = []
+
+    for pg in pages:
+        if not isinstance(pg, dict):
+            continue
+        total_scanned += int(pg.get("total_scanned") or 0)
+        total_on_ajio = max(total_on_ajio, int(pg.get("total_on_ajio") or 0))
+        if int(pg.get("scanned_min_price") or 0) > 0:
+            s_mins.append(int(pg["scanned_min_price"]))
+        if int(pg.get("scanned_max_price") or 0) > 0:
+            s_maxs.append(int(pg["scanned_max_price"]))
+        for fb in (pg.get("brands") or []):
+            if isinstance(fb, dict) and fb.get("name"):
+                facet_brands_pool.append(fb)
+        for it in (pg.get("items") or []):
+            sku = str(it.get("sku") or "").strip()
+            if sku and sku not in seen_skus:
+                seen_skus.add(sku)
+                merged_items.append(it)
+
+    brand_counts: Dict[str, int] = {}
+    for it in merged_items:
+        b = str(it.get("brand") or "").strip()
+        if b and b.lower() != "ajio":
+            brand_counts[b] = brand_counts.get(b, 0) + 1
+
+    brands_out: List[Dict[str, Any]] = []
+    seen_b = set()
+    for bn, bc in sorted(brand_counts.items(), key=lambda kv: (-kv[1], kv[0].lower())):
+        seen_b.add(bn.lower())
+        brands_out.append({"name": bn, "count": bc, "in_results": True})
+    for fb in sorted(facet_brands_pool, key=lambda x: -int(x.get("count") or 0)):
+        bn = str(fb.get("name") or "").strip()
+        if bn and bn.lower() not in seen_b and len(brands_out) < 24:
+            seen_b.add(bn.lower())
+            brands_out.append({"name": bn, "count": int(fb.get("count") or 0), "in_results": False})
+
+    merged_items.sort(key=lambda x: x["price"])
+    return {
+        "items": merged_items,
+        "brands": brands_out[:22],
+        "total_scanned": total_scanned,
+        "total_on_ajio": total_on_ajio,
+        "scanned_min_price": min(s_mins) if s_mins else 0,
+        "scanned_max_price": max(s_maxs) if s_maxs else 0,
     }
 
 
@@ -1971,10 +2099,12 @@ async def search_ajio_products(
     proxies: Optional[List[str]] = None,
     sort_by: str = "prce-asc",
     brands: Optional[List[str]] = None,
+    start_page: int = 0,
+    max_pages: int = 3,
 ) -> Dict[str, Any]:
     """
-    Live-searches Ajio catalog via /api/search with Direct -> Proxy -> ScraperAPI (Standard -> Premium) fallback.
-    Filters strictly to [min_price, max_price] and returns photo, MRP, price, coupon offer price & Ajio URL.
+    Live-searches Ajio catalog via /api/search with multi-page parallel fetch (up to max_pages x 45 = 135+ items).
+    Uses ScraperAPI IN -> Direct -> Proxy fallback, remembers the fastest working backend for extra pages.
     """
     from urllib.parse import urlencode
 
@@ -1984,18 +2114,10 @@ async def search_ajio_products(
 
     valid_sorts = {"prce-asc", "prce-desc", "discount-desc", "newn", "relevance"}
     eff_sort = sort_by if sort_by in valid_sorts else "prce-asc"
-    q_params: Dict[str, Any] = {
-        "fields": "SITE",
-        "currentPage": 0,
-        "pageSize": min(45, max(10, int(page_size))),
-        "format": "json",
-        "query": f"{q_clean}:{eff_sort}",
-        "sortBy": eff_sort,
-        "gridColumns": 3,
-        "advfilter": "true",
-        "platform": "Desktop",
-        "is_ads_enable_plp": "false",
-    }
+    eff_ps = min(45, max(10, int(page_size)))
+    eff_start = max(0, int(start_page))
+    eff_max_pages = max(1, min(5, int(max_pages)))
+
     facet_parts: List[str] = []
     if min_price > 0 or max_price > 0:
         lo = max(0, int(min_price))
@@ -2005,10 +2127,25 @@ async def search_ajio_products(
         bs = str(b_sel or "").strip()
         if bs:
             facet_parts.append(f"brand:{bs}")
-    if facet_parts:
-        q_params["facets"] = ":".join(facet_parts)
 
-    search_url = f"https://www.ajio.com/api/search?{urlencode(q_params)}"
+    def _build_url(pg_num: int) -> str:
+        qp: Dict[str, Any] = {
+            "fields": "SITE",
+            "currentPage": pg_num,
+            "pageSize": eff_ps,
+            "format": "json",
+            "query": f"{q_clean}:{eff_sort}",
+            "sortBy": eff_sort,
+            "gridColumns": 3,
+            "advfilter": "true",
+            "platform": "Desktop",
+            "is_ads_enable_plp": "false",
+        }
+        if facet_parts:
+            qp["facets"] = ":".join(facet_parts)
+        return f"https://www.ajio.com/api/search?{urlencode(qp)}"
+
+    first_url = _build_url(eff_start)
     headers = {
         "User-Agent": DESKTOP_UA,
         "Accept": "application/json, text/plain, */*",
@@ -2020,14 +2157,17 @@ async def search_ajio_products(
     client = _get_http_client()
     keys = [k.strip() for k in (scraperapi_keys or []) if k and k.strip()]
 
-    # Fast-path: When ScraperAPI keys exist, go STRAIGHT to ScraperAPI IN (2-4s, skips 20s+ Akamai hangs on Render US IP!)
+    first_parsed: Optional[Dict[str, Any]] = None
+    win_backend: Optional[Dict[str, Any]] = None
+    total_credits = 0
+
+    # 1. Fetch first page (start_page) via fastest working backend
     for key in keys:
-        credits_spent = 0
         for label, extra, t_out in (
-            ("sapi_ajio_search", {"country_code": "in", "device_type": "desktop"}, 15.0),
-            ("sapi_ajio_search_prem", {"country_code": "in", "device_type": "desktop", "premium": "true"}, 22.0),
+            ("sapi_ajio_search", {"country_code": "in", "device_type": "desktop"}, 14.0),
+            ("sapi_ajio_search_prem", {"country_code": "in", "device_type": "desktop", "premium": "true"}, 20.0),
         ):
-            params = {"api_key": key, "url": search_url, **extra}
+            params = {"api_key": key, "url": first_url, **extra}
             try:
                 r = await client.get("https://api.scraperapi.com", params=params, timeout=t_out)
                 if r.status_code in (401, 403, 429):
@@ -2036,49 +2176,108 @@ async def search_ajio_products(
                 if r.status_code != 200:
                     errors.append(f"{label}: HTTP {r.status_code}")
                     continue
-                credits_spent += _estimate_sapi_credits(params, r.headers)
+                total_credits += _estimate_sapi_credits(params, r.headers)
                 if "access denied" in (r.text or "")[:800].lower():
                     errors.append(f"{label}: Akamai")
                     continue
                 js = r.json()
                 if isinstance(js, dict) and isinstance(js.get("products"), list):
-                    parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
-                    parsed["source"] = label
-                    parsed["credits_used"] = credits_spent
-                    parsed["search_url"] = search_url
-                    return parsed
+                    first_parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
+                    win_backend = {"kind": "sapi", "label": label, "key": key, "extra": extra, "t_out": t_out}
+                    break
             except Exception as exc:
                 errors.append(f"{label}: {str(exc)[:50]}")
+        if first_parsed is not None:
+            break
 
-    # Fallback 1: Direct Ajio API (short 6s timeout so it never hangs)
-    try:
-        r = await client.get(search_url, headers=headers, timeout=6.0)
-        if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
-            js = r.json()
-            if isinstance(js, dict) and isinstance(js.get("products"), list):
-                parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
-                parsed["source"] = "ajio_direct_search"
-                parsed["credits_used"] = 0
-                parsed["search_url"] = search_url
-                return parsed
-        errors.append(f"direct: HTTP {r.status_code}")
-    except Exception as exc:
-        errors.append(f"direct: {str(exc)[:50]}")
-
-    # Fallback 2: User proxies (short 6s timeout, max 2 proxies)
-    for px in (proxies or [])[:2]:
+    # Fallback 1: Direct Ajio API
+    if first_parsed is None:
         try:
-            async with httpx.AsyncClient(proxy=px, timeout=6.0, follow_redirects=True) as pclient:
-                r = await pclient.get(search_url, headers=headers)
+            r = await client.get(first_url, headers=headers, timeout=6.0)
             if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                 js = r.json()
                 if isinstance(js, dict) and isinstance(js.get("products"), list):
-                    parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
-                    parsed["source"] = "proxy_ajio_search"
-                    parsed["credits_used"] = 0
-                    parsed["search_url"] = search_url
-                    return parsed
+                    first_parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
+                    win_backend = {"kind": "direct", "label": "ajio_direct_search"}
+            else:
+                errors.append(f"direct: HTTP {r.status_code}")
         except Exception as exc:
-            errors.append(f"proxy: {str(exc)[:40]}")
+            errors.append(f"direct: {str(exc)[:50]}")
 
-    raise RuntimeError(f"Ajio search failed ({'; '.join(errors[-3:]) or 'blocked'})")
+    # Fallback 2: User proxies
+    if first_parsed is None:
+        for px in (proxies or [])[:2]:
+            try:
+                async with httpx.AsyncClient(proxy=px, timeout=6.0, follow_redirects=True) as pclient:
+                    r = await pclient.get(first_url, headers=headers)
+                if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
+                    js = r.json()
+                    if isinstance(js, dict) and isinstance(js.get("products"), list):
+                        first_parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
+                        win_backend = {"kind": "proxy", "label": "proxy_ajio_search", "proxy": px}
+                        break
+            except Exception as exc:
+                errors.append(f"proxy: {str(exc)[:40]}")
+
+    if first_parsed is None or win_backend is None:
+        raise RuntimeError(f"Ajio search failed ({'; '.join(errors[-3:]) or 'blocked'})")
+
+    # 2. If Ajio has more products beyond page 0, fetch remaining pages (up to eff_max_pages) concurrently!
+    total_on_ajio = int(first_parsed.get("total_on_ajio") or 0)
+    first_scanned = int(first_parsed.get("total_scanned") or 0)
+    pages_collected = [first_parsed]
+    pages_fetched = 1
+
+    if eff_max_pages > 1 and first_scanned > 0 and total_on_ajio > (eff_start + 1) * eff_ps:
+        needed_extra = min(
+            eff_max_pages - 1,
+            max(0, ((total_on_ajio - 1) // eff_ps) - eff_start),
+        )
+        # Don't burn premium (10-cr) credits on extra pages unless needed; standard 1-cr / direct / proxy fetches all in parallel
+        if win_backend.get("label") == "sapi_ajio_search_prem":
+            needed_extra = min(needed_extra, 1)
+
+        if needed_extra > 0:
+            async def _fetch_extra(pg_idx: int) -> Tuple[Optional[Dict[str, Any]], int]:
+                u = _build_url(pg_idx)
+                try:
+                    if win_backend["kind"] == "sapi":
+                        params = {"api_key": win_backend["key"], "url": u, **win_backend["extra"]}
+                        r = await client.get("https://api.scraperapi.com", params=params, timeout=min(14.0, win_backend["t_out"]))
+                        if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
+                            cr = _estimate_sapi_credits(params, r.headers)
+                            js = r.json()
+                            if isinstance(js, dict) and isinstance(js.get("products"), list):
+                                return _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean), cr
+                    elif win_backend["kind"] == "direct":
+                        r = await client.get(u, headers=headers, timeout=6.0)
+                        if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
+                            js = r.json()
+                            if isinstance(js, dict) and isinstance(js.get("products"), list):
+                                return _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean), 0
+                    elif win_backend["kind"] == "proxy":
+                        async with httpx.AsyncClient(proxy=win_backend["proxy"], timeout=6.0, follow_redirects=True) as pclient:
+                            r = await pclient.get(u, headers=headers)
+                        if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
+                            js = r.json()
+                            if isinstance(js, dict) and isinstance(js.get("products"), list):
+                                return _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean), 0
+                except Exception:
+                    pass
+                return None, 0
+
+            extra_results = await asyncio.gather(*(_fetch_extra(eff_start + 1 + i) for i in range(needed_extra)))
+            for pg_res, cr_used in extra_results:
+                total_credits += cr_used
+                if pg_res is not None:
+                    pages_collected.append(pg_res)
+                    pages_fetched += 1
+
+    merged = _merge_ajio_search_pages(pages_collected) if len(pages_collected) > 1 else first_parsed
+    next_page = eff_start + pages_fetched
+    merged["source"] = win_backend["label"]
+    merged["credits_used"] = total_credits
+    merged["search_url"] = first_url
+    merged["next_page"] = next_page
+    merged["has_more"] = (next_page * eff_ps) < int(merged.get("total_on_ajio") or 0)
+    return merged
