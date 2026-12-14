@@ -885,7 +885,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             self._api("GET", path[5:], {})
             return
-        if path not in ("/history", "/dashboard"):
+        if path not in ("/history", "/history_data", "/dashboard"):
             self._send_bytes(404, b"Not Found", "text/plain; charset=utf-8")
             return
 
@@ -896,7 +896,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
         sec_headers = {
             "Content-Security-Policy": (
                 "default-src 'none'; script-src 'unsafe-inline' https://telegram.org; "
-                "style-src 'unsafe-inline'; img-src https: data:; connect-src 'none'; "
+                "style-src 'unsafe-inline'; img-src https: data:; connect-src 'self'; "
                 "frame-ancestors https://web.telegram.org https://*.telegram.org;"
             ),
             "Referrer-Policy": "no-referrer",
@@ -1373,18 +1373,7 @@ def main_menu_keyboard(chat_id: int = 0, pending_count: int = 0) -> InlineKeyboa
              styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
             [styled_btn("❓ Help", callback_data="menu:help", style="primary")],
         ]
-    app_url = _build_app_url()
-    if app_url and chat_id > 0 and _is_admin(chat_id):
-        db = SessionLocal()
-        try:
-            wv_on = webapp_app.is_webview_on(db, chat_id)
-        finally:
-            db.close()
-        if wv_on:
-            rows.insert(0, [styled_btn("📱 Open DMRX App", web_app_url=app_url, style="success")])
-            rows.append([styled_btn("🔘 Web View: ON", callback_data="wv:0", style="success")])
-        else:
-            rows.append([styled_btn("⚪ Web View: OFF", callback_data="wv:1", style="primary")])
+
     return InlineKeyboardMarkup(rows)
 
 
@@ -2317,11 +2306,49 @@ def settings_menu_keyboard(qh_on: bool = False, aff_on: bool = False, loot_on: b
             [styled_btn("⏱️ Check Speed", callback_data="menu:speed", style="primary"),
              styled_btn("🎨 Store Logos", callback_data="cfg:logos", style="primary")],
             [styled_btn("🌙 Quiet 1–7 AM: ON" if qh_on else "☀️ Quiet 1–7 AM: OFF", callback_data="cfg:quiet_toggle", style="success" if qh_on else "primary")],
-            [styled_btn("💰 Affiliate: ON" if aff_on else "💰 Affiliate Links", callback_data="cfg:aff_toggle", style="success" if aff_on else "primary"),
-             styled_btn("📢 Loot Ch: ON" if loot_on else "📢 Loot Channel", callback_data="cfg:loot_toggle", style="success" if loot_on else "primary")],
+            [styled_btn("💰 Affiliate Links: ON" if aff_on else "💰 Affiliate Links · Setup", callback_data="cfg:aff_menu", style="success" if aff_on else "primary")],
             [styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ]
     )
+
+
+def _render_affiliate_menu_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
+    aff_on = get_setting_str(db, "aff_enabled", "0") == "1"
+    amz = get_setting_str(db, "aff_amazon_tag", "").strip()
+    fk = get_setting_str(db, "aff_flipkart_id", "").strip()
+    tpl = get_setting_str(db, "aff_custom_tpl", "").strip()
+    st_lbl = "🟢 ON" if aff_on else "⚪ OFF"
+    tpl_disp = (tpl[:38] + "…") if len(tpl) > 38 else (tpl or "Not set")
+    rich_h = (
+        f"<p><b>💰 AFFILIATE LINKS · SETUP</b></p>"
+        f"<table>"
+        f"<tr><th><b>Setting</b></th><th><b>Value</b></th></tr>"
+        f"<tr><td>Status</td><td><b>{st_lbl}</b></td></tr>"
+        f"<tr><td>Amazon Tag</td><td><b>{html.escape(amz or 'Not set')}</b></td></tr>"
+        f"<tr><td>Flipkart AffID</td><td><b>{html.escape(fk or 'Not set')}</b></td></tr>"
+        f"<tr><td>Ajio/Myntra URL</td><td><b>{html.escape(tpl_disp)}</b></td></tr>"
+        f"</table>"
+        f"<p><b>Buy buttons pe automatically aapka affiliate tag lag jayega.</b></p>"
+    )
+    fb_h = (
+        f"<b>💰 AFFILIATE LINKS · SETUP</b>\n\n"
+        f"<blockquote>"
+        f"<b>Status:</b> {st_lbl}\n"
+        f"<b>Amazon Tag:</b> <code>{html.escape(amz or 'Not set')}</code>\n"
+        f"<b>Flipkart AffID:</b> <code>{html.escape(fk or 'Not set')}</code>\n"
+        f"<b>Ajio/Myntra Template:</b> <code>{html.escape(tpl_disp)}</code>"
+        f"</blockquote>\n"
+        f"<b>Buy buttons pe automatically aapka affiliate tag lag jayega.</b>"
+    )
+    kb = InlineKeyboardMarkup([
+        [styled_btn("🟢 Affiliate: ON (Tap to Disable)" if aff_on else "⚪ Affiliate: OFF (Tap to Enable)", callback_data="cfg:aff_toggle", style="success" if aff_on else "primary")],
+        [styled_btn("🛒 Set Amazon Tag", callback_data="cfg:aff_set_amz", style="primary"),
+         styled_btn("🛍️ Set Flipkart ID", callback_data="cfg:aff_set_fk", style="primary")],
+        [styled_btn("🔗 Set Ajio / Myntra Template", callback_data="cfg:aff_set_tpl", style="primary")],
+        [styled_btn("🗑️ Clear All IDs", callback_data="cfg:aff_clear", style="danger"),
+         styled_btn("← Back", callback_data="menu:settings", style="primary")],
+    ])
+    return rich_h, fb_h, kb
 
 
 def _get_webview_url(db) -> str:
@@ -4841,6 +4868,42 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _send_rich_html(context.bot, chat_id, hdr_r + rich_h, hdr_f + fb_h, reply_markup=kb)
             return
 
+        if mode in ("aff_set_amz", "aff_set_fk", "aff_set_tpl"):
+            if not _is_admin(chat_id):
+                return
+            val = text.strip()
+            db_a = SessionLocal()
+            try:
+                if mode == "aff_set_amz":
+                    if not re.match(r"^[A-Za-z0-9._-]{2,64}$", val):
+                        PENDING_INPUT[chat_id] = state_obj
+                        await update.message.reply_text("<b>❌ Valid Amazon tag bhejo (e.g. <code>dmrx-21</code>).</b>", parse_mode=ParseMode.HTML)
+                        return
+                    set_setting(db_a, "aff_amazon_tag", val)
+                    set_setting(db_a, "aff_enabled", "1")
+                elif mode == "aff_set_fk":
+                    if not re.match(r"^[A-Za-z0-9._-]{2,64}$", val):
+                        PENDING_INPUT[chat_id] = state_obj
+                        await update.message.reply_text("<b>❌ Valid Flipkart Affiliate ID bhejo.</b>", parse_mode=ParseMode.HTML)
+                        return
+                    set_setting(db_a, "aff_flipkart_id", val)
+                    set_setting(db_a, "aff_enabled", "1")
+                else:
+                    if not val.startswith("https://") or ("{url}" not in val and "{raw_url}" not in val):
+                        PENDING_INPUT[chat_id] = state_obj
+                        await update.message.reply_text(
+                            "<b>❌ Template <code>https://</code> se start hona chahiye aur usme <code>{url}</code> hona chahiye.</b>",
+                            parse_mode=ParseMode.HTML,
+                        )
+                        return
+                    set_setting(db_a, "aff_custom_tpl", val)
+                    set_setting(db_a, "aff_enabled", "1")
+                rich_h, fb_h, kb = _render_affiliate_menu_bundle(db_a)
+            finally:
+                db_a.close()
+            await _send_rich(context.bot, chat_id, "<p><b>✅ Saved &amp; Affiliate Links Enabled!</b></p>" + rich_h, "<b>✅ Saved &amp; Affiliate Links Enabled!</b>\n\n" + fb_h, reply_markup=kb)
+            return
+
         if mode == "wv_set_link":
             if not _is_admin(chat_id):
                 return
@@ -5616,15 +5679,38 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 add_activity_log(db, event_type="SETTINGS", status="INFO", details=f"IST Quiet Hours (1–7 AM) {'ENABLED' if new_val == '1' else 'DISABLED'}", credits_used=0)
                 rich_h, fb_h, kb = settings_menu_rich_bundle()
                 await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
+            elif sub == "aff_menu":
+                rich_h, fb_h, kb = _render_affiliate_menu_bundle(db)
+                await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
             elif sub == "aff_toggle":
                 new_val = "0" if get_setting_str(db, "aff_enabled", "0") == "1" else "1"
                 set_setting(db, "aff_enabled", new_val)
-                rich_h, fb_h, kb = settings_menu_rich_bundle()
+                rich_h, fb_h, kb = _render_affiliate_menu_bundle(db)
                 await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
-            elif sub == "loot_toggle":
-                new_val = "0" if get_setting_str(db, "loot_enabled", "0") == "1" else "1"
-                set_setting(db, "loot_enabled", new_val)
-                rich_h, fb_h, kb = settings_menu_rich_bundle()
+            elif sub == "aff_set_amz":
+                PENDING_INPUT[chat_id] = {"mode": "aff_set_amz"}
+                await q.message.reply_text(
+                    "<b>🛒 Send your Amazon Associates Tag</b>\nExample: <code>dmrx-21</code>\n<i>(Send /cancel to abort)</i>",
+                    parse_mode=ParseMode.HTML,
+                )
+            elif sub == "aff_set_fk":
+                PENDING_INPUT[chat_id] = {"mode": "aff_set_fk"}
+                await q.message.reply_text(
+                    "<b>🛍️ Send your Flipkart Affiliate ID</b>\nExample: <code>dmrxaffid</code>\n<i>(Send /cancel to abort)</i>",
+                    parse_mode=ParseMode.HTML,
+                )
+            elif sub == "aff_set_tpl":
+                PENDING_INPUT[chat_id] = {"mode": "aff_set_tpl"}
+                await q.message.reply_text(
+                    "<b>🔗 Send your Ajio / Myntra Redirect Template</b>\nMust start with <code>https://</code> and include <code>{url}</code>.\nExample:\n<code>https://linksredirect.com/?pub_id=12345&amp;url={url}</code>\n<i>(Send /cancel to abort)</i>",
+                    parse_mode=ParseMode.HTML,
+                )
+            elif sub == "aff_clear":
+                set_setting(db, "aff_amazon_tag", "")
+                set_setting(db, "aff_flipkart_id", "")
+                set_setting(db, "aff_custom_tpl", "")
+                set_setting(db, "aff_enabled", "0")
+                rich_h, fb_h, kb = _render_affiliate_menu_bundle(db)
                 await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
 
         elif action == "menu":

@@ -868,78 +868,60 @@ def _downsample_snapshots(points: List[dict], max_points: int = 120) -> List[dic
 
 _BASE_CSS = """
 :root {
-  --bg: #faf9f5;
-  --card: #ffffff;
-  --card2: #f0eee8;
-  --border: #dedbd2;
-  --text: #141413;
-  --muted: #4a4842;
-  --green: #15803d;
-  --cyan: #0369a1;
-  --amber: #b45309;
-  --red: #b91c1c;
-  --purple: #6d28d9;
-}
-html.dark {
-  --bg: #0e0e0d;
-  --card: #171715;
-  --card2: #22211e;
-  --border: #2e2d28;
-  --text: #f6f5f0;
-  --muted: #bab7ad;
-  --green: #34d399;
+  --bg: #0b0f17;
+  --card: #111827;
+  --card2: #161f30;
+  --border: #1e293b;
+  --text: #f8fafc;
+  --muted: #94a3b8;
+  --green: #22c55e;
   --cyan: #38bdf8;
-  --amber: #fbbf24;
-  --red: #f87171;
-  --purple: #c084fc;
+  --amber: #f59e0b;
+  --red: #ef4444;
+  --purple: #a855f7;
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body {
   margin: 0; padding: 0;
   background: var(--bg); color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-  font-size: 14.5px; font-weight: 600; line-height: 1.45;
+  font-size: 14px; font-weight: 500; line-height: 1.45;
   overflow-x: hidden;
-  transition: background 0.16s ease, color 0.16s ease;
+  -webkit-font-smoothing: antialiased;
 }
 .num { font-variant-numeric: tabular-nums; }
 .wrap { max-width: 640px; margin: 0 auto; padding: 12px 12px 92px; }
 .card {
   background: var(--card);
-  border: 1.5px solid var(--border);
-  border-radius: 10px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
   padding: 14px;
   margin-bottom: 12px;
 }
 .badge {
   display: inline-flex; align-items: center; gap: 4px;
-  font-size: 11px; font-weight: 800; letter-spacing: 0.02em;
-  padding: 3px 8px; border-radius: 6px;
+  font-size: 11px; font-weight: 700; letter-spacing: 0.02em;
+  padding: 3px 9px; border-radius: 999px;
   text-transform: uppercase;
 }
-.pill-green { background: rgba(21,128,61,0.14); color: var(--green); border: 1px solid var(--green); }
-.pill-amber { background: rgba(180,83,9,0.14); color: var(--amber); border: 1px solid var(--amber); }
-.pill-cyan  { background: rgba(3,105,161,0.14); color: var(--cyan); border: 1px solid var(--cyan); }
-.pill-red   { background: rgba(185,28,28,0.14); color: var(--red); border: 1px solid var(--red); }
+.pill-green { background: rgba(34,197,94,0.14); color: #4ade80; border: 1px solid rgba(34,197,94,0.35); }
+.pill-amber { background: rgba(245,158,11,0.14); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35); }
+.pill-cyan  { background: rgba(56,189,248,0.14); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.38); }
+.pill-red   { background: rgba(239,68,68,0.14); color: #f87171; border: 1px solid rgba(239,68,68,0.35); }
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  min-height: 44px; padding: 0 14px; border-radius: 8px;
-  font-weight: 800; font-size: 14.5px; border: none; cursor: pointer;
+  min-height: 46px; padding: 0 16px; border-radius: 12px;
+  font-weight: 700; font-size: 15px; border: none; cursor: pointer;
   text-decoration: none; color: #fff;
   transition: transform 0.1s ease, opacity 0.1s ease;
 }
-.btn:active { transform: scale(0.98); opacity: 0.92; }
-.btn-buy { background: var(--green); color: #ffffff; }
-.btn-hist { background: var(--card2); color: var(--text); border: 1.5px solid var(--border); }
-.theme-tog {
-  position: fixed; top: 10px; right: 12px; z-index: 60;
-  background: var(--card); color: var(--text); border: 1.5px solid var(--border);
-  border-radius: 7px; padding: 5px 10px; font-size: 12px; font-weight: 800; cursor: pointer;
-}
+.btn:active { transform: scale(0.985); opacity: 0.92; }
+.btn-buy { background: linear-gradient(180deg, #22c55e 0%, #16a34a 100%); color: #052e16; font-weight: 800; box-shadow: 0 4px 16px rgba(34,197,94,0.22); }
+.btn-hist { background: var(--card2); color: var(--text); border: 1px solid var(--border); }
 .toast {
-  position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%) translateY(16px);
-  background: var(--text); color: var(--bg); border: 1.5px solid var(--border);
-  padding: 9px 15px; border-radius: 8px; font-size: 13px; font-weight: 800;
+  position: fixed; left: 50%; bottom: 86px; transform: translateX(-50%) translateY(16px);
+  background: #1e293b; color: #f8fafc; border: 1px solid #334155;
+  padding: 9px 16px; border-radius: 10px; font-size: 13px; font-weight: 700;
   opacity: 0; pointer-events: none; transition: all 0.2s ease; z-index: 99;
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
@@ -1021,7 +1003,7 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
     if has_bh:
         first_dmrx_t = points[0]["t"] if points else 10**15
         points = [bp for bp in bh_pts if bp["t"] < first_dmrx_t] + points
-    points = _downsample_snapshots(points, max_points=120)
+    points = _downsample_snapshots(points, max_points=260)
 
     cur = int(prod.current_price or 0)
     atl = int(prod.all_time_low or 0) or cur
@@ -1116,7 +1098,7 @@ def render_history_page(
         merged_pts = [bp for bp in bh_pts if bp["t"] < first_dmrx_t] + points
         points = merged_pts
 
-    points = _downsample_snapshots(points, max_points=120)
+    points = _downsample_snapshots(points, max_points=260)
 
     plat = (prod.platform or "ajio").strip().lower()
     sm = _STORE_META.get(plat, {"name": plat.title(), "badge": "#38bdf8", "bg": "rgba(56,189,248,0.16)"})
@@ -1254,30 +1236,55 @@ def render_history_page(
 <style>
 {_BASE_CSS}
 .hdr {{ display: flex; gap: 12px; align-items: center; }}
-.thumb {{ width: 54px; height: 54px; border-radius: 12px; object-fit: cover; flex-shrink: 0; background: var(--card2); border: 1px solid var(--border); }}
-.thumb-ph {{ display:flex; align-items:center; justify-content:center; font-size:22px; }}
+.thumb {{ width: 56px; height: 56px; border-radius: 12px; object-fit: cover; flex-shrink: 0; background: #fff; border: 1px solid var(--border); }}
+.thumb-ph {{ display:flex; align-items:center; justify-content:center; font-size:22px; background: var(--card2); }}
 .p-meta {{ min-width: 0; flex: 1; }}
-.p-brand {{ font-size: 12px; color: var(--muted); font-weight: 600; display: flex; align-items: center; gap: 6px; margin-bottom: 3px; }}
-.p-title {{ font-size: 14px; font-weight: 700; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }}
-.hero-row {{ display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-top: 10px; }}
-.hero-price {{ font-size: 28px; font-weight: 800; letter-spacing: -0.02em; }}
+.p-brand {{ font-size: 12px; color: var(--muted); font-weight: 600; display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }}
+.p-title {{ font-size: 14.5px; font-weight: 700; color: #f8fafc; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }}
+.hero-row {{ display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-top: 12px; }}
+.hero-price {{ font-size: 30px; font-weight: 800; letter-spacing: -0.02em; color: #ffffff; }}
 .mrp {{ font-size: 15px; color: var(--muted); text-decoration: line-through; }}
-.kpi-grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 12px; }}
-.kpi {{ background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; }}
-.kpi-lbl {{ font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }}
-.kpi-val {{ font-size: 18px; font-weight: 800; margin-top: 2px; }}
-.kpi-sub {{ font-size: 11px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+.kpi-grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-bottom: 12px; }}
+.kpi {{ background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 12px 13px; }}
+.kpi-lbl {{ font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; }}
+.kpi-val {{ font-size: 20px; font-weight: 800; margin-top: 4px; }}
+.kpi-sub {{ font-size: 11.5px; color: #64748b; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
 .sec-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }}
-.sec-t {{ font-size: 13px; font-weight: 700; color: #e2e8f0; margin-bottom: 8px; }}
-.ranges {{ display: flex; gap: 4px; }}
-.r-btn {{ background: var(--card2); color: var(--muted); border: 1px solid var(--border); border-radius: 8px; padding: 5px 9px; font-size: 11px; font-weight: 700; cursor: pointer; min-height: 30px; }}
-.r-btn.act {{ background: rgba(56,189,248,0.18); color: #7dd3fc; border-color: rgba(56,189,248,0.45); }}
-.chart-box {{ position: relative; width: 100%; touch-action: pan-y; user-select: none; }}
-.chart-svg {{ width: 100%; height: 210px; display: block; }}
-.legend {{ display: flex; gap: 14px; font-size: 11px; color: var(--muted); margin-top: 6px; }}
+.sec-t {{ font-size: 13.5px; font-weight: 700; color: #e2e8f0; margin-bottom: 8px; }}
+.ranges {{ display: flex; gap: 5px; }}
+.r-btn {{ background: var(--card2); color: var(--muted); border: 1px solid var(--border); border-radius: 9px; padding: 5px 10px; font-size: 11.5px; font-weight: 700; cursor: pointer; min-height: 31px; transition: all 0.15s ease; }}
+.r-btn.act {{ background: rgba(56,189,248,0.16); color: #7dd3fc; border-color: rgba(56,189,248,0.48); }}
+.tip {{ background: #0f172a; border: 1px solid #263348; border-radius: 11px; padding: 9px 11px; font-size: 12.5px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 42px; }}
+.zoom-bar {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; }}
+.zoom-grp {{ display: flex; align-items: center; gap: 4px; }}
+.z-btn {{
+  background: var(--card2); color: #e2e8f0; border: 1px solid var(--border);
+  border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 700;
+  cursor: pointer; min-height: 30px; min-width: 32px;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+}}
+.z-btn:active {{ transform: scale(0.95); background: #1e293b; }}
+.z-btn.act {{ background: rgba(56,189,248,0.16); color: #7dd3fc; border-color: rgba(56,189,248,0.48); }}
+.z-lvl {{ font-size: 11.5px; font-weight: 700; color: #7dd3fc; min-width: 38px; text-align: center; }}
+.chart-box {{ position: relative; width: 100%; touch-action: pan-y; user-select: none; -webkit-user-select: none; overflow: hidden; border-radius: 8px; }}
+.chart-box.zoomed {{ touch-action: none; }}
+.chart-svg {{ width: 100%; height: 224px; display: block; cursor: crosshair; }}
+.pan-track {{
+  position: relative; height: 14px; margin-top: 4px; margin-bottom: 4px;
+  display: none; align-items: center; touch-action: none; user-select: none; cursor: pointer;
+}}
+.pan-track.show {{ display: flex; }}
+.pan-rail {{ width: 100%; height: 5px; border-radius: 99px; background: #1e293b; position: relative; overflow: hidden; }}
+.pan-thumb {{
+  position: absolute; top: 0; bottom: 0; left: 0%; width: 100%;
+  border-radius: 99px; background: linear-gradient(90deg, #38bdf8, #22c55e);
+  transition: opacity 0.15s ease;
+}}
+.chart-hint {{ font-size: 10.5px; color: #64748b; text-align: center; margin-top: 2px; }}
+.legend {{ display: flex; gap: 12px; font-size: 11px; color: var(--muted); margin-top: 8px; }}
 .lg-i {{ display: inline-flex; align-items: center; gap: 5px; }}
 .lg-dot {{ width: 10px; height: 3px; border-radius: 2px; }}
-.tip {{ background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 8px 10px; font-size: 12px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 40px; }}
 .sz-wrap {{ display: flex; flex-wrap: wrap; gap: 6px; }}
 .sz-pill {{ padding: 5px 10px; border-radius: 8px; font-size: 12px; font-weight: 700; }}
 .sz-in {{ background: rgba(34,197,94,0.14); color: #4ade80; border: 1px solid rgba(34,197,94,0.35); }}
@@ -1291,7 +1298,7 @@ def render_history_page(
 .cp-btn {{ background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.4); border-radius: 8px; padding: 6px 12px; font-weight: 700; font-size: 12px; cursor: pointer; min-height: 36px; }}
 .sticky-bar {{
   position: fixed; left: 0; right: 0; bottom: 0;
-  background: rgba(11,15,23,0.92); backdrop-filter: blur(10px);
+  background: rgba(11,15,23,0.92); backdrop-filter: blur(12px);
   border-top: 1px solid var(--border);
   padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
   z-index: 50;
@@ -1338,24 +1345,40 @@ def render_history_page(
         <button class="r-btn act" data-d="0">ALL</button>
       </div>
     </div>
-    <div id="histLoader" style="display:none;padding:12px 10px 14px;border-radius:8px;background:var(--card2);border:1px solid var(--border);margin-bottom:10px">
-      <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;font-weight:800;margin-bottom:7px">
-        <span id="histLoadTxt">⚡ Scraping price history...</span>
-        <span id="histLoadPct" class="num" style="color:var(--green)">12%</span>
+    <div id="histLoader" style="display:none;padding:10px 12px 12px;border-radius:10px;background:var(--card2);border:1px solid var(--border);margin-bottom:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:700;margin-bottom:6px">
+        <span id="histLoadTxt">⚡ Syncing price history...</span>
+        <span id="histLoadPct" class="num" style="color:var(--green)">14%</span>
       </div>
-      <div style="height:8px;border-radius:99px;background:var(--border);overflow:hidden">
-        <div id="histLoadBar" style="height:100%;width:12%;background:var(--green);border-radius:99px;transition:width .25s ease"></div>
+      <div style="height:6px;border-radius:99px;background:#1e293b;overflow:hidden">
+        <div id="histLoadBar" style="height:100%;width:14%;background:linear-gradient(90deg,#38bdf8,#22c55e);border-radius:99px;transition:width .25s ease"></div>
       </div>
     </div>
-    <div class="tip" id="tip"><span style="color:var(--muted)">Touch or drag chart to inspect points</span></div>
+    <div class="tip" id="tip"><span style="color:var(--muted)">Touch or pinch chart to inspect &amp; zoom</span></div>
+    <div class="zoom-bar">
+      <div class="zoom-grp">
+        <button class="z-btn" id="zOut" type="button" title="Zoom Out">－</button>
+        <span class="z-lvl num" id="zLvl">1.0×</span>
+        <button class="z-btn" id="zIn" type="button" title="Zoom In">＋</button>
+        <button class="z-btn" id="zReset" type="button" title="Reset Zoom">↺</button>
+      </div>
+      <div class="zoom-grp">
+        <button class="z-btn act" id="modeScrub" type="button">👆 Inspect</button>
+        <button class="z-btn" id="modePan" type="button">✋ Scroll</button>
+      </div>
+    </div>
     <div class="chart-box" id="chartBox">
-      <svg class="chart-svg" id="chartSvg" viewBox="0 0 360 200" preserveAspectRatio="none"></svg>
+      <svg class="chart-svg" id="chartSvg" viewBox="0 0 360 216" preserveAspectRatio="none"></svg>
     </div>
+    <div class="pan-track" id="panTrack" title="Drag to scroll timeline">
+      <div class="pan-rail"><div class="pan-thumb" id="panThumb"></div></div>
+    </div>
+    <div class="chart-hint" id="chartHint">Pinch or tap ＋ / － to zoom · Drag bar to scroll</div>
     <div class="legend" style="align-items:center;flex-wrap:wrap">
       <span class="lg-i"><span class="lg-dot" style="background:#38bdf8"></span>Selling Price</span>
       <span class="lg-i"><span class="lg-dot" style="background:#22c55e;border-top:2px dashed #22c55e;height:0"></span>Final Payable</span>
       <span class="lg-i"><span class="lg-dot" style="background:#64748b"></span>Avg</span>
-      {src_badge}
+      <span id="srcBadgeWrap" style="margin-left:auto">{src_badge}</span>
     </div>
   </div>
 
@@ -1373,7 +1396,6 @@ def render_history_page(
     <button class="btn btn-buy" onclick="openBuy()">🛒 Buy on {html.escape(sm['name'])}</button>
   </div>
 </div>
-<button class="theme-tog" id="themeTog" type="button" onclick="toggleHistTheme()">🌙 Dark</button>
 <div class="toast" id="toast">Copied!</div>
 
 <script>
@@ -1382,28 +1404,16 @@ const tg = window.Telegram && window.Telegram.WebApp;
 document.addEventListener("DOMContentLoaded", () => {{
   if (tg) {{
     tg.ready(); tg.expand();
-    applyHistTheme((() => {{ try {{ return localStorage.getItem("dmrx_theme") === "dark"; }} catch(e) {{ return false; }} }})());
+    try {{ tg.setHeaderColor("#0b0f17"); tg.setBackgroundColor("#0b0f17"); }} catch(e) {{}}
     if (["dash", "app"].includes(new URLSearchParams(location.search).get("from"))) {{
       tg.BackButton.show();
       tg.BackButton.onClick(() => history.back());
     }}
   }}
-  renderChart(0);
+  setRangeDays(0);
   if (DATA.needAsync) loadAsyncHistory();
 }});
 
-function applyHistTheme(dark) {{
-  document.documentElement.classList.toggle("dark", !!dark);
-  try {{ localStorage.setItem("dmrx_theme", dark ? "dark" : "light"); }} catch(e) {{}}
-  const b = document.getElementById("themeTog");
-  if (b) b.textContent = dark ? "☀️ Light" : "🌙 Dark";
-  if (tg) {{
-    const bg = dark ? "#0e0e0d" : "#faf9f5";
-    try {{ tg.setHeaderColor(bg); tg.setBackgroundColor(bg); }} catch(e) {{}}
-  }}
-}}
-function toggleHistTheme() {{ applyHistTheme(!document.documentElement.classList.contains("dark")); }}
-applyHistTheme((() => {{ try {{ return localStorage.getItem("dmrx_theme") === "dark"; }} catch(e) {{ return false; }} }})());
 function showToast(msg) {{
   const t = document.getElementById("toast");
   t.textContent = msg; t.classList.add("show");
@@ -1425,16 +1435,110 @@ function openBuy() {{
   else window.open(DATA.buyUrl, "_blank", "noopener");
 }}
 
-let activePts = [];
+// ==================== SMOOTH ZOOM + PAN + SCRUB ENGINE ====================
+const W = 360, H = 216, PL = 46, PR = 12, PT = 14, PB = 24;
+let basePts = [];
+let visPts = [];
+let curDays = 0;
+let viewStart = 0;   // normalized [0..1]
+let viewEnd = 1;     // normalized [0..1]
+let dragMode = "scrub"; // "scrub" | "pan"
+let rafPending = false;
+let inertiaRaf = 0;
+
+function getZoom() {{
+  const span = Math.max(0.05, viewEnd - viewStart);
+  return 1 / span;
+}}
+
+function clampView(s, e) {{
+  let w = Math.max(0.08, Math.min(1, e - s)); // up to 12.5x zoom
+  if (s < 0) {{ e -= s; s = 0; }}
+  if (e > 1) {{ s -= (e - 1); e = 1; }}
+  s = Math.max(0, Math.min(1 - w, s));
+  e = Math.min(1, s + w);
+  viewStart = s;
+  viewEnd = e;
+}}
+
+function setMode(m) {{
+  dragMode = m;
+  document.getElementById("modeScrub").classList.toggle("act", m === "scrub");
+  document.getElementById("modePan").classList.toggle("act", m === "pan");
+  const box = document.getElementById("chartBox");
+  box.classList.toggle("zoomed", m === "pan" || getZoom() > 1.02);
+}}
+
+function scheduleDraw() {{
+  if (rafPending) return;
+  rafPending = true;
+  requestAnimationFrame(() => {{
+    rafPending = false;
+    drawChart();
+  }});
+}}
+
+function zoomBy(factor, anchorNorm = 0.5) {{
+  cancelAnimationFrame(inertiaRaf);
+  const oldW = viewEnd - viewStart;
+  const newW = Math.max(0.08, Math.min(1, oldW / factor));
+  const anchorVal = viewStart + anchorNorm * oldW;
+  const ns = anchorVal - anchorNorm * newW;
+  clampView(ns, ns + newW);
+  if (getZoom() > 1.05 && dragMode === "scrub") {{
+    // keep user control, just enable touch-action none for smooth pan/pinch
+    document.getElementById("chartBox").classList.add("zoomed");
+  }} else if (getZoom() <= 1.02 && dragMode === "scrub") {{
+    document.getElementById("chartBox").classList.remove("zoomed");
+  }}
+  scheduleDraw();
+}}
+
+function resetZoom() {{
+  cancelAnimationFrame(inertiaRaf);
+  viewStart = 0; viewEnd = 1;
+  setMode("scrub");
+  scheduleDraw();
+}}
+
+function setRangeDays(days) {{
+  curDays = days;
+  const now = Date.now();
+  let pts = DATA.points || [];
+  if (days > 0 && pts.length > 1) {{
+    const cut = now - days * 86400000;
+    const f = pts.filter(p => p.t >= cut);
+    if (f.length >= 1) pts = f;
+  }}
+  basePts = pts;
+  viewStart = 0; viewEnd = 1;
+  document.getElementById("chartBox").classList.toggle("zoomed", dragMode === "pan");
+  drawChart();
+}}
+
 document.getElementById("ranges").addEventListener("click", (e) => {{
   const b = e.target.closest(".r-btn");
   if (!b) return;
   document.querySelectorAll(".r-btn").forEach(x => x.classList.remove("act"));
   b.classList.add("act");
   if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
-  renderChart(parseInt(b.dataset.d, 10) || 0);
+  setRangeDays(parseInt(b.dataset.d, 10) || 0);
 }});
 
+document.getElementById("zIn").addEventListener("click", () => {{
+  if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred("light");
+  zoomBy(1.65, 0.5);
+}});
+document.getElementById("zOut").addEventListener("click", () => {{
+  if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred("light");
+  zoomBy(1 / 1.65, 0.5);
+}});
+document.getElementById("zReset").addEventListener("click", () => {{
+  if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
+  resetZoom();
+}});
+document.getElementById("modeScrub").addEventListener("click", () => setMode("scrub"));
+document.getElementById("modePan").addEventListener("click", () => setMode("pan"));
 
 async function loadAsyncHistory() {{
   const box = document.getElementById("histLoader");
@@ -1460,6 +1564,7 @@ async function loadAsyncHistory() {{
   }}, 260);
   try {{
     const r = await fetch("/history_data" + location.search, {{cache: "no-store"}});
+    if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
     clearInterval(iv);
     const totalS = d.elapsed_s != null ? d.elapsed_s : ((performance.now() - tStart) / 1000).toFixed(1);
@@ -1475,10 +1580,13 @@ async function loadAsyncHistory() {{
       if (eAtl && d.atl > 0) eAtl.textContent = "₹" + Number(d.atl).toLocaleString("en-IN");
       if (eAth && d.ath > 0) eAth.textContent = "₹" + Number(d.ath).toLocaleString("en-IN");
       if (eAvg && d.avg > 0) eAvg.textContent = "₹" + Number(d.avg).toLocaleString("en-IN");
-      const actBtn = document.querySelector(".r-btn.act");
-      renderChart(actBtn ? (parseInt(actBtn.dataset.d, 10) || 0) : 0);
+      if (d.has_bh) {{
+        const bw = document.getElementById("srcBadgeWrap");
+        if (bw) bw.innerHTML = '<span class="badge pill-green">⚡ Full History</span>';
+      }}
+      setRangeDays(curDays);
     }}
-    setTimeout(() => {{ box.style.display = "none"; }}, 1400);
+    setTimeout(() => {{ box.style.display = "none"; }}, 1200);
   }} catch (e) {{
     clearInterval(iv);
     txt.textContent = "⚠️ Live history unavailable — showing tracked points";
@@ -1487,99 +1595,283 @@ async function loadAsyncHistory() {{
   }}
 }}
 
-function renderChart(days) {{
+let lastXAt = () => 0, lastYAt = () => 0, lastT0 = 0, lastSpan = 0;
+
+function drawChart() {{
   const svg = document.getElementById("chartSvg");
-  const tip = document.getElementById("tip");
-  const now = Date.now();
-  let pts = DATA.points || [];
-  if (days > 0 && pts.length > 1) {{
-    const cut = now - days * 86400000;
-    const f = pts.filter(p => p.t >= cut);
-    if (f.length >= 1) pts = f;
+  const z = getZoom();
+  document.getElementById("zLvl").textContent = z.toFixed(1) + "×";
+  const track = document.getElementById("panTrack");
+  const thumb = document.getElementById("panThumb");
+  if (z > 1.03) {{
+    track.classList.add("show");
+    thumb.style.left = (viewStart * 100).toFixed(2) + "%";
+    thumb.style.width = Math.max(8, (viewEnd - viewStart) * 100).toFixed(2) + "%";
+  }} else {{
+    track.classList.remove("show");
   }}
-  activePts = pts;
-  if (!pts.length) {{
-    svg.innerHTML = '<text x="180" y="105" text-anchor="middle" fill="#64748b" font-size="13">No price snapshots yet</text>';
+
+  if (!basePts.length) {{
+    visPts = [];
+    svg.innerHTML = '<text x="180" y="110" text-anchor="middle" fill="#64748b" font-size="13">No price snapshots yet</text>';
     return;
   }}
-  const W = 360, H = 200, PL = 44, PR = 12, PT = 14, PB = 22;
-  const vals = pts.flatMap(p => [p.sp, p.fp]).concat(DATA.avg > 0 ? [DATA.avg] : []);
+
+  const fullT0 = basePts[0].t;
+  const fullSpan = Math.max(1, basePts[basePts.length - 1].t - fullT0);
+  const winT0 = fullT0 + viewStart * fullSpan;
+  const winT1 = fullT0 + viewEnd * fullSpan;
+
+  // Include 1 neighbor point on each side so lines extend seamlessly to edges
+  let i0 = 0, i1 = basePts.length - 1;
+  while (i0 < basePts.length - 1 && basePts[i0 + 1].t < winT0) i0++;
+  while (i1 > 0 && basePts[i1 - 1].t > winT1) i1--;
+  const pts = basePts.slice(Math.max(0, i0), Math.min(basePts.length, i1 + 1));
+  visPts = pts.length ? pts : basePts;
+
+  const vals = visPts.flatMap(p => [p.sp, p.fp]);
+  if (DATA.avg > 0 && z <= 1.2) vals.push(DATA.avg);
   let minV = Math.min(...vals), maxV = Math.max(...vals);
   if (minV === maxV) {{ minV = Math.max(0, minV - 100); maxV = maxV + 100; }}
   const pad = Math.max(10, Math.round((maxV - minV) * 0.1));
   minV = Math.max(0, minV - pad); maxV = maxV + pad;
-  const t0 = pts[0].t, span = pts[pts.length - 1].t - t0;
-  const xAt = i => span <= 0 ? (PL + W - PR) / 2 : PL + ((pts[i].t - t0) / span) * (W - PL - PR);
-  const yAt = v => PT + (1 - (v - minV) / (maxV - minV)) * (H - PT - PB);
 
-  const spPath = pts.map((p, i) => (i ? "L" : "M") + xAt(i).toFixed(1) + "," + yAt(p.sp).toFixed(1)).join(" ");
-  const areaPath = spPath + " L" + xAt(pts.length - 1).toFixed(1) + "," + (H - PB) + " L" + xAt(0).toFixed(1) + "," + (H - PB) + " Z";
-  const fpPath = pts.map((p, i) => (i ? "L" : "M") + xAt(i).toFixed(1) + "," + yAt(p.fp).toFixed(1)).join(" ");
+  const t0 = basePts.length === 1 ? visPts[0].t : winT0;
+  const span = basePts.length === 1 ? 0 : Math.max(1, winT1 - winT0);
+  const xAt = t => span <= 0 ? (PL + W - PR) / 2 : PL + ((t - t0) / span) * (W - PL - PR);
+  const yAt = v => PT + (1 - (v - minV) / (maxV - minV)) * (H - PT - PB);
+  lastXAt = xAt; lastYAt = yAt; lastT0 = t0; lastSpan = span;
+
+  const spPath = visPts.map((p, i) => (i ? "L" : "M") + xAt(p.t).toFixed(1) + "," + yAt(p.sp).toFixed(1)).join(" ");
+  const areaPath = spPath + " L" + xAt(visPts[visPts.length - 1].t).toFixed(1) + "," + (H - PB) + " L" + xAt(visPts[0].t).toFixed(1) + "," + (H - PB) + " Z";
+  const fpPath = visPts.map((p, i) => (i ? "L" : "M") + xAt(p.t).toFixed(1) + "," + yAt(p.fp).toFixed(1)).join(" ");
 
   let atlIdx = 0;
-  for (let i = 1; i < pts.length; i++) if (pts[i].sp < pts[atlIdx].sp) atlIdx = i;
+  for (let i = 1; i < visPts.length; i++) if (visPts[i].sp < visPts[atlIdx].sp) atlIdx = i;
 
   let grid = "";
   for (let g = 0; g <= 3; g++) {{
     const v = Math.round(minV + (maxV - minV) * (g / 3));
     const y = yAt(v).toFixed(1);
-    grid += `<line x1="${{PL}}" y1="${{y}}" x2="${{W-PR}}" y2="${{y}}" stroke="#1f2937" stroke-width="1"/>`;
-    grid += `<text x="${{PL-6}}" y="${{Number(y)+3}}" text-anchor="end" fill="#64748b" font-size="9">₹${{v}}</text>`;
+    grid += `<line x1="${{PL}}" y1="${{y}}" x2="${{W-PR}}" y2="${{y}}" stroke="#1e293b" stroke-width="1"/>`;
+    grid += `<text x="${{PL-6}}" y="${{Number(y)+3}}" text-anchor="end" fill="#64748b" font-size="9.5">₹${{v}}</text>`;
   }}
-  const avgY = DATA.avg > 0 ? yAt(DATA.avg).toFixed(1) : null;
-  const avgLine = avgY ? `<line x1="${{PL}}" y1="${{avgY}}" x2="${{W-PR}}" y2="${{avgY}}" stroke="#64748b" stroke-dasharray="3,3" stroke-width="1"/>` : "";
-  const firstLbl = pts[0].lbl.split(",")[0];
-  const lastLbl = pts[pts.length - 1].lbl.split(",")[0];
+  let avgLine = "";
+  if (DATA.avg > 0 && DATA.avg >= minV && DATA.avg <= maxV) {{
+    const avgY = yAt(DATA.avg).toFixed(1);
+    avgLine = `<line x1="${{PL}}" y1="${{avgY}}" x2="${{W-PR}}" y2="${{avgY}}" stroke="#64748b" stroke-dasharray="3,3" stroke-width="1"/>`;
+  }}
+
+  const fmtD = ms => {{
+    const d = new Date(ms);
+    return d.toLocaleDateString("en-IN", {{day: "2-digit", month: "short"}});
+  }};
+  const firstLbl = span > 0 ? fmtD(winT0) : visPts[0].lbl.split(",")[0];
+  const midLbl = span > 0 ? fmtD(winT0 + span * 0.5) : "";
+  const lastLbl = span > 0 ? fmtD(winT1) : visPts[visPts.length - 1].lbl.split(",")[0];
+
+  const atlCx = xAt(visPts[atlIdx].t).toFixed(1);
+  const atlCy = yAt(visPts[atlIdx].sp).toFixed(1);
 
   svg.innerHTML = `
-    <defs><linearGradient id="spGrad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
-    </linearGradient></defs>
+    <defs>
+      <linearGradient id="spGrad" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+        <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+      </linearGradient>
+      <clipPath id="plotClip">
+        <rect x="${{PL}}" y="${{PT-4}}" width="${{W-PL-PR}}" height="${{H-PT-PB+8}}"/>
+      </clipPath>
+    </defs>
     ${{grid}}${{avgLine}}
-    <path d="${{areaPath}}" fill="url(#spGrad)"/>
-    <path d="${{spPath}}" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linejoin="round"/>
-    <path d="${{fpPath}}" fill="none" stroke="#22c55e" stroke-width="1.8" stroke-dasharray="4,3" stroke-linejoin="round"/>
-    <circle cx="${{xAt(atlIdx).toFixed(1)}}" cy="${{yAt(pts[atlIdx].sp).toFixed(1)}}" r="3.8" fill="#22c55e" stroke="#0b0f17" stroke-width="1.5"/>
-    <line id="scrubLine" x1="0" y1="${{PT}}" x2="0" y2="${{H-PB}}" stroke="#94a3b8" stroke-dasharray="2,2" stroke-width="1" visibility="hidden"/>
-    <circle id="scrubDot" cx="0" cy="0" r="4.5" fill="#38bdf8" stroke="#fff" stroke-width="1.5" visibility="hidden"/>
-    <text x="${{PL}}" y="${{H-5}}" fill="#64748b" font-size="9">${{firstLbl}}</text>
-    <text x="${{W-PR}}" y="${{H-5}}" text-anchor="end" fill="#64748b" font-size="9">${{lastLbl}}</text>
+    <g clip-path="url(#plotClip)">
+      <path d="${{areaPath}}" fill="url(#spGrad)"/>
+      <path d="${{spPath}}" fill="none" stroke="#38bdf8" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="${{fpPath}}" fill="none" stroke="#22c55e" stroke-width="1.6" stroke-dasharray="4,3" stroke-linejoin="round"/>
+      <circle cx="${{atlCx}}" cy="${{atlCy}}" r="4" fill="#22c55e" stroke="#0b0f17" stroke-width="1.6"/>
+      <line id="scrubLine" x1="0" y1="${{PT}}" x2="0" y2="${{H-PB}}" stroke="#94a3b8" stroke-dasharray="2,2" stroke-width="1" visibility="hidden"/>
+      <circle id="scrubDot" cx="0" cy="0" r="4.8" fill="#38bdf8" stroke="#fff" stroke-width="1.8" visibility="hidden"/>
+    </g>
+    <text x="${{PL}}" y="${{H-5}}" fill="#64748b" font-size="9.5">${{firstLbl}}</text>
+    ${{midLbl ? `<text x="${{(PL+W-PR)/2}}" y="${{H-5}}" text-anchor="middle" fill="#475569" font-size="9">${{midLbl}}</text>` : ""}}
+    <text x="${{W-PR}}" y="${{H-5}}" text-anchor="end" fill="#64748b" font-size="9.5">${{lastLbl}}</text>
   `;
 
-  const last = pts[pts.length - 1];
-  updateTip(last);
+  updateTip(visPts[visPts.length - 1]);
+}}
 
-  function scrubAt(clientX) {{
-    const rect = svg.getBoundingClientRect();
-    const rel = Math.max(0, Math.min(1, (clientX - rect.left - rect.width * (PL / W)) / (rect.width * ((W - PL - PR) / W))));
-    const want = t0 + rel * span;
-    let idx = 0;
-    for (let i = 1; i < pts.length; i++) if (Math.abs(pts[i].t - want) < Math.abs(pts[idx].t - want)) idx = i;
-    const p = pts[idx];
-    const sl = document.getElementById("scrubLine");
-    const sd = document.getElementById("scrubDot");
-    if (sl && sd) {{
-      const cx = xAt(idx).toFixed(1), cy = yAt(p.sp).toFixed(1);
-      sl.setAttribute("x1", cx); sl.setAttribute("x2", cx); sl.setAttribute("visibility", "visible");
-      sd.setAttribute("cx", cx); sd.setAttribute("cy", cy); sd.setAttribute("visibility", "visible");
-    }}
-    updateTip(p);
+function scrubAt(clientX) {{
+  if (!visPts.length) return;
+  const svg = document.getElementById("chartSvg");
+  const rect = svg.getBoundingClientRect();
+  const plotLeft = rect.left + rect.width * (PL / W);
+  const plotW = Math.max(1, rect.width * ((W - PL - PR) / W));
+  const rel = Math.max(0, Math.min(1, (clientX - plotLeft) / plotW));
+  const want = lastT0 + rel * lastSpan;
+  let idx = 0;
+  for (let i = 1; i < visPts.length; i++) {{
+    if (Math.abs(visPts[i].t - want) < Math.abs(visPts[idx].t - want)) idx = i;
   }}
-  svg.onpointerdown = e => {{ scrubAt(e.clientX); }};
-  svg.onpointermove = e => {{ if (e.buttons > 0 || e.pointerType === "touch") scrubAt(e.clientX); }};
+  const p = visPts[idx];
+  const sl = document.getElementById("scrubLine");
+  const sd = document.getElementById("scrubDot");
+  if (sl && sd) {{
+    const cx = lastXAt(p.t).toFixed(1), cy = lastYAt(p.sp).toFixed(1);
+    sl.setAttribute("x1", cx); sl.setAttribute("x2", cx); sl.setAttribute("visibility", "visible");
+    sd.setAttribute("cx", cx); sd.setAttribute("cy", cy); sd.setAttribute("visibility", "visible");
+  }}
+  updateTip(p);
 }}
 
 function updateTip(p) {{
+  if (!p) return;
   const tip = document.getElementById("tip");
   const cc = p.cc ? ` · 🎟️ ${{p.cc}}` : "";
   const sz = p.sz > 0 ? ` · 📏 ${{p.sz}} sizes` : "";
-  tip.innerHTML = `<div class="num"><b>₹${{p.sp.toLocaleString("en-IN")}}</b> <span style="color:var(--green)">(Payable ₹${{p.fp.toLocaleString("en-IN")}})</span></div><div style="font-size:11px;color:var(--muted)">${{p.lbl}}${{cc}}${{sz}}</div>`;
+  tip.innerHTML = `<div class="num"><b style="color:#fff">₹${{p.sp.toLocaleString("en-IN")}}</b> <span style="color:var(--green)">(Payable ₹${{p.fp.toLocaleString("en-IN")}})</span></div><div style="font-size:11.5px;color:var(--muted);text-align:right">${{p.lbl}}${{cc}}${{sz}}</div>`;
 }}
+
+// Touch pinch-to-zoom + smooth drag pan + double-tap zoom + mouse wheel
+(function bindChartGestures() {{
+  const svg = document.getElementById("chartSvg");
+  let pinching = false, pinchDist0 = 0, pinchStart0 = 0, pinchEnd0 = 1, pinchMidNorm = 0.5;
+  let dragging = false, dragX0 = 0, dragStart0 = 0, dragEnd0 = 1, lastMoveX = 0, velX = 0;
+  let lastTapTime = 0;
+
+  function normX(clientX) {{
+    const r = svg.getBoundingClientRect();
+    const pl = r.left + r.width * (PL / W);
+    const pw = Math.max(1, r.width * ((W - PL - PR) / W));
+    return Math.max(0, Math.min(1, (clientX - pl) / pw));
+  }}
+
+  svg.addEventListener("touchstart", (e) => {{
+    cancelAnimationFrame(inertiaRaf);
+    if (e.touches.length === 2) {{
+      pinching = true; dragging = false;
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchDist0 = Math.max(10, Math.hypot(dx, dy));
+      pinchStart0 = viewStart; pinchEnd0 = viewEnd;
+      pinchMidNorm = normX((e.touches[0].clientX + e.touches[1].clientX) / 2);
+      e.preventDefault();
+    }} else if (e.touches.length === 1) {{
+      const now = Date.now();
+      const cx = e.touches[0].clientX;
+      if (now - lastTapTime < 280) {{
+        lastTapTime = 0;
+        if (getZoom() >= 3.5) resetZoom();
+        else zoomBy(2.2, normX(cx));
+        e.preventDefault();
+        return;
+      }}
+      lastTapTime = now;
+      if (dragMode === "pan" || getZoom() > 1.03) {{
+        dragging = true; dragX0 = cx; lastMoveX = cx; velX = 0;
+        dragStart0 = viewStart; dragEnd0 = viewEnd;
+        scrubAt(cx);
+      }} else {{
+        scrubAt(cx);
+      }}
+    }}
+  }}, {{passive: false}});
+
+  svg.addEventListener("touchmove", (e) => {{
+    if (pinching && e.touches.length === 2) {{
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.max(10, Math.hypot(dx, dy));
+      const scale = dist / pinchDist0;
+      const oldW = pinchEnd0 - pinchStart0;
+      const newW = Math.max(0.08, Math.min(1, oldW / scale));
+      const anchor = pinchStart0 + pinchMidNorm * oldW;
+      clampView(anchor - pinchMidNorm * newW, anchor - pinchMidNorm * newW + newW);
+      document.getElementById("chartBox").classList.toggle("zoomed", getZoom() > 1.02 || dragMode === "pan");
+      scheduleDraw();
+      e.preventDefault();
+    }} else if (e.touches.length === 1) {{
+      const cx = e.touches[0].clientX;
+      if (dragging && (dragMode === "pan" || getZoom() > 1.03)) {{
+        const r = svg.getBoundingClientRect();
+        const pw = Math.max(1, r.width * ((W - PL - PR) / W));
+        const dxNorm = (cx - dragX0) / pw;
+        const spanW = dragEnd0 - dragStart0;
+        velX = (cx - lastMoveX) / pw;
+        lastMoveX = cx;
+        clampView(dragStart0 - dxNorm * spanW, dragEnd0 - dxNorm * spanW);
+        scheduleDraw();
+        e.preventDefault();
+      }} else {{
+        scrubAt(cx);
+      }}
+    }}
+  }}, {{passive: false}});
+
+  svg.addEventListener("touchend", () => {{
+    if (dragging && Math.abs(velX) > 0.004 && getZoom() > 1.03) {{
+      let v = velX;
+      const step = () => {{
+        v *= 0.9;
+        if (Math.abs(v) < 0.0008) return;
+        const w = viewEnd - viewStart;
+        clampView(viewStart - v * w, viewEnd - v * w);
+        drawChart();
+        inertiaRaf = requestAnimationFrame(step);
+      }};
+      inertiaRaf = requestAnimationFrame(step);
+    }}
+    pinching = false; dragging = false;
+  }});
+
+  // Mouse pan / scrub / wheel zoom (desktop)
+  let mDown = false;
+  svg.addEventListener("mousedown", (e) => {{
+    mDown = true;
+    dragX0 = e.clientX; dragStart0 = viewStart; dragEnd0 = viewEnd;
+    if (dragMode === "scrub" && getZoom() <= 1.03) scrubAt(e.clientX);
+  }});
+  window.addEventListener("mousemove", (e) => {{
+    if (!mDown) return;
+    if (dragMode === "pan" || getZoom() > 1.03) {{
+      const r = svg.getBoundingClientRect();
+      const pw = Math.max(1, r.width * ((W - PL - PR) / W));
+      const dxNorm = (e.clientX - dragX0) / pw;
+      const spanW = dragEnd0 - dragStart0;
+      clampView(dragStart0 - dxNorm * spanW, dragEnd0 - dxNorm * spanW);
+      scheduleDraw();
+    }} else {{
+      scrubAt(e.clientX);
+    }}
+  }});
+  window.addEventListener("mouseup", () => {{ mDown = false; }});
+  svg.addEventListener("wheel", (e) => {{
+    e.preventDefault();
+    zoomBy(e.deltaY < 0 ? 1.25 : 1 / 1.25, normX(e.clientX));
+  }}, {{passive: false}});
+
+  // Mini-scrollbar thumb drag for effortless 1-thumb scrolling when zoomed
+  const track = document.getElementById("panTrack");
+  let trackDrag = false;
+  function scrollToTrackX(clientX) {{
+    const r = track.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+    const w = viewEnd - viewStart;
+    clampView(frac - w / 2, frac + w / 2);
+    scheduleDraw();
+  }}
+  track.addEventListener("pointerdown", (e) => {{
+    trackDrag = true;
+    track.setPointerCapture(e.pointerId);
+    scrollToTrackX(e.clientX);
+  }});
+  track.addEventListener("pointermove", (e) => {{
+    if (trackDrag) scrollToTrackX(e.clientX);
+  }});
+  track.addEventListener("pointerup", () => {{ trackDrag = false; }});
+}})();
 </script>
 </body>
 </html>"""
-
 
 def render_dashboard_page(
     db,
