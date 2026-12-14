@@ -92,9 +92,27 @@ def mask_api_key(key: str) -> str:
     return "Set" if k else "Not Set"
 
 
+_KEY_EXPIRY: Dict[str, str] = {}
+
+
+def _normalize_expiry_date(exp_raw: str) -> str:
+    """Normalizes ScraperAPI expiry/reset date into sortable YYYY-MM-DD (or 9999-99-99 if unknown)."""
+    raw = str(exp_raw or "").strip()
+    if not raw:
+        return "9999-99-99"
+    m_iso = re.search(r"(\d{4}-\d{2}-\d{2})", raw)
+    if m_iso:
+        return m_iso.group(1)
+    return "9999-99-99"
+
+
 def _rotate_keys(keys: List[str]) -> List[str]:
-    """Returns a round-robin rotated order of unique non-empty keys for even credit usage & automatic failover."""
-    global _KEY_RR_IDX
+    """
+    Expiry-First Smart Key Priority:
+    1) Healthy keys (remaining > 0 or unknown) before exhausted/expired keys (remaining == 0).
+    2) Earliest expiry date first (e.g. 2027-01-12 completely drained BEFORE 2027-01-13).
+    3) Within the same expiry date, lowest positive remaining credits first so expiring keys drain cleanly to 0.
+    """
     clean: List[str] = []
     seen = set()
     for k in keys or []:
@@ -111,9 +129,17 @@ def _rotate_keys(keys: List[str]) -> List[str]:
                     clean.append(part.strip())
     if len(clean) <= 1:
         return clean
-    idx = _KEY_RR_IDX % len(clean)
-    _KEY_RR_IDX += 1
-    return clean[idx:] + clean[:idx]
+
+    def _key_priority(item):
+        orig_i, k = item
+        rem = _KEY_LAST_REMAINING.get(k)
+        is_dead = 1 if (rem is not None and rem <= 0) else 0
+        exp = _KEY_EXPIRY.get(k) or "9999-99-99"
+        rem_rank = int(rem) if (rem is not None and rem > 0) else 999_999_999
+        return (is_dead, exp, rem_rank, orig_i)
+
+    ordered = [k for _, k in sorted(enumerate(clean), key=_key_priority)]
+    return ordered
 
 
 def extract_all_ajio_urls(text: str) -> List[str]:
@@ -938,6 +964,10 @@ async def check_scraperapi_key_detail(api_key: str) -> Dict[str, Any]:
                 if d.get(ek):
                     exp_raw = str(d.get(ek)).strip()
                     break
+            _KEY_LAST_REMAINING[key] = rem
+            _exp_norm = _normalize_expiry_date(exp_raw)
+            if _exp_norm != "9999-99-99":
+                _KEY_EXPIRY[key] = _exp_norm
             return {
                 "key": key,
                 "masked": mask_api_key(key),

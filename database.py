@@ -251,7 +251,7 @@ def add_activity_log(
     product_title: str = "",
     details: str = "",
     credits_used: int = 0,
-    max_rows: int = 300,
+    max_rows: int = 2000,
 ) -> None:
     """Persists a bot activity log entry (auto-pruned to latest max_rows)."""
     own_session = db is None

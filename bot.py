@@ -53,6 +53,8 @@ from database import (
 from multi_scraper import compare_product_across_stores, detect_platform, extract_all_supported_urls, extract_share_title_hint, fetch_any_product, get_platform_meta
 from scraper import (
     _KEY_LAST_REMAINING,
+    _KEY_EXPIRY,
+    _normalize_expiry_date,
     DEFAULT_DELIVERY_FEE,
     DEFAULT_FREE_DELIVERY_MIN,
     DEFAULT_PLATFORM_FEE,
@@ -516,7 +518,47 @@ def _migrate_legacy_platform_fee():
 
 
 # ==================== MULTI-API KEY POOL HELPERS ====================
+def _hydrate_key_meta(db) -> None:
+    raw_m = get_setting_str(db, "scraperapi_key_meta", "")
+    if not raw_m:
+        return
+    try:
+        meta = json.loads(raw_m)
+        if isinstance(meta, dict):
+            for k, info in meta.items():
+                if not isinstance(info, dict):
+                    continue
+                if k not in _KEY_EXPIRY and info.get("exp"):
+                    _KEY_EXPIRY[k] = str(info["exp"])
+                if k not in _KEY_LAST_REMAINING and info.get("rem") is not None:
+                    _KEY_LAST_REMAINING[k] = int(info["rem"])
+    except Exception:
+        pass
+
+
+def _persist_key_meta(db, details_list: List[Dict[str, Any]]) -> None:
+    try:
+        raw_m = get_setting_str(db, "scraperapi_key_meta", "")
+        meta = json.loads(raw_m) if raw_m else {}
+        if not isinstance(meta, dict):
+            meta = {}
+        for d in details_list or []:
+            k = str(d.get("key") or "").strip()
+            if not k:
+                continue
+            exp_n = _normalize_expiry_date(d.get("expiry_raw") or "")
+            rem_v = int(d.get("remaining") or 0) if d.get("ok") else 0
+            _KEY_LAST_REMAINING[k] = rem_v
+            if exp_n != "9999-99-99":
+                _KEY_EXPIRY[k] = exp_n
+            meta[k] = {"rem": rem_v, "exp": exp_n if exp_n != "9999-99-99" else meta.get(k, {}).get("exp", "9999-99-99")}
+        set_setting(db, "scraperapi_key_meta", json.dumps(meta))
+    except Exception:
+        pass
+
+
 def _get_scraperapi_keys(db) -> List[str]:
+    _hydrate_key_meta(db)
     raw_list = get_setting_str(db, "scraperapi_keys_json", "")
     if raw_list:
         try:
@@ -2701,7 +2743,8 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
             row_filters,
             nav_row,
             [styled_btn("🔄 Refresh", callback_data=f"logs:{filter_mode}:{page}", style="primary"),
-             styled_btn("📋 Copy", copy_text=_copy_payload, style="success"),
+             styled_btn("📥 Download .txt", callback_data="logs_dl:menu", style="success")],
+            [styled_btn("📋 Copy", copy_text=_copy_payload, style="primary"),
              styled_btn("🗑️ Clear", callback_data="logs:clear", style="danger")],
             [styled_btn("📡 Live Status", callback_data="menu:status", style="primary"),
              styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
@@ -4334,6 +4377,74 @@ async def _send_alerts(chat_id: int, reply_fn, bot=None, store: str = "all", pag
         db.close()
 
 
+async def _send_logs_txt_export(
+    chat_id: int,
+    bot,
+    start_utc: Optional[datetime] = None,
+    end_utc: Optional[datetime] = None,
+    range_label: str = "all",
+) -> None:
+    """Exports ActivityLog rows in the requested UTC/IST date range as a clean UTF-8 .txt file."""
+    db = SessionLocal()
+    try:
+        q = db.query(ActivityLog).order_by(ActivityLog.created_at.asc())
+        if start_utc is not None:
+            q = q.filter(ActivityLog.created_at >= start_utc)
+        if end_utc is not None:
+            q = q.filter(ActivityLog.created_at <= end_utc)
+        rows = q.all()
+        if not rows:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=f"<b>📭 No log entries found for range: {html.escape(range_label)}</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[styled_btn("📜 Back to Logs", callback_data="logs:all:0", style="primary")]]),
+            )
+            return
+
+        total_cr = sum(int(r.credits_used or 0) for r in rows)
+        now_ist = datetime.now(IST)
+        out_lines = [
+            "======================================================================",
+            f"DMRX ALERT — BOT ACTIVITY LOGS ({range_label.upper()})",
+            f"Exported: {now_ist.strftime('%d %b %Y, %I:%M:%S %p IST')}",
+            f"Entries : {len(rows)} | Total Credits Used: -{total_cr:,} cr",
+            "======================================================================",
+            "",
+        ]
+        for idx, r in enumerate(rows, 1):
+            dt = _as_utc(r.created_at)
+            ts_s = dt.astimezone(IST).strftime("%Y-%m-%d %I:%M:%S %p IST") if dt else "N/A"
+            cr_s = f"-{int(r.credits_used or 0)}cr" if int(r.credits_used or 0) > 0 else "0cr"
+            ev = (r.event_type or "INFO").upper()
+            st = (r.status or "OK").upper()
+            pt = (r.product_title or "").strip()
+            det = (r.details or "").strip()
+            url_s = (r.site_url or "").strip()
+            out_lines.append(f"[{idx:04d}] [{ts_s}] [{ev}] [{st}] [{cr_s}]")
+            if pt:
+                out_lines.append(f"       Product : {pt}")
+            if det:
+                out_lines.append(f"       Details : {det}")
+            if url_s:
+                out_lines.append(f"       URL     : {url_s}")
+            out_lines.append("")
+
+        safe_lbl = re.sub(r"[^a-zA-Z0-9_-]+", "_", range_label.strip().lower()).strip("_") or "all"
+        fname = f"dmrx_logs_{safe_lbl}_{now_ist.strftime('%Y%m%d_%H%M')}.txt"
+        bio = io.BytesIO("\n".join(out_lines).encode("utf-8"))
+        bio.name = fname
+        await bot.send_document(
+            chat_id=chat_id,
+            document=bio,
+            filename=fname,
+            caption=f"<b>📥 Bot Logs Export ({html.escape(range_label)})</b>\n<b>📊 {len(rows)} entries · 💳 -{total_cr:,} cr</b>",
+            parse_mode=ParseMode.HTML,
+        )
+    finally:
+        db.close()
+
+
 async def _send_csv_export(chat_id: int, bot):
     db = SessionLocal()
     try:
@@ -4700,6 +4811,30 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                      styled_btn("❌ Stop", callback_data="cfg:cancel", style="danger")],
                 ]),
             )
+            return
+
+        if mode == "logs_dl_range":
+            raw_r = text.strip()
+            dates = re.findall(r"\d{4}-\d{2}-\d{2}", raw_r)
+            if not dates:
+                PENDING_INPUT[chat_id] = state_obj
+                await update.message.reply_text(
+                    "<b>❌ Invalid date format.</b>\n"
+                    "<blockquote><b>Send a single date: <code>2026-12-14</code>\n"
+                    "Or a date range: <code>2026-12-10 to 2026-12-14</code></b></blockquote>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
+                )
+                return
+            try:
+                d1 = datetime.strptime(dates[0], "%Y-%m-%d").replace(tzinfo=IST)
+                d2 = datetime.strptime(dates[1] if len(dates) >= 2 else dates[0], "%Y-%m-%d").replace(hour=23, minute=59, second=59, tzinfo=IST)
+                if d2 < d1:
+                    d1, d2 = d2.replace(hour=0, minute=0, second=0), d1.replace(hour=23, minute=59, second=59)
+                lbl = f"{dates[0]}_to_{dates[1]}" if len(dates) >= 2 else dates[0]
+                await _send_logs_txt_export(chat_id, context.bot, d1.astimezone(timezone.utc), d2.astimezone(timezone.utc), lbl)
+            except Exception as exc:
+                await update.message.reply_text(f"<b>❌ Date parse error: {html.escape(str(exc)[:80])}</b>", parse_mode=ParseMode.HTML)
             return
 
         if mode == "fees":
@@ -5445,6 +5580,51 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pg = int(parts[2]) if len(parts) > 2 else 0
                 rich_h, fb_h, kb = _render_logs_rich_bundle(sub, pg)
                 await _edit_rich_html(q.message, rich_h, fb_h, kb)
+
+        elif action == "logs_dl":
+            if not _is_admin(chat_id):
+                await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+                return
+            rng = parts[1] if len(parts) > 1 else "menu"
+            now_utc = datetime.now(timezone.utc)
+            now_ist = now_utc.astimezone(IST)
+            if rng == "menu":
+                kb_dl = InlineKeyboardMarkup([
+                    [styled_btn("📄 Today (IST)", callback_data="logs_dl:today", style="success"),
+                     styled_btn("📄 Last 24 Hours", callback_data="logs_dl:24h", style="success")],
+                    [styled_btn("📄 Last 7 Days", callback_data="logs_dl:7d", style="primary"),
+                     styled_btn("📄 Last 30 Days", callback_data="logs_dl:30d", style="primary")],
+                    [styled_btn("📄 All Saved Logs", callback_data="logs_dl:all", style="primary")],
+                    [styled_btn("📅 Custom Date Range", callback_data="logs_dl:custom", style="primary")],
+                    [styled_btn("⬅️ Back to Logs", callback_data="logs:all:0", style="primary")],
+                ])
+                await _edit_card(
+                    q.message,
+                    "<b>📥 DOWNLOAD BOT LOGS (.TXT)</b>\n"
+                    "<blockquote><b>Choose how far back you want to download logs, or pick a Custom Date Range (any date / from–to).</b></blockquote>",
+                    kb_dl,
+                )
+            elif rng == "today":
+                st = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+                await _send_logs_txt_export(chat_id, context.bot, st, now_utc, f"today_{now_ist.strftime('%Y-%m-%d')}")
+            elif rng == "24h":
+                await _send_logs_txt_export(chat_id, context.bot, now_utc - timedelta(hours=24), now_utc, "last_24h")
+            elif rng == "7d":
+                await _send_logs_txt_export(chat_id, context.bot, now_utc - timedelta(days=7), now_utc, "last_7d")
+            elif rng == "30d":
+                await _send_logs_txt_export(chat_id, context.bot, now_utc - timedelta(days=30), now_utc, "last_30d")
+            elif rng == "all":
+                await _send_logs_txt_export(chat_id, context.bot, None, None, "all_saved")
+            elif rng == "custom":
+                PENDING_INPUT[chat_id] = {"mode": "logs_dl_range"}
+                await q.message.reply_text(
+                    "<b>📅 CUSTOM LOGS DATE RANGE (.TXT)</b>\n"
+                    "<blockquote><b>Send a single date or from–to range (IST):\n"
+                    "• Single day: <code>2026-12-14</code>\n"
+                    "• Range: <code>2026-12-10 to 2026-12-14</code></b></blockquote>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
+                )
 
         elif action == "speed":
             if parts[1] == "custom":
