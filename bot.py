@@ -1144,16 +1144,16 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
                             "cart_shortfall": 0,
                         }
                         for x in _mc_raw
+                        if str(x.get("code") or "").strip().upper() != "BANK"
                     ]
         except Exception as _bm_exc:
             logger.warning("Myntra coupon fetch failed in bot.py: %s", _bm_exc)
     if plat == "myntra" and isinstance(_md, dict) and _md.get("found"):
         if _md.get("best_coupon_code"):
+            _csav = int(_md.get("best_coupon_savings") or 0)
             bill["best_coupon_code"] = str(_md["best_coupon_code"])
-            bill["best_coupon_savings"] = int(_md.get("best_coupon_savings") or 0)
-        _md_fp = int(_md.get("final_payable") or 0)
-        if 0 < _md_fp <= price:
-            bill["final_payable"] = _md_fp
+            bill["best_coupon_savings"] = _csav
+            bill["final_payable"] = max(0, price - _csav + bill["delivery_fee"] + bill["platform_fee"])
 
     prod = None
     if product_id is not None:
@@ -3013,17 +3013,12 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
     bill = calculate_final_bill(
         p.current_price, coupons, d_cfg, free_min, p_cfg, selected_coupon=selected_coupon
     )
-    _bank_sav = 0
     if not selected_coupon and getattr(p, "platform", "") == "myntra":
         if getattr(p, "best_coupon_code", "") and int(getattr(p, "best_coupon_savings", 0) or 0) > 0:
+            _csav_c = int(p.best_coupon_savings)
             bill["best_coupon_code"] = str(p.best_coupon_code)
-            bill["best_coupon_savings"] = int(p.best_coupon_savings)
-        for _bc in coupons:
-            if str(_bc.get("code") or "").upper() == "BANK" and int(_bc.get("savings") or _bc.get("flat_discount") or 0) > 0:
-                _bank_sav += int(_bc.get("savings") or _bc.get("flat_discount") or 0)
-        _saved_fp = int(getattr(p, "final_payable", 0) or 0)
-        if 0 < _saved_fp <= int(p.current_price or 0):
-            bill["final_payable"] = _saved_fp
+            bill["best_coupon_savings"] = _csav_c
+            bill["final_payable"] = max(0, int(p.current_price or 0) - _csav_c + bill["delivery_fee"] + bill["platform_fee"])
 
     in_stock = [s["size"] for s in sizes if s.get("in_stock")]
     oos = [s["size"] for s in sizes if not s.get("in_stock")]
@@ -3046,20 +3041,28 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         size_line = "<b>📦 In Stock</b>"
 
     sep = "─" * 24
+    plat_k = (getattr(p, "platform", "") or "").strip().lower()
     sp_val = f"₹{bill['selling_price']:,}"
+    has_cpn = bool(bill["best_coupon_code"] and bill["best_coupon_savings"] > 0)
     rec_rows = [
         f"<b>🧾 {pm['badge']} ORDER BILL</b>",
         f"<b><code>{sep}</code></b>",
-        f"<b><code>{html.escape(_receipt_line('Selling Price', sp_val, 24))}</code></b>",
     ]
-    if bill["best_coupon_code"] and bill["best_coupon_savings"] > 0:
-        c_lbl = f"Coupon ({bill['best_coupon_code'][:8]})"
-        sav_val = f"-₹{bill['best_coupon_savings']:,}"
-        rec_rows.append(f"<b><code>{html.escape(_receipt_line(c_lbl, sav_val, 24))}</code></b>")
-    if _bank_sav > 0:
-        rec_rows.append(f"<b><code>{html.escape(_receipt_line('Bank Offer', f'-₹{_bank_sav:,}', 24))}</code></b>")
-    elif coupons:
-        rec_rows.append(f"<b><code>{html.escape(_receipt_line('Coupon', 'None', 24))}</code></b>")
+    # Flipkart / Amazon: show MRP + Discount row when no coupon applies; Myntra / Ajio: Selling Price + Coupon
+    if plat_k in ("flipkart", "amazon") and (not has_cpn) and p.mrp and p.mrp > bill["selling_price"]:
+        _mrp_disc = int(p.mrp - bill["selling_price"])
+        _dpct = int(p.discount_pct or round((_mrp_disc * 100.0) / p.mrp))
+        rec_rows.append(f"<b><code>{html.escape(_receipt_line('MRP', f'₹{p.mrp:,}', 24))}</code></b>")
+        rec_rows.append(f"<b><code>{html.escape(_receipt_line(f'Discount ({_dpct}%)', f'-₹{_mrp_disc:,}', 24))}</code></b>")
+        rec_rows.append(f"<b><code>{html.escape(_receipt_line('Selling Price', sp_val, 24))}</code></b>")
+    else:
+        rec_rows.append(f"<b><code>{html.escape(_receipt_line('Selling Price', sp_val, 24))}</code></b>")
+        if has_cpn:
+            c_lbl = f"Coupon ({bill['best_coupon_code'][:8]})"
+            sav_val = f"-₹{bill['best_coupon_savings']:,}"
+            rec_rows.append(f"<b><code>{html.escape(_receipt_line(c_lbl, sav_val, 24))}</code></b>")
+        elif coupons and plat_k in ("myntra", "ajio"):
+            rec_rows.append(f"<b><code>{html.escape(_receipt_line('Coupon', 'None', 24))}</code></b>")
 
     deliv_val = "FREE" if bill["delivery_fee"] == 0 else f"₹{bill['delivery_fee']}"
     rec_rows.append(f"<b><code>{html.escape(_receipt_line('Delivery Fee', deliv_val, 24))}</code></b>")
@@ -3084,23 +3087,31 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
     _hist_badge = ""
     _atl = int(getattr(p, "all_time_low", 0) or 0)
     if getattr(p, "pre_sale_hike", False):
-        _hist_badge = "\n<b>⚠️ Pre-Sale Hike Detected</b>"
+        _hist_badge = "\n\n<b>⚠️ Pre-Sale Hike Detected</b>"
     elif _atl > 0 and p.current_price > 0 and p.current_price <= _atl:
-        _hist_badge = "\n<b>🏆 ALL-TIME LOW PRICE!</b>"
+        _hist_badge = "\n\n<b>🏆 ALL-TIME LOW PRICE!</b>"
 
     if p.mrp and p.mrp > p.current_price:
-        price_hdr = f"<b>🔥 ₹{p.current_price:,}</b> <s>₹{p.mrp:,}</s> <b>· {p.discount_pct}% OFF</b>{_hist_badge}"
+        price_hdr = f"<b>🏷️ ₹{p.current_price:,}</b> <s>₹{p.mrp:,}</s> <b>· {p.discount_pct}% OFF</b>{_hist_badge}"
     else:
         price_hdr = f"<b>🏷️ ₹{p.current_price:,}</b>{_hist_badge}"
+
+    _br_raw = (p.brand or "").strip()
+    if _br_raw and not title_clean.lower().startswith(_br_raw.lower()):
+        full_title = f"{_br_raw.upper()} {title_clean}"
+    else:
+        full_title = title_clean
+
+    col_part = f"{col_line}\n" if col_line else ""
     al_part = f"\n{al_badge}" if al_badge else ""
     return (
-        f"<b>{pm['icon']} {html.escape(p.brand.upper())} · {html.escape(pm['name'])}</b>\n"
-        f"<b>{html.escape(title_clean)}</b>\n\n"
-        f"{col_line}"
+        f"<b>{pm['icon']} {pm['badge']}</b>\n\n"
+        f"<b>{html.escape(full_title)}</b>\n\n"
+        f"{col_part}"
         f"{price_hdr}\n\n"
         f"{size_line}\n\n"
         f"{receipt_block}\n"
-        f"{al_part}\n"
+        f"{al_part}"
         f"<b>⏱️ {checked_ist}{f' · ⚡ {scrape_sec:.1f}s' if scrape_sec > 0 else ''}</b>"
     )
 

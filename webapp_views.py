@@ -1254,7 +1254,8 @@ def render_history_page(
 .ranges {{ display: flex; gap: 5px; }}
 .r-btn {{ background: var(--card2); color: var(--muted); border: 1px solid var(--border); border-radius: 9px; padding: 5px 10px; font-size: 11.5px; font-weight: 700; cursor: pointer; min-height: 31px; transition: all 0.15s ease; }}
 .r-btn.act {{ background: rgba(56,189,248,0.16); color: #7dd3fc; border-color: rgba(56,189,248,0.48); }}
-.tip {{ background: #0f172a; border: 1px solid #263348; border-radius: 11px; padding: 9px 11px; font-size: 12.5px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 42px; }}
+.tip {{ background: #0f172a; border: 1px solid #263348; border-radius: 10px; padding: 8px 10px; font-size: 11.5px; margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; gap: 6px; white-space: nowrap; overflow-x: auto; scrollbar-width: none; min-height: 36px; }}
+.tip::-webkit-scrollbar {{ display: none; }}
 .zoom-bar {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; }}
 .zoom-grp {{ display: flex; align-items: center; gap: 4px; }}
 .z-btn {{
@@ -1355,16 +1356,12 @@ def render_history_page(
       </div>
     </div>
     <div class="tip" id="tip"><span style="color:var(--muted)">Touch or pinch chart to inspect &amp; zoom</span></div>
-    <div class="zoom-bar">
+    <div class="zoom-bar" style="justify-content:flex-end">
       <div class="zoom-grp">
         <button class="z-btn" id="zOut" type="button" title="Zoom Out">－</button>
         <span class="z-lvl num" id="zLvl">1.0×</span>
         <button class="z-btn" id="zIn" type="button" title="Zoom In">＋</button>
         <button class="z-btn" id="zReset" type="button" title="Reset Zoom">↺</button>
-      </div>
-      <div class="zoom-grp">
-        <button class="z-btn act" id="modeScrub" type="button">👆 Inspect</button>
-        <button class="z-btn" id="modePan" type="button">✋ Scroll</button>
       </div>
     </div>
     <div class="chart-box" id="chartBox">
@@ -1440,9 +1437,10 @@ const W = 360, H = 216, PL = 46, PR = 12, PT = 14, PB = 24;
 let basePts = [];
 let visPts = [];
 let curDays = 0;
+let rangeStartMs = 0;
+let rangeEndMs = 0;
 let viewStart = 0;   // normalized [0..1]
 let viewEnd = 1;     // normalized [0..1]
-let dragMode = "scrub"; // "scrub" | "pan"
 let rafPending = false;
 let inertiaRaf = 0;
 
@@ -1461,13 +1459,7 @@ function clampView(s, e) {{
   viewEnd = e;
 }}
 
-function setMode(m) {{
-  dragMode = m;
-  document.getElementById("modeScrub").classList.toggle("act", m === "scrub");
-  document.getElementById("modePan").classList.toggle("act", m === "pan");
-  const box = document.getElementById("chartBox");
-  box.classList.toggle("zoomed", m === "pan" || getZoom() > 1.02);
-}}
+
 
 function scheduleDraw() {{
   if (rafPending) return;
@@ -1485,34 +1477,48 @@ function zoomBy(factor, anchorNorm = 0.5) {{
   const anchorVal = viewStart + anchorNorm * oldW;
   const ns = anchorVal - anchorNorm * newW;
   clampView(ns, ns + newW);
-  if (getZoom() > 1.05 && dragMode === "scrub") {{
-    // keep user control, just enable touch-action none for smooth pan/pinch
-    document.getElementById("chartBox").classList.add("zoomed");
-  }} else if (getZoom() <= 1.02 && dragMode === "scrub") {{
-    document.getElementById("chartBox").classList.remove("zoomed");
-  }}
+  document.getElementById("chartBox").classList.toggle("zoomed", getZoom() > 1.02);
   scheduleDraw();
 }}
 
 function resetZoom() {{
   cancelAnimationFrame(inertiaRaf);
   viewStart = 0; viewEnd = 1;
-  setMode("scrub");
+  document.getElementById("chartBox").classList.remove("zoomed");
   scheduleDraw();
 }}
 
 function setRangeDays(days) {{
   curDays = days;
   const now = Date.now();
-  let pts = DATA.points || [];
-  if (days > 0 && pts.length > 1) {{
+  const allPts = DATA.points || [];
+  let pts = allPts;
+  if (days > 0 && allPts.length >= 1) {{
     const cut = now - days * 86400000;
-    const f = pts.filter(p => p.t >= cut);
-    if (f.length >= 1) pts = f;
+    rangeStartMs = cut;
+    rangeEndMs = now;
+    const inside = allPts.filter(p => p.t >= cut);
+    let prevPt = null;
+    for (let i = allPts.length - 1; i >= 0; i--) {{
+      if (allPts[i].t < cut) {{ prevPt = allPts[i]; break; }}
+    }}
+    if (prevPt) {{
+      const dCut = new Date(cut);
+      const lblCut = dCut.toLocaleDateString("en-IN", {{day: "2-digit", month: "short"}});
+      pts = [{{...prevPt, t: cut, lbl: lblCut}}, ...inside];
+    }} else if (inside.length >= 1) {{
+      pts = inside;
+    }} else {{
+      const last = allPts[allPts.length - 1];
+      pts = [{{...last, t: cut}}, {{...last, t: now}}];
+    }}
+  }} else {{
+    rangeStartMs = allPts.length ? allPts[0].t : 0;
+    rangeEndMs = allPts.length ? allPts[allPts.length - 1].t : 0;
   }}
   basePts = pts;
   viewStart = 0; viewEnd = 1;
-  document.getElementById("chartBox").classList.toggle("zoomed", dragMode === "pan");
+  document.getElementById("chartBox").classList.remove("zoomed");
   drawChart();
 }}
 
@@ -1537,8 +1543,7 @@ document.getElementById("zReset").addEventListener("click", () => {{
   if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
   resetZoom();
 }});
-document.getElementById("modeScrub").addEventListener("click", () => setMode("scrub"));
-document.getElementById("modePan").addEventListener("click", () => setMode("pan"));
+
 
 async function loadAsyncHistory() {{
   const box = document.getElementById("histLoader");
@@ -1617,8 +1622,9 @@ function drawChart() {{
     return;
   }}
 
-  const fullT0 = basePts[0].t;
-  const fullSpan = Math.max(1, basePts[basePts.length - 1].t - fullT0);
+  const fullT0 = (curDays > 0 && rangeStartMs > 0) ? rangeStartMs : basePts[0].t;
+  const fullT1 = (curDays > 0 && rangeEndMs > fullT0) ? rangeEndMs : basePts[basePts.length - 1].t;
+  const fullSpan = Math.max(1, fullT1 - fullT0);
   const winT0 = fullT0 + viewStart * fullSpan;
   const winT1 = fullT0 + viewEnd * fullSpan;
 
@@ -1726,9 +1732,9 @@ function scrubAt(clientX) {{
 function updateTip(p) {{
   if (!p) return;
   const tip = document.getElementById("tip");
-  const cc = p.cc ? ` · 🎟️ ${{p.cc}}` : "";
-  const sz = p.sz > 0 ? ` · 📏 ${{p.sz}} sizes` : "";
-  tip.innerHTML = `<div class="num"><b style="color:#fff">₹${{p.sp.toLocaleString("en-IN")}}</b> <span style="color:var(--green)">(Payable ₹${{p.fp.toLocaleString("en-IN")}})</span></div><div style="font-size:11.5px;color:var(--muted);text-align:right">${{p.lbl}}${{cc}}${{sz}}</div>`;
+  const payPart = (p.fp > 0 && p.fp !== p.sp) ? ` <span style="color:var(--green)">(Pay ₹${{p.fp.toLocaleString("en-IN")}})</span>` : "";
+  const ccPart = p.cc ? ` · <span style="color:#fbbf24">🎟️ ${{p.cc}}</span>` : "";
+  tip.innerHTML = `<span class="num"><b style="color:#fff">₹${{p.sp.toLocaleString("en-IN")}}</b>${{payPart}}${{ccPart}}</span><span style="color:var(--muted);margin-left:auto">${{p.lbl}}</span>`;
 }}
 
 // Touch pinch-to-zoom + smooth drag pan + double-tap zoom + mouse wheel
@@ -1766,7 +1772,7 @@ function updateTip(p) {{
         return;
       }}
       lastTapTime = now;
-      if (dragMode === "pan" || getZoom() > 1.03) {{
+      if (getZoom() > 1.03) {{
         dragging = true; dragX0 = cx; lastMoveX = cx; velX = 0;
         dragStart0 = viewStart; dragEnd0 = viewEnd;
         scrubAt(cx);
@@ -1786,12 +1792,12 @@ function updateTip(p) {{
       const newW = Math.max(0.08, Math.min(1, oldW / scale));
       const anchor = pinchStart0 + pinchMidNorm * oldW;
       clampView(anchor - pinchMidNorm * newW, anchor - pinchMidNorm * newW + newW);
-      document.getElementById("chartBox").classList.toggle("zoomed", getZoom() > 1.02 || dragMode === "pan");
+      document.getElementById("chartBox").classList.toggle("zoomed", getZoom() > 1.02);
       scheduleDraw();
       e.preventDefault();
     }} else if (e.touches.length === 1) {{
       const cx = e.touches[0].clientX;
-      if (dragging && (dragMode === "pan" || getZoom() > 1.03)) {{
+      if (dragging && getZoom() > 1.03) {{
         const r = svg.getBoundingClientRect();
         const pw = Math.max(1, r.width * ((W - PL - PR) / W));
         const dxNorm = (cx - dragX0) / pw;
@@ -1828,11 +1834,11 @@ function updateTip(p) {{
   svg.addEventListener("mousedown", (e) => {{
     mDown = true;
     dragX0 = e.clientX; dragStart0 = viewStart; dragEnd0 = viewEnd;
-    if (dragMode === "scrub" && getZoom() <= 1.03) scrubAt(e.clientX);
+    if (getZoom() <= 1.03) scrubAt(e.clientX);
   }});
   window.addEventListener("mousemove", (e) => {{
     if (!mDown) return;
-    if (dragMode === "pan" || getZoom() > 1.03) {{
+    if (getZoom() > 1.03) {{
       const r = svg.getBoundingClientRect();
       const pw = Math.max(1, r.width * ((W - PL - PR) / W));
       const dxNorm = (e.clientX - dragX0) / pw;

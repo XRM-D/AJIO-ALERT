@@ -44,7 +44,7 @@ PLATFORM_META: Dict[str, Dict[str, Any]] = {
     "ajio": {"name": "Ajio", "badge": "AJIO", "icon": "🛍️"},
     "amazon": {"name": "Amazon", "badge": "AMAZON", "icon": "📦"},
     "flipkart": {"name": "Flipkart", "badge": "FLIPKART", "icon": "🛒"},
-    "myntra": {"name": "Myntra", "badge": "MYNTRA", "icon": "👗"},
+    "myntra": {"name": "Myntra", "badge": "MYNTRA", "icon": "🎗️"},
 }
 
 SUPPORTED_DOMAIN_RE = re.compile(
@@ -2684,6 +2684,56 @@ def parse_myntra_html(html_text: str, url: str, source: str = "myntra", credits_
             md_desc = f"Flat ₹{md_amt:,} off" + (f" on orders above ₹{md_min:,}" if md_min > 0 else "")
             _add_myntra_cpn(md_code, md_desc, flat_d=md_amt, min_ord=md_min)
 
+    # Fallback: extract sizes array directly from mobile SSR HTML JSON when pdpData wasn't top-level
+    if not sizes and html_text:
+        try:
+            for m_sarr in re.finditer(r'"sizes"\s*:\s*\[', html_text):
+                j0 = html_text.find("[", m_sarr.start())
+                depth, instr, esc = 0, False, False
+                raw_arr = None
+                for k in range(j0, min(len(html_text), j0 + 80000)):
+                    ch = html_text[k]
+                    if instr:
+                        if esc:
+                            esc = False
+                        elif ch == "\\":
+                            esc = True
+                        elif ch == '"':
+                            instr = False
+                    else:
+                        if ch == '"':
+                            instr = True
+                        elif ch == "[":
+                            depth += 1
+                        elif ch == "]":
+                            depth -= 1
+                            if depth == 0:
+                                raw_arr = html_text[j0:k + 1]
+                                break
+                if not raw_arr or '"label"' not in raw_arr:
+                    continue
+                arr_obj = json.loads(raw_arr)
+                if not isinstance(arr_obj, list):
+                    continue
+                tmp_sz = []
+                for sz_it in arr_obj:
+                    if not isinstance(sz_it, dict):
+                        continue
+                    lbl = str(sz_it.get("label") or sz_it.get("unifiedSize") or sz_it.get("size") or "").strip()
+                    if not lbl or len(lbl) > 16:
+                        continue
+                    avail = sz_it.get("available")
+                    if avail is None:
+                        avail = sz_it.get("inStock")
+                    if avail is None and isinstance(sz_it.get("sizeSellerData"), list):
+                        avail = any(int(sd.get("availableCount") or 0) > 0 for sd in sz_it["sizeSellerData"] if isinstance(sd, dict))
+                    tmp_sz.append({"size": lbl[:14], "in_stock": bool(avail)})
+                if tmp_sz:
+                    sizes = tmp_sz
+                    break
+        except Exception:
+            pass
+
     if not title or price <= 0:
         soup = BeautifulSoup(html_text, "html.parser")
         for prod in _extract_json_ld_products(soup):
@@ -2932,7 +2982,7 @@ async def fetch_any_product(
                             _sv = int(_it.get("savings") or 0)
                             _cd = str(_it.get("code") or "").strip()
                             _ds = str(_it.get("description") or "").strip()
-                            if not _cd and not _ds:
+                            if (not _cd and not _ds) or _cd.upper() == "BANK":
                                 continue
                             _norm_mc.append({
                                 "code": _cd or "OFFER",
