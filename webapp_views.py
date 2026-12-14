@@ -868,63 +868,185 @@ def _downsample_snapshots(points: List[dict], max_points: int = 120) -> List[dic
 
 _BASE_CSS = """
 :root {
-  --bg: #0b0f17;
-  --card: #131a26;
-  --card2: #182232;
-  --border: #1f2937;
-  --text: #f8fafc;
-  --muted: #94a3b8;
-  --green: #22c55e;
+  --bg: #faf9f5;
+  --card: #ffffff;
+  --card2: #f0eee8;
+  --border: #dedbd2;
+  --text: #141413;
+  --muted: #4a4842;
+  --green: #15803d;
+  --cyan: #0369a1;
+  --amber: #b45309;
+  --red: #b91c1c;
+  --purple: #6d28d9;
+}
+html.dark {
+  --bg: #0e0e0d;
+  --card: #171715;
+  --card2: #22211e;
+  --border: #2e2d28;
+  --text: #f6f5f0;
+  --muted: #bab7ad;
+  --green: #34d399;
   --cyan: #38bdf8;
-  --amber: #f59e0b;
-  --red: #ef4444;
-  --purple: #a855f7;
+  --amber: #fbbf24;
+  --red: #f87171;
+  --purple: #c084fc;
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body {
   margin: 0; padding: 0;
   background: var(--bg); color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-  font-size: 14px; line-height: 1.45;
+  font-size: 14.5px; font-weight: 600; line-height: 1.45;
   overflow-x: hidden;
+  transition: background 0.16s ease, color 0.16s ease;
 }
 .num { font-variant-numeric: tabular-nums; }
 .wrap { max-width: 640px; margin: 0 auto; padding: 12px 12px 92px; }
 .card {
   background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 14px;
+  border: 1.5px solid var(--border);
+  border-radius: 10px;
   padding: 14px;
   margin-bottom: 12px;
 }
 .badge {
   display: inline-flex; align-items: center; gap: 4px;
-  font-size: 11px; font-weight: 700; letter-spacing: 0.02em;
-  padding: 3px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 800; letter-spacing: 0.02em;
+  padding: 3px 8px; border-radius: 6px;
   text-transform: uppercase;
 }
-.pill-green { background: rgba(34,197,94,0.16); color: #4ade80; border: 1px solid rgba(34,197,94,0.35); }
-.pill-amber { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35); }
-.pill-cyan  { background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.35); }
-.pill-red   { background: rgba(239,68,68,0.16); color: #f87171; border: 1px solid rgba(239,68,68,0.35); }
+.pill-green { background: rgba(21,128,61,0.14); color: var(--green); border: 1px solid var(--green); }
+.pill-amber { background: rgba(180,83,9,0.14); color: var(--amber); border: 1px solid var(--amber); }
+.pill-cyan  { background: rgba(3,105,161,0.14); color: var(--cyan); border: 1px solid var(--cyan); }
+.pill-red   { background: rgba(185,28,28,0.14); color: var(--red); border: 1px solid var(--red); }
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  min-height: 44px; padding: 0 14px; border-radius: 12px;
-  font-weight: 700; font-size: 14px; border: none; cursor: pointer;
+  min-height: 44px; padding: 0 14px; border-radius: 8px;
+  font-weight: 800; font-size: 14.5px; border: none; cursor: pointer;
   text-decoration: none; color: #fff;
-  transition: transform 0.12s ease, opacity 0.12s ease;
+  transition: transform 0.1s ease, opacity 0.1s ease;
 }
-.btn:active { transform: scale(0.98); opacity: 0.9; }
-.btn-buy { background: linear-gradient(135deg, #22c55e, #16a34a); color: #04130a; }
-.btn-hist { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; }
+.btn:active { transform: scale(0.98); opacity: 0.92; }
+.btn-buy { background: var(--green); color: #ffffff; }
+.btn-hist { background: var(--card2); color: var(--text); border: 1.5px solid var(--border); }
+.theme-tog {
+  position: fixed; top: 10px; right: 12px; z-index: 60;
+  background: var(--card); color: var(--text); border: 1.5px solid var(--border);
+  border-radius: 7px; padding: 5px 10px; font-size: 12px; font-weight: 800; cursor: pointer;
+}
 .toast {
   position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%) translateY(16px);
-  background: #1e293b; color: #f8fafc; border: 1px solid #334155;
-  padding: 8px 14px; border-radius: 999px; font-size: 12px; font-weight: 600;
+  background: var(--text); color: var(--bg); border: 1.5px solid var(--border);
+  padding: 9px 15px; border-radius: 8px; font-size: 13px; font-weight: 800;
   opacity: 0; pointer-events: none; transition: all 0.2s ease; z-index: 99;
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 """
+
+
+def _get_cached_buyhatke_history(product_url: str) -> Optional[Dict[str, object]]:
+    """Returns cached external history immediately (0ms) or None if not yet cached."""
+    clean_u = _clean_product_url_for_history(product_url)
+    if not clean_u:
+        return {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
+    cached = _HIST_CACHE.get(clean_u)
+    if cached and (time.time() - cached[0]) < cached[1]:
+        return cached[2]
+    return None
+
+
+def _build_local_points(db, prod: Product) -> List[dict]:
+    rows = (
+        db.query(
+            PriceSnapshot.selling_price,
+            PriceSnapshot.final_payable,
+            PriceSnapshot.mrp,
+            PriceSnapshot.best_coupon_code,
+            PriceSnapshot.in_stock_sizes,
+            PriceSnapshot.recorded_at,
+        )
+        .filter(PriceSnapshot.product_id == prod.id)
+        .order_by(PriceSnapshot.recorded_at.desc())
+        .limit(400)
+        .all()
+    )
+    rows.reverse()
+    points: List[dict] = []
+    for sp, fp, mrp_v, ccode, sz_json, rec_at in rows:
+        try:
+            sz_list = json.loads(sz_json or "[]")
+            sz_cnt = len(sz_list) if isinstance(sz_list, list) else 0
+        except Exception:
+            sz_cnt = 0
+        sp_i = int(sp or 0)
+        if sp_i <= 0:
+            continue
+        raw_fp = int(fp or 0)
+        fp_i = raw_fp if (raw_fp >= int(sp_i * 0.25)) else sp_i
+        points.append({
+            "t": _to_epoch_ms(rec_at),
+            "lbl": _fmt_ist(rec_at),
+            "sp": sp_i,
+            "fp": fp_i,
+            "cc": str(ccode or "")[:32],
+            "sz": sz_cnt,
+        })
+    if not points and int(prod.current_price or 0) > 0:
+        cur_p = int(prod.current_price or 0)
+        raw_fp0 = int(prod.final_payable or 0)
+        points.append({
+            "t": _to_epoch_ms(prod.last_checked_at or datetime.now(timezone.utc)),
+            "lbl": _fmt_ist(prod.last_checked_at or datetime.now(timezone.utc)),
+            "sp": cur_p,
+            "fp": raw_fp0 if raw_fp0 >= int(cur_p * 0.25) else cur_p,
+            "cc": str(prod.best_coupon_code or "")[:32],
+            "sz": 0,
+        })
+    return points
+
+
+def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
+    """Async JSON endpoint payload for /history_data so /history renders in <50ms with a live % loader."""
+    t0 = time.monotonic()
+    prod = db.query(Product).filter(Product.id == product_id).first()
+    if not prod:
+        return None
+    points = _build_local_points(db, prod)
+    _cached_bh = _get_cached_buyhatke_history(prod.url)
+    need_async_hist = _cached_bh is None
+    bh_data = _cached_bh if _cached_bh is not None else {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
+    bh_pts = list(bh_data.get("points") or [])
+    bh_compare = list(bh_data.get("compare") or [])
+    has_bh = (len(bh_pts) >= 2) or (int(bh_data.get("atl") or 0) > 0 and int(bh_data.get("ath") or 0) > 0)
+    if has_bh:
+        first_dmrx_t = points[0]["t"] if points else 10**15
+        points = [bp for bp in bh_pts if bp["t"] < first_dmrx_t] + points
+    points = _downsample_snapshots(points, max_points=120)
+
+    cur = int(prod.current_price or 0)
+    atl = int(prod.all_time_low or 0) or cur
+    ath = int(prod.all_time_high or 0) or cur
+    avg = int(prod.avg_price or 0) or cur
+    bh_atl = int(bh_data.get("atl") or 0)
+    bh_ath = int(bh_data.get("ath") or 0)
+    bh_avg = int(bh_data.get("avg") or 0)
+    if bh_atl > 0 and (atl <= 0 or bh_atl < atl):
+        atl = bh_atl
+    if bh_ath > 0 and bh_ath > ath:
+        ath = bh_ath
+    if bh_avg > 0 and (has_bh or avg <= 0):
+        avg = bh_avg
+    return {
+        "points": points,
+        "atl": atl,
+        "ath": ath,
+        "avg": avg,
+        "compare": bh_compare,
+        "has_bh": has_bh,
+        "elapsed_s": round(time.monotonic() - t0, 1),
+    }
 
 
 def render_history_page(
@@ -1119,7 +1241,7 @@ def render_history_page(
         "points": points,
         "avg": avg,
         "atl": atl,
-        "buyUrl": buy_url,
+        "buyUrl": buy_url, "needAsync": need_async_hist,
     })
 
     return f"""<!DOCTYPE html>
@@ -1200,9 +1322,9 @@ def render_history_page(
   </div>
 
   <div class="kpi-grid">
-    <div class="kpi"><div class="kpi-lbl">🏆 All-Time Low</div><div class="kpi-val num" style="color:var(--green)">₹{atl:,}</div><div class="kpi-sub">Best recorded price</div></div>
-    <div class="kpi"><div class="kpi-lbl">📈 All-Time High</div><div class="kpi-val num" style="color:var(--amber)">₹{ath:,}</div><div class="kpi-sub">Peak recorded price</div></div>
-    <div class="kpi"><div class="kpi-lbl">📊 Average Price</div><div class="kpi-val num" style="color:var(--cyan)">₹{avg:,}</div><div class="kpi-sub">Historical mean</div></div>
+    <div class="kpi"><div class="kpi-lbl">🏆 All-Time Low</div><div class="kpi-val num" id="kpiAtl" style="color:var(--green)">₹{atl:,}</div><div class="kpi-sub">Best recorded price</div></div>
+    <div class="kpi"><div class="kpi-lbl">📈 All-Time High</div><div class="kpi-val num" id="kpiAth" style="color:var(--amber)">₹{ath:,}</div><div class="kpi-sub">Peak recorded price</div></div>
+    <div class="kpi"><div class="kpi-lbl">📊 Average Price</div><div class="kpi-val num" id="kpiAvg" style="color:var(--cyan)">₹{avg:,}</div><div class="kpi-sub">Historical mean</div></div>
     <div class="kpi"><div class="kpi-lbl">🧾 Final Payable</div><div class="kpi-val num">₹{fp:,}</div><div class="kpi-sub">{fp_sub}</div></div>
   </div>
 
@@ -1214,6 +1336,15 @@ def render_history_page(
         <button class="r-btn" data-d="30">30D</button>
         <button class="r-btn" data-d="90">90D</button>
         <button class="r-btn act" data-d="0">ALL</button>
+      </div>
+    </div>
+    <div id="histLoader" style="display:none;padding:12px 10px 14px;border-radius:8px;background:var(--card2);border:1px solid var(--border);margin-bottom:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;font-weight:800;margin-bottom:7px">
+        <span id="histLoadTxt">⚡ Scraping price history...</span>
+        <span id="histLoadPct" class="num" style="color:var(--green)">12%</span>
+      </div>
+      <div style="height:8px;border-radius:99px;background:var(--border);overflow:hidden">
+        <div id="histLoadBar" style="height:100%;width:12%;background:var(--green);border-radius:99px;transition:width .25s ease"></div>
       </div>
     </div>
     <div class="tip" id="tip"><span style="color:var(--muted)">Touch or drag chart to inspect points</span></div>
@@ -1242,6 +1373,7 @@ def render_history_page(
     <button class="btn btn-buy" onclick="openBuy()">🛒 Buy on {html.escape(sm['name'])}</button>
   </div>
 </div>
+<button class="theme-tog" id="themeTog" type="button" onclick="toggleHistTheme()">🌙 Dark</button>
 <div class="toast" id="toast">Copied!</div>
 
 <script>
@@ -1250,15 +1382,28 @@ const tg = window.Telegram && window.Telegram.WebApp;
 document.addEventListener("DOMContentLoaded", () => {{
   if (tg) {{
     tg.ready(); tg.expand();
-    try {{ tg.setHeaderColor("#0b0f17"); tg.setBackgroundColor("#0b0f17"); }} catch(e) {{}}
+    applyHistTheme((() => {{ try {{ return localStorage.getItem("dmrx_theme") === "dark"; }} catch(e) {{ return false; }} }})());
     if (["dash", "app"].includes(new URLSearchParams(location.search).get("from"))) {{
       tg.BackButton.show();
       tg.BackButton.onClick(() => history.back());
     }}
   }}
   renderChart(0);
+  if (DATA.needAsync) loadAsyncHistory();
 }});
 
+function applyHistTheme(dark) {{
+  document.documentElement.classList.toggle("dark", !!dark);
+  try {{ localStorage.setItem("dmrx_theme", dark ? "dark" : "light"); }} catch(e) {{}}
+  const b = document.getElementById("themeTog");
+  if (b) b.textContent = dark ? "☀️ Light" : "🌙 Dark";
+  if (tg) {{
+    const bg = dark ? "#0e0e0d" : "#faf9f5";
+    try {{ tg.setHeaderColor(bg); tg.setBackgroundColor(bg); }} catch(e) {{}}
+  }}
+}}
+function toggleHistTheme() {{ applyHistTheme(!document.documentElement.classList.contains("dark")); }}
+applyHistTheme((() => {{ try {{ return localStorage.getItem("dmrx_theme") === "dark"; }} catch(e) {{ return false; }} }})());
 function showToast(msg) {{
   const t = document.getElementById("toast");
   t.textContent = msg; t.classList.add("show");
@@ -1289,6 +1434,58 @@ document.getElementById("ranges").addEventListener("click", (e) => {{
   if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
   renderChart(parseInt(b.dataset.d, 10) || 0);
 }});
+
+
+async function loadAsyncHistory() {{
+  const box = document.getElementById("histLoader");
+  const txt = document.getElementById("histLoadTxt");
+  const pct = document.getElementById("histLoadPct");
+  const bar = document.getElementById("histLoadBar");
+  if (!box) return;
+  box.style.display = "block";
+  let p = 14, tStart = performance.now();
+  const steps = [
+    [28, "⚡ Connecting to price archive..."],
+    [54, "📉 Fetching multi-month history..."],
+    [78, "📊 Computing ATL, ATH & Average..."],
+    [92, "✨ Finalizing price chart..."]
+  ];
+  const iv = setInterval(() => {{
+    p = Math.min(95, p + (p < 55 ? 7 : p < 82 ? 4 : 1.5));
+    const elS = ((performance.now() - tStart) / 1000).toFixed(1);
+    const st = steps.find(x => p <= x[0]) || steps[steps.length - 1];
+    txt.textContent = `${{st[1]}} (${{elS}}s)`;
+    pct.textContent = `${{Math.round(p)}}%`;
+    bar.style.width = `${{Math.round(p)}}%`;
+  }}, 260);
+  try {{
+    const r = await fetch("/history_data" + location.search, {{cache: "no-store"}});
+    const d = await r.json();
+    clearInterval(iv);
+    const totalS = d.elapsed_s != null ? d.elapsed_s : ((performance.now() - tStart) / 1000).toFixed(1);
+    pct.textContent = "100%";
+    bar.style.width = "100%";
+    txt.textContent = `✅ History synced in ${{totalS}}s`;
+    if (d && Array.isArray(d.points) && d.points.length) {{
+      DATA.points = d.points;
+      if (d.avg > 0) DATA.avg = d.avg;
+      const eAtl = document.getElementById("kpiAtl");
+      const eAth = document.getElementById("kpiAth");
+      const eAvg = document.getElementById("kpiAvg");
+      if (eAtl && d.atl > 0) eAtl.textContent = "₹" + Number(d.atl).toLocaleString("en-IN");
+      if (eAth && d.ath > 0) eAth.textContent = "₹" + Number(d.ath).toLocaleString("en-IN");
+      if (eAvg && d.avg > 0) eAvg.textContent = "₹" + Number(d.avg).toLocaleString("en-IN");
+      const actBtn = document.querySelector(".r-btn.act");
+      renderChart(actBtn ? (parseInt(actBtn.dataset.d, 10) || 0) : 0);
+    }}
+    setTimeout(() => {{ box.style.display = "none"; }}, 1400);
+  }} catch (e) {{
+    clearInterval(iv);
+    txt.textContent = "⚠️ Live history unavailable — showing tracked points";
+    pct.textContent = "";
+    setTimeout(() => {{ box.style.display = "none"; }}, 2200);
+  }}
+}}
 
 function renderChart(days) {{
   const svg = document.getElementById("chartSvg");

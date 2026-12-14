@@ -2272,12 +2272,43 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
                         img_t = a.find("img")
                         raw_a_txt = _clean_html_text(a.get_text(" ", strip=True))
                         clean_a_txt = re.sub(r"out\s*of\s*stock|currently\s*unavailable|sold\s*out", "", raw_a_txt, flags=re.IGNORECASE).strip()
+                        # Build pid->color map from Flipkart embedded JSON once per page
+                        if "_fk_pid_color_map" not in locals():
+                            _fk_pid_color_map = {}
+                            for _pm in re.finditer(
+                                r'"pid"\s*:\s*"([A-Z0-9]{10,20})"[^{}]{0,400}?"(?:color|colour|value|label|name)"\s*:\s*"([A-Za-z][A-Za-z0-9 /&+-]{1,28})"',
+                                html_text,
+                            ):
+                                _cand_m = _clean_color_label(_pm.group(2), href="")
+                                if _cand_m and not _SIZE_TOKEN_RE.match(_cand_m):
+                                    _fk_pid_color_map[_pm.group(1).upper()] = _cand_m
+                            for _pm2 in re.finditer(
+                                r'"(?:value|color|colour)"\s*:\s*"([A-Za-z][A-Za-z0-9 /&+-]{1,28})"[^{}]{0,400}?"pid"\s*:\s*"([A-Z0-9]{10,20})"',
+                                html_text,
+                            ):
+                                _p_up = _pm2.group(2).upper()
+                                if _p_up not in _fk_pid_color_map:
+                                    _cand_m2 = _clean_color_label(_pm2.group(1), href="")
+                                    if _cand_m2 and not _SIZE_TOKEN_RE.match(_cand_m2):
+                                        _fk_pid_color_map[_p_up] = _cand_m2
+
+                        _href_pid_m = re.search(r"[?&]pid=([A-Z0-9]{10,20})", href, re.I)
+                        _href_pid_up = _href_pid_m.group(1).upper() if _href_pid_m else ""
+                        _par_txt = ""
+                        if a.parent and a.parent.name in ("li", "div", "span"):
+                            _pt_raw = _clean_html_text(a.parent.get_text(" ", strip=True))
+                            _par_txt = re.sub(r"out\s*of\s*stock|currently\s*unavailable|sold\s*out", "", _pt_raw, flags=re.IGNORECASE).strip()
+                            if len(_par_txt) > 32:
+                                _par_txt = ""
+
                         c_lbl = ""
                         for _raw_c in (
+                            _fk_pid_color_map.get(_href_pid_up, ""),
                             a.get("title"),
                             a.get("aria-label"),
                             a.get("data-tooltip"),
                             clean_a_txt,
+                            _par_txt,
                             (img_t.get("alt") if img_t else ""),
                         ):
                             _cand_c = _clean_color_label(str(_raw_c or ""), href="")

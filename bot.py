@@ -15,7 +15,7 @@ import hashlib
 import hmac
 from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlparse, urlsplit, urlunsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from webapp_views import render_dashboard_page, render_history_page
+from webapp_views import get_history_data_json, render_dashboard_page, render_history_page
 import webapp_app
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -918,6 +918,19 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 self._send_bytes(200, html_out.encode("utf-8"), "text/html; charset=utf-8", sec_headers)
                 return
 
+            if path == "/history_data":
+                pid = int((qs.get("pid") or ["0"])[0])
+                sig = (qs.get("sig") or [""])[0]
+                if pid <= 0 or not _verify_webapp_token("hist", pid, sig):
+                    self._send_bytes(403, b'{"error":"Invalid or expired link."}', "application/json; charset=utf-8", sec_headers)
+                    return
+                data_out = get_history_data_json(db, pid)
+                if data_out is None:
+                    self._send_bytes(404, b'{"error":"Product not found."}', "application/json; charset=utf-8", sec_headers)
+                    return
+                self._send_bytes(200, json.dumps(data_out, separators=(",", ":"), ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", sec_headers)
+                return
+
             if path == "/dashboard":
                 cid = int((qs.get("cid") or ["0"])[0])
                 sig = (qs.get("sig") or [""])[0]
@@ -1050,7 +1063,11 @@ def start_monitor_ticker(app: Application) -> None:
 
 
 # ==================== CORE SCRAPE & FORMATTERS ====================
+_LAST_SCRAPE_SEC: Dict[int, float] = {}
+
+
 async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None, trigger: str = "TRACK", title_hint: str = "", product_id: Optional[int] = None) -> Product:
+    _t0_scrape = time.monotonic()
     sapi_keys = _get_scraperapi_keys(db)
     _prev_p_obj = db.query(Product).filter(Product.id == product_id).first() if product_id else None
     _prev_price_v = int(_prev_p_obj.current_price or 0) if _prev_p_obj else None
@@ -1228,6 +1245,31 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
             details=det,
             credits_used=cr_used,
         )
+    _LAST_SCRAPE_SEC[prod.id] = max(0.1, round(time.monotonic() - _t0_scrape, 1))
+    # Sync discovered real colour name back into sibling colour products' colors_json
+    try:
+        _real_col = (getattr(prod, "color", "") or "").strip()
+        if _real_col and not _real_col.lower().startswith("colour ") and _real_col.lower() not in ("image", "default", "current"):
+            _p_cols = json.loads(getattr(prod, "colors_json", "[]") or "[]")
+            _sib_skus = {str(c.get("sku") or "").strip() for c in _p_cols if isinstance(c, dict) and c.get("sku")}
+            if _sib_skus:
+                _sibs = db.query(Product).filter(Product.sku.in_(list(_sib_skus))).all()
+                _dirty = False
+                for _sp in _sibs:
+                    _sc_list = json.loads(getattr(_sp, "colors_json", "[]") or "[]")
+                    _changed = False
+                    for _sc in _sc_list:
+                        if isinstance(_sc, dict) and str(_sc.get("sku") or "").lower() == (prod.sku or "").lower():
+                            if str(_sc.get("color") or "").strip() != _real_col:
+                                _sc["color"] = _real_col[:40]
+                                _changed = True
+                    if _changed:
+                        _sp.colors_json = json.dumps(_sc_list, ensure_ascii=False)
+                        _dirty = True
+                if _dirty:
+                    db.commit()
+    except Exception:
+        pass
     return prod
 
 
@@ -2859,6 +2901,8 @@ def _clean_display_title(brand: str, title: str, max_len: int = 65) -> str:
 
 
 def format_product_card(p: Product, db=None, selected_coupon: str = "", active_alert: Optional[Alert] = None, scrape_sec: float = 0.0) -> str:
+    if not scrape_sec or scrape_sec <= 0:
+        scrape_sec = _LAST_SCRAPE_SEC.get(getattr(p, "id", 0), 0.0)
     sizes = json.loads(p.sizes_json or "[]")
     coupons = json.loads(p.coupons_json or "[]")
     is_oos = is_product_out_of_stock(sizes)
@@ -3073,9 +3117,26 @@ def _render_color_picker_rich_bundle(p: Product) -> Tuple[str, str, InlineKeyboa
     fb_lines = []
 
     _junk_c = {"image", "img", "photo", "picture", "thumbnail", "swatch", "product", "product image", "current", "default", "na", "none"}
+    _db_col_map: Dict[str, str] = {}
+    try:
+        _c_skus = [str(c.get("sku") or "").strip() for c in colors[:16] if isinstance(c, dict) and c.get("sku")]
+        if _c_skus:
+            _cdb = SessionLocal()
+            try:
+                for _sp in _cdb.query(Product.sku, Product.color).filter(Product.sku.in_(_c_skus)).all():
+                    _scn = str(_sp[1] or "").strip()
+                    if _scn and _scn.lower() not in _junk_c and not _scn.lower().startswith("colour "):
+                        _db_col_map[str(_sp[0] or "").lower()] = _scn
+            finally:
+                _cdb.close()
+    except Exception:
+        pass
     for idx, c in enumerate(colors[:16]):
-        is_sel = (str(c.get("sku") or "").lower() == (p.sku or "").lower()) or bool(c.get("selected"))
+        _c_sku_l = str(c.get("sku") or "").lower()
+        is_sel = (_c_sku_l == (p.sku or "").lower()) or bool(c.get("selected"))
         raw_cn = str(c.get("color") or "").strip()
+        if (not raw_cn or raw_cn.lower() in _junk_c or raw_cn.lower().startswith("colour ")) and _c_sku_l in _db_col_map:
+            raw_cn = _db_col_map[_c_sku_l]
         if not raw_cn or raw_cn.lower() in _junk_c or raw_cn.lower().startswith("image"):
             raw_cn = cur_col if (is_sel and cur_col and cur_col.lower() not in _junk_c) else f"Colour {idx + 1}"
         cname = raw_cn[:22]
@@ -3150,6 +3211,8 @@ def format_product_card_rich(
     scrape_sec: float = 0.0,
 ) -> str:
     """Clean, Minimal Executive Product Card: Crisp Spec Table + Scrape Time + Conditional Coupon/Colour."""
+    if not scrape_sec or scrape_sec <= 0:
+        scrape_sec = _LAST_SCRAPE_SEC.get(getattr(p, "id", 0), 0.0)
     sizes = json.loads(p.sizes_json or "[]")
     coupons = json.loads(p.coupons_json or "[]")
     colors = json.loads(getattr(p, "colors_json", "[]") or "[]")
