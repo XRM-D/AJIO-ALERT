@@ -3020,9 +3020,13 @@ def _render_color_picker_rich_bundle(p: Product) -> Tuple[str, str, InlineKeyboa
     tbl_rows = ["<tr><th><b>Colour</b></th><th><b>Status</b></th></tr>"]
     fb_lines = []
 
+    _junk_c = {"image", "img", "photo", "picture", "thumbnail", "swatch", "product", "product image", "current", "default", "na", "none"}
     for idx, c in enumerate(colors[:16]):
-        cname = str(c.get("color") or c.get("sku") or f"Colour {idx + 1}")[:22]
         is_sel = (str(c.get("sku") or "").lower() == (p.sku or "").lower()) or bool(c.get("selected"))
+        raw_cn = str(c.get("color") or "").strip()
+        if not raw_cn or raw_cn.lower() in _junk_c or raw_cn.lower().startswith("image"):
+            raw_cn = cur_col if (is_sel and cur_col and cur_col.lower() not in _junk_c) else f"Colour {idx + 1}"
+        cname = raw_cn[:22]
         c_stock = (not cur_oos) if is_sel else c.get("in_stock")
 
         if c_stock is True:
@@ -3055,19 +3059,23 @@ def _render_color_picker_rich_bundle(p: Product) -> Tuple[str, str, InlineKeyboa
         styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
     ])
 
+    _clean_t = p.title or ""
+    if p.brand and _clean_t.lower().startswith(p.brand.lower()):
+        _clean_t = _clean_t[len(p.brand):].lstrip(" -·:|")
+    _disp_t = (_clean_t[:60].rsplit(" ", 1)[0] + "…") if len(_clean_t) > 60 else _clean_t
     rich_html = (
-        f"<p><b>COLOURS  ·  {len(colors)} AVAILABLE</b></p>"
-        f"<p><b>{html.escape(p.brand.upper())} · {html.escape(p.title[:52])}</b></p>"
-        f"<p><b>{html.escape(pm['name'])}  ·  Current: {html.escape(cur_col)}</b></p>"
+        f"<p><b>🎨 COLOURS  ·  {len(colors)} AVAILABLE</b></p>"
+        f"<p><b>{pm['icon']} {html.escape(p.brand.upper())} — {html.escape(_disp_t)}</b></p>"
+        f"<p><b>{html.escape(pm['name'])}  ·  Selected: {html.escape(cur_col)}</b></p>"
         f"<table>{''.join(tbl_rows)}</table>"
-        f"<p><b>Tap a colour to view live price &amp; sizes.</b></p>"
+        f"<p><b>Tap any colour below to view live price &amp; sizes.</b></p>"
     )
     fallback_html = (
-        f"<b>COLOURS  ·  {len(colors)} AVAILABLE</b>\n"
-        f"<b>{html.escape(p.brand.upper())} · {html.escape(p.title[:52])}</b>\n"
-        f"<b>{html.escape(pm['name'])}  ·  Current: {html.escape(cur_col)}</b>\n\n"
+        f"<b>🎨 COLOURS  ·  {len(colors)} AVAILABLE</b>\n"
+        f"<b>{pm['icon']} {html.escape(p.brand.upper())} — {html.escape(_disp_t)}</b>\n"
+        f"<b>{html.escape(pm['name'])}  ·  Selected: {html.escape(cur_col)}</b>\n\n"
         f"<blockquote>" + "\n".join(fb_lines) + "</blockquote>\n"
-        f"<b>Tap a colour to view live price &amp; sizes.</b>"
+        f"<b>Tap any colour below to view live price &amp; sizes.</b>"
     )
     return rich_html, fallback_html, InlineKeyboardMarkup(rows)
 
@@ -6110,35 +6118,67 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         f"<b>⚡ Scraping {len(colors)} colours live...</b>",
                         parse_mode=ParseMode.HTML,
                     )
-                    sem = asyncio.Semaphore(3)
+                    sem = asyncio.Semaphore(5)
                     results_lines = []
                     btn_rows = []
+                    _junk_c2 = {"image", "img", "photo", "picture", "thumbnail", "swatch", "product", "product image", "current", "default", "na", "none"}
+                    _p_fresh = bool(p.last_checked_at and (datetime.now(timezone.utc) - _as_utc(p.last_checked_at)) < timedelta(minutes=3))
 
-                    async def _scrape_col(c_item):
-                        c_nm = str(c_item.get("color") or c_item.get("sku") or "Colour")
-                        c_u = str(c_item.get("url") or f"https://www.ajio.com/p/{c_item.get('sku', '')}")
+                    async def _scrape_col(c_idx, c_item):
+                        c_nm = str(c_item.get("color") or "").strip()
+                        c_sku = str(c_item.get("sku") or "").strip()
+                        c_u = str(c_item.get("url") or f"https://www.ajio.com/p/{c_sku}")
+                        is_cur = (c_sku.lower() == (p.sku or "").lower()) or bool(c_item.get("selected"))
                         async with sem:
                             cdb = SessionLocal()
                             try:
-                                cp = await upsert_and_scrape_product(cdb, c_u, chat_id=chat_id, trigger="COLOR_SWITCH")
+                                if is_cur and _p_fresh:
+                                    cp = cdb.query(Product).filter(Product.id == p.id).first()
+                                else:
+                                    cp = await upsert_and_scrape_product(cdb, c_u, chat_id=chat_id, trigger="COLOR_SWITCH")
+                                real_col = (getattr(cp, "color", "") or "").strip()
+                                if real_col and real_col.lower() not in _junk_c2 and not real_col.lower().startswith("image"):
+                                    disp_col = real_col[:24]
+                                elif c_nm and c_nm.lower() not in _junk_c2 and not c_nm.lower().startswith("image"):
+                                    disp_col = c_nm[:24]
+                                else:
+                                    disp_col = f"Colour {c_idx + 1}"
                                 szs = json.loads(cp.sizes_json or "[]")
-                                if is_product_out_of_stock(szs):
+                                is_cp_oos = is_product_out_of_stock(szs)
+                                if is_cp_oos:
                                     st = "⛔ Sold Out"
                                 else:
-                                    in_sz = [s["size"] for s in szs if s.get("in_stock")][:5]
-                                    st = f"🟢 ₹{cp.final_payable:,} ({', '.join(in_sz) if in_sz else 'In Stock'})"
-                                return (True, cp.id, c_nm, st)
+                                    in_sz = [s["size"] for s in szs if s.get("in_stock") and str(s.get("size") or "").lower() not in ("one size", "os", "free size")][:5]
+                                    st = f"🟢 ₹{cp.final_payable:,} ({', '.join(in_sz)})" if in_sz else f"🟢 ₹{cp.final_payable:,} · In Stock"
+                                return (True, cp.id, disp_col, st, not is_cp_oos, c_idx)
                             except Exception as exc:
-                                return (False, 0, c_nm, f"❌ {str(exc)[:45]}")
+                                fallback_nm = c_nm if (c_nm and c_nm.lower() not in _junk_c2) else f"Colour {c_idx + 1}"
+                                return (False, 0, fallback_nm, f"❌ {str(exc)[:45]}", None, c_idx)
                             finally:
                                 cdb.close()
 
-                    res_list = await asyncio.gather(*(_scrape_col(c) for c in colors[:12]))
+                    res_list = await asyncio.gather(*(_scrape_col(i, c) for i, c in enumerate(colors[:12])))
+                    # Persist discovered real colour names & stock status back into p.colors_json!
+                    try:
+                        changed_cols = False
+                        for ok, _cpid, cnm, _st, c_in_st, c_idx in res_list:
+                            if ok and 0 <= c_idx < len(colors):
+                                if cnm and not cnm.startswith("Colour "):
+                                    colors[c_idx]["color"] = cnm
+                                    changed_cols = True
+                                if c_in_st is not None:
+                                    colors[c_idx]["in_stock"] = c_in_st
+                                    changed_cols = True
+                        if changed_cols:
+                            p.colors_json = json.dumps(colors)
+                            db.commit()
+                    except Exception:
+                        pass
                     ok_c = 0
                     eff_plat = getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio"
                     pm = get_platform_meta(eff_plat)
                     tbl_rows = ["<tr><th><b>Colour</b></th><th><b>Live Stock &amp; Price</b></th></tr>"]
-                    for ok, cpid, cnm, st in res_list:
+                    for ok, cpid, cnm, st, _cst, _ci in res_list:
                         results_lines.append(f"<b>• {html.escape(cnm)}: {html.escape(st)}</b>")
                         tbl_rows.append(f"<tr><td><b>{html.escape(cnm[:20])}</b></td><td><b>{html.escape(st)}</b></td></tr>")
                         if ok:

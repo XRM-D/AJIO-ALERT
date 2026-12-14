@@ -8,12 +8,150 @@ from __future__ import annotations
 
 import html
 import json
+import re
+import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from database import Alert, PriceSnapshot, Product, UserWatch
 
 IST = timezone(timedelta(hours=5, minutes=30))
+
+
+_BUYHATKE_CACHE: Dict[str, Tuple[float, Dict[str, object]]] = {}
+_BUYHATKE_TTL_SEC = 21600.0  # 6 hours
+
+
+def _parse_buyhatke_html(raw_html: str) -> Dict[str, object]:
+    """
+    Extracts historical price points, ATL/ATH/Avg stats, and cross-store compare offers
+    from BuyHatke's SSR SvelteKit HTML (0 credits, pure stdlib).
+    """
+    out: Dict[str, object] = {
+        "points": [],
+        "atl": 0,
+        "ath": 0,
+        "avg": 0,
+        "deal_score": None,
+        "compare": [],
+    }
+    if not raw_html or len(raw_html) < 400:
+        return out
+
+    pts_map: Dict[int, int] = {}
+
+    # 1) Extract [timestamp, price] pairs (Highcharts / SvelteKit price series)
+    for m in re.finditer(r"\[\s*(\d{10,13})\s*,\s*(\d{2,7}(?:\.\d+)?)\s*\]", raw_html):
+        ts_raw = int(m.group(1))
+        pr_val = int(round(float(m.group(2))))
+        if pr_val < 10 or pr_val > 5_000_000:
+            continue
+        ts_ms = ts_raw * 1000 if ts_raw < 10_000_000_000 else ts_raw
+        # Sanity check: between 2020-01-01 and 2032-01-01
+        if 1577836800000 <= ts_ms <= 1956528000000:
+            pts_map[ts_ms] = pr_val
+
+    # 2) Extract ISO-date price objects e.g. {"date":"2026-10-12","price":2847} or {x:"2026-10-12",y:2847}
+    if len(pts_map) < 3:
+        for m in re.finditer(
+            r'["\']?(?:date|time|x|recordedAt)["\']?\s*:\s*["\'](\d{4}-\d{2}-\d{2}[^"\']{0,16})["\']\s*,\s*["\']?(?:price|y|value|sellingPrice)["\']?\s*:\s*(\d{2,7})',
+            raw_html,
+            re.IGNORECASE,
+        ):
+            try:
+                d_str = m.group(1)[:10]
+                dt = datetime.strptime(d_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                pr_val = int(m.group(2))
+                if 10 <= pr_val <= 5_000_000:
+                    pts_map[int(dt.timestamp() * 1000)] = pr_val
+            except Exception:
+                continue
+
+    if pts_map:
+        sorted_pts = []
+        for ts_ms in sorted(pts_map.keys()):
+            dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+            pr_val = pts_map[ts_ms]
+            sorted_pts.append({
+                "t": ts_ms,
+                "lbl": _fmt_ist(dt),
+                "sp": pr_val,
+                "fp": pr_val,
+                "cc": "",
+                "sz": 0,
+                "src": "bh",
+            })
+        out["points"] = sorted_pts
+        vals = [p["sp"] for p in sorted_pts]
+        out["atl"] = min(vals)
+        out["ath"] = max(vals)
+        out["avg"] = int(round(sum(vals) / len(vals)))
+
+    # 3) Extract explicit lowest/highest/average stats if present in SSR JSON/text
+    for key_out, pats in (
+        ("atl", (r'["\']?(?:lowestPrice|minPrice|allTimeLow|lowest)["\']?\s*:\s*(\d{2,7})', r"All\s*time\s*low\s*price\s*\(?₹\s*([0-9,]+)\)?")),
+        ("ath", (r'["\']?(?:highestPrice|maxPrice|allTimeHigh|highest)["\']?\s*:\s*(\d{2,7})',)),
+        ("avg", (r'["\']?(?:avgPrice|averagePrice|average)["\']?\s*:\s*(\d{2,7})',)),
+    ):
+        if not out[key_out]:
+            for pat in pats:
+                mm = re.search(pat, raw_html, re.IGNORECASE)
+                if mm:
+                    val = int(re.sub(r"[^\d]", "", mm.group(1)) or "0")
+                    if 10 <= val <= 5_000_000:
+                        out[key_out] = val
+                        break
+
+    # 4) Extract cross-store comparison items if present
+    comp: List[dict] = []
+    seen_c = set()
+    for m in re.finditer(
+        r'["\']?(?:siteName|storeName|site|store)["\']?\s*:\s*["\']([A-Za-z][A-Za-z0-9 ]{1,20})["\'][^{}]{0,220}?["\']?(?:price|cur_price|sellingPrice)["\']?\s*:\s*(\d{2,7})[^{}]{0,220}?["\']?(?:link|url|productUrl)["\']?\s*:\s*["\'](https?://[^"\']+)["\']',
+        raw_html,
+        re.IGNORECASE,
+    ):
+        st_n = m.group(1).strip()
+        pr_v = int(m.group(2))
+        u_v = m.group(3).strip()
+        k = (st_n.lower(), pr_v)
+        if k not in seen_c and 10 <= pr_v <= 5_000_000:
+            seen_c.add(k)
+            comp.append({"store": st_n[:20], "price": pr_v, "url": u_v})
+            if len(comp) >= 4:
+                break
+    out["compare"] = comp
+    return out
+
+
+def _fetch_buyhatke_history(product_url: str) -> Dict[str, object]:
+    """Fetches BuyHatke's public price history page via buyhatke.com/<url> (0 credits, 6h cache, fail-safe)."""
+    clean_u = (product_url or "").strip()
+    if not clean_u.startswith(("http://", "https://")):
+        return {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
+    now_t = time.time()
+    cached = _BUYHATKE_CACHE.get(clean_u)
+    if cached and (now_t - cached[0]) < _BUYHATKE_TTL_SEC:
+        return cached[1]
+    bh_url = f"https://buyhatke.com/{clean_u}"
+    res: Dict[str, object] = {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
+    try:
+        req = urllib.request.Request(
+            bh_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-IN,en;q=0.9",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=5.5) as resp:
+            raw_bytes = resp.read(700_000)
+            res = _parse_buyhatke_html(raw_bytes.decode("utf-8", errors="ignore"))
+    except Exception:
+        pass
+    _BUYHATKE_CACHE[clean_u] = (now_t, res)
+    return res
+
 
 _STORE_META: Dict[str, Dict[str, str]] = {
     "ajio": {"name": "Ajio", "badge": "#0ea5e9", "bg": "rgba(14,165,233,0.16)"},
@@ -184,11 +322,22 @@ def render_history_page(
             "sz": 0,
         })
 
+    bh_data = _fetch_buyhatke_history(prod.url)
+    bh_pts = list(bh_data.get("points") or [])
+    bh_compare = list(bh_data.get("compare") or [])
+    has_bh = len(bh_pts) >= 2
+    if has_bh:
+        # Merge BuyHatke historical timeline + DMRX live snapshots chronologically
+        first_dmrx_t = points[0]["t"] if points else 10**15
+        merged_pts = [bp for bp in bh_pts if bp["t"] < first_dmrx_t] + points
+        points = merged_pts
+
     points = _downsample_snapshots(points, max_points=120)
 
     plat = (prod.platform or "ajio").strip().lower()
     sm = _STORE_META.get(plat, {"name": plat.title(), "badge": "#38bdf8", "bg": "rgba(56,189,248,0.16)"})
     buy_url = wrap_url_fn(prod.url, plat) if wrap_url_fn else prod.url
+    bh_direct_url = f"https://buyhatke.com/{prod.url}" if (prod.url or "").startswith("http") else ""
 
     cur = int(prod.current_price or 0)
     mrp = int(prod.mrp or 0)
@@ -196,6 +345,15 @@ def render_history_page(
     atl = int(prod.all_time_low or 0) or cur
     ath = int(prod.all_time_high or 0) or cur
     avg = int(prod.avg_price or 0) or cur
+    bh_atl = int(bh_data.get("atl") or 0)
+    bh_ath = int(bh_data.get("ath") or 0)
+    bh_avg = int(bh_data.get("avg") or 0)
+    if bh_atl > 0 and (atl <= 0 or bh_atl < atl):
+        atl = bh_atl
+    if bh_ath > 0 and bh_ath > ath:
+        ath = bh_ath
+    if bh_avg > 0 and (len(rows) < 5 or avg <= 0):
+        avg = bh_avg
     fp = int(prod.final_payable or 0) or cur
     best_code = (prod.best_coupon_code or "").strip()
     best_save = int(prod.best_coupon_savings or 0)
@@ -268,11 +426,34 @@ def render_history_page(
     disc_html = f'<span class="badge pill-green num">{disc}% OFF</span>' if disc > 0 else ""
     fp_sub = f"with {html.escape(best_code)} (-₹{best_save:,})" if best_code and best_save > 0 else "incl. est. fees"
 
+    compare_cards = []
+    for cmp_it in bh_compare[:4]:
+        st_n = html.escape(str(cmp_it.get("store") or "Store"))
+        pr_v = int(cmp_it.get("price") or 0)
+        u_v = str(cmp_it.get("url") or "")
+        if not pr_v or not u_v.startswith("http"):
+            continue
+        diff_badge = f'<span class="badge pill-green">Save ₹{cur - pr_v:,}</span>' if (cur > pr_v) else ""
+        compare_cards.append(
+            f'<div class="cp-row"><div class="cp-info"><div class="cp-head"><span class="cp-code">{st_n}</span>'
+            f'<span class="num" style="font-weight:800;color:var(--green)">₹{pr_v:,}</span>{diff_badge}</div></div>'
+            f'<button class="cp-btn" onclick=\'openExt({json.dumps(u_v)})\'>View</button></div>'
+        )
+    compare_section = (
+        f'<div class="card"><div class="sec-t">🔎 Compare Other Stores ({len(compare_cards)})</div>'
+        f'<div class="cp-list">{"".join(compare_cards)}</div></div>'
+        if compare_cards
+        else ""
+    )
+    src_badge = '<span class="badge pill-green">📡 BuyHatke + DMRX</span>' if has_bh else '<span class="badge pill-cyan">📊 DMRX Live</span>'
+    bh_btn_html = '<button class="btn btn-hist" onclick="openBH()" style="flex:0.75">📊 BuyHatke</button>' if bh_direct_url else ""
+
     payload_json = _safe_json_for_script({
         "points": points,
         "avg": avg,
         "atl": atl,
         "buyUrl": buy_url,
+        "bhUrl": bh_direct_url,
     })
 
     return f"""<!DOCTYPE html>
@@ -361,7 +542,7 @@ def render_history_page(
 
   <div class="card">
     <div class="sec-head">
-      <div class="sec-t" style="margin:0">📉 Price History</div>
+      <div class="sec-t" style="margin:0;display:flex;align-items:center;gap:6px">📉 Price History {src_badge}</div>
       <div class="ranges" id="ranges">
         <button class="r-btn" data-d="7">7D</button>
         <button class="r-btn" data-d="30">30D</button>
@@ -385,11 +566,13 @@ def render_history_page(
     <div class="sz-wrap">{sizes_html}</div>
   </div>
 
+  {compare_section}
   {coupons_section}
 </div>
 
 <div class="sticky-bar">
   <div class="sticky-in">
+    {bh_btn_html}
     <button class="btn btn-buy" onclick="openBuy()">🛒 Buy on {html.escape(sm['name'])}</button>
   </div>
 </div>
@@ -422,6 +605,11 @@ function copyCode(code) {{
   if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
   showToast("Copied " + code);
 }}
+function openExt(u) {{
+  if (tg && tg.openLink) tg.openLink(u);
+  else window.open(u, "_blank", "noopener");
+}}
+function openBH() {{ if (DATA.bhUrl) openExt(DATA.bhUrl); }}
 function openBuy() {{
   if (tg && tg.openLink) tg.openLink(DATA.buyUrl);
   else window.open(DATA.buyUrl, "_blank", "noopener");

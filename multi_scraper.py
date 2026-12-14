@@ -513,6 +513,64 @@ def _is_blocked_html(platform: str, text: str) -> bool:
 
 
 
+_PLATFORM_BEST_MODE: Dict[str, Tuple[str, float]] = {}
+_DIRECT_BLOCKED_UNTIL: Dict[str, float] = {}
+_FAST_LANE_TTL_SEC = 1800.0
+
+_JUNK_COLOR_NAMES = {
+    "image", "img", "photo", "picture", "pic", "thumbnail", "thumb", "swatch",
+    "color", "colour", "product", "product image", "variant", "option", "icon",
+    "placeholder", "current", "default", "na", "n/a", "none", "null", "select",
+    "selected", "out of stock", "sold out", "unavailable",
+}
+_KNOWN_COLOR_WORDS = (
+    "midnight black", "matte black", "jet black", "carbon black", "phantom black", "black",
+    "pearl white", "snow white", "off white", "ivory white", "white",
+    "crimson red", "cherry red", "ruby red", "maroon", "wine", "red",
+    "navy blue", "royal blue", "sky blue", "ice blue", "midnight blue", "cobalt blue", "teal", "cyan", "blue",
+    "olive green", "forest green", "mint green", "sage green", "emerald", "green",
+    "space grey", "space gray", "slate grey", "dark grey", "charcoal", "graphite", "grey", "gray",
+    "rose gold", "champagne gold", "gold", "silver", "titanium", "bronze", "copper",
+    "pink", "coral", "peach", "purple", "violet", "lavender", "yellow", "mustard", "orange", "brown", "beige", "khaki", "cream", "multicolor",
+)
+
+
+def _is_junk_color_name(name: str) -> bool:
+    low = re.sub(r"[^a-z0-9 ]+", " ", str(name or "").lower()).strip()
+    if not low or len(low) < 2:
+        return True
+    if low in _JUNK_COLOR_NAMES:
+        return True
+    if low.startswith(("image", "img ", "photo ", "product image", "swatch")):
+        return True
+    return False
+
+
+def _extract_color_from_url_slug(url_str: str) -> str:
+    if not url_str:
+        return ""
+    m_slug = re.search(r"/([a-z0-9-]+?)/p/itm", url_str, re.IGNORECASE)
+    if not m_slug:
+        return ""
+    slug_txt = " " + m_slug.group(1).lower().replace("-", " ") + " "
+    for cw in _KNOWN_COLOR_WORDS:
+        if f" {cw} " in slug_txt:
+            return cw.title()
+    return ""
+
+
+def _clean_color_label(raw_lbl: str, href: str = "", fallback: str = "") -> str:
+    cand = _clean_html_text(raw_lbl or "").strip()
+    cand = re.sub(r"out\s*of\s*stock|currently\s*unavailable|sold\s*out", "", cand, flags=re.IGNORECASE).strip(" -:|·")
+    if cand and not _is_junk_color_name(cand):
+        return cand[:35]
+    from_slug = _extract_color_from_url_slug(href)
+    if from_slug:
+        return from_slug[:35]
+    if fallback and not _is_junk_color_name(fallback):
+        return fallback[:35]
+    return ""
+
 _SHORT_URL_CACHE: Dict[str, Tuple[float, str, str]] = {}
 _PRODUCT_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _KEY_RECONCILE_CTR: Dict[str, int] = {}
@@ -668,16 +726,20 @@ async def _fetch_html_multi(
         except Exception:
             traces.append("px:err")
 
-    # 2. Direct fetch (0 credits)
-    try:
-        client = _get_http_client()
-        resp = await client.get(target_url, headers=_BROWSER_HEADERS, follow_redirects=True, timeout=3.5)
-        eff_u = _normalize_store_url(str(resp.url) or target_url, platform)
-        if resp.status_code == 200 and not _is_blocked_html(platform, resp.text):
-            return resp.text, eff_u, "direct_html", 0, "Direct (0 cr)", ""
-        traces.append(f"direct:{resp.status_code}")
-    except Exception:
-        traces.append("direct:err")
+    # 2. Direct fetch (0 credits) — skipped for 30m once datacenter IP is blocked on this platform
+    now_t = time.time()
+    if now_t >= _DIRECT_BLOCKED_UNTIL.get(platform, 0.0):
+        try:
+            client = _get_http_client()
+            resp = await client.get(target_url, headers=_BROWSER_HEADERS, follow_redirects=True, timeout=2.5)
+            eff_u = _normalize_store_url(str(resp.url) or target_url, platform)
+            if resp.status_code == 200 and not _is_blocked_html(platform, resp.text):
+                return resp.text, eff_u, "direct_html", 0, "Direct (0 cr)", ""
+            traces.append(f"direct:{resp.status_code}")
+            _DIRECT_BLOCKED_UNTIL[platform] = now_t + _FAST_LANE_TTL_SEC
+        except Exception:
+            traces.append("direct:err")
+            _DIRECT_BLOCKED_UNTIL[platform] = now_t + _FAST_LANE_TTL_SEC
 
     # 3. ScraperAPI Key Pool — Free-plan compatible, cost-escalating cascade
     keys = _rotate_keys(scraperapi_keys or [])
@@ -698,21 +760,29 @@ async def _fetch_html_multi(
 
     if platform == "flipkart":
         modes: List[Tuple[str, Dict[str, str], float]] = [
-            ("sapi_desktop", {"device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 18.0),
-            ("sapi_premium", {"premium": "true", "device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 28.0),
-            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 50.0),
+            ("sapi_desktop", {"device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 11.0),
+            ("sapi_premium", {"premium": "true", "device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 18.0),
+            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 28.0),
         ]
     elif platform == "myntra":
         modes = [
-            ("sapi_desktop", {"device_type": "desktop", "follow_redirect": "true"}, 18.0),
-            ("sapi_premium", {"premium": "true", "device_type": "desktop", "follow_redirect": "true"}, 28.0),
-            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 50.0),
+            ("sapi_desktop", {"device_type": "desktop", "follow_redirect": "true"}, 11.0),
+            ("sapi_premium", {"premium": "true", "device_type": "desktop", "follow_redirect": "true"}, 18.0),
+            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 28.0),
         ]
     else:
         modes = [
-            ("sapi_desktop", {"device_type": "desktop", "follow_redirect": "true"}, 16.0),
-            ("sapi_premium", {"premium": "true", "device_type": "desktop", "follow_redirect": "true"}, 26.0),
+            ("sapi_desktop", {"device_type": "desktop", "follow_redirect": "true"}, 11.0),
+            ("sapi_premium", {"premium": "true", "device_type": "desktop", "follow_redirect": "true"}, 18.0),
         ]
+
+    # Superfast Adaptive Fast-Lane: jump straight to the last known working tier for this platform (30-min TTL)
+    _bm = _PLATFORM_BEST_MODE.get(platform)
+    if _bm and time.time() < _bm[1]:
+        _bm_name = _bm[0]
+        _bm_idx = next((i for i, m in enumerate(modes) if m[0] == _bm_name), 0)
+        if _bm_idx > 0:
+            modes = modes[_bm_idx:] + modes[:_bm_idx]
 
     # Filter out known 0-credit / dead keys immediately (0ms, no wasted HTTP round-trips)
     healthy_keys = [k for k in keys if _KEY_LAST_REMAINING.get(k, 1) > 0] or keys
@@ -763,18 +833,25 @@ async def _fetch_html_multi(
                     _prev_rem = _KEY_LAST_REMAINING.get(key)
                     _after_rem = None
                     _lim = 5000
-                    try:
-                        _post = await asyncio.wait_for(check_scraperapi_key_detail(key), timeout=4.5)
-                        if _post.get("ok"):
-                            _after_rem = int(_post["remaining"])
-                            _lim = int(_post.get("limit") or 5000)
-                            if _prev_rem is not None and _prev_rem >= _after_rem:
-                                _api_delta = _prev_rem - _after_rem
-                                if _api_delta > total_billed_cr:
-                                    total_billed_cr = _api_delta
-                            _KEY_LAST_REMAINING[key] = _after_rem
-                    except Exception:
-                        pass
+                    _k_cnt = _KEY_RECONCILE_CTR.get(key, 0) + 1
+                    _KEY_RECONCILE_CTR[key] = _k_cnt
+                    if _prev_rem is None or (_k_cnt % 20 == 0) or _prev_rem < 100:
+                        try:
+                            _post = await asyncio.wait_for(check_scraperapi_key_detail(key), timeout=3.0)
+                            if _post.get("ok"):
+                                _after_rem = int(_post["remaining"])
+                                _lim = int(_post.get("limit") or 5000)
+                                if _prev_rem is not None and _prev_rem >= _after_rem:
+                                    _api_delta = _prev_rem - _after_rem
+                                    if _api_delta > total_billed_cr:
+                                        total_billed_cr = _api_delta
+                                _KEY_LAST_REMAINING[key] = _after_rem
+                        except Exception:
+                            pass
+                    else:
+                        _after_rem = max(0, int(_prev_rem) - total_billed_cr)
+                        _KEY_LAST_REMAINING[key] = _after_rem
+                    _PLATFORM_BEST_MODE[platform] = (mode_name, time.time() + _FAST_LANE_TTL_SEC)
                     if _after_rem is not None:
                         cr_note = f"Key {masked} · -{total_billed_cr} cr · Left: {_after_rem:,}/{_lim:,}"
                     else:
@@ -1957,15 +2034,15 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
         if key in seen_fk_pids:
             return
         seen_fk_pids.add(key)
-        cn = _clean_html_text(c_name or "").strip()
         sel_flag = is_sel or (key == pid.upper())
+        cn = _clean_color_label(c_name, href=full_u, fallback=(fk_color if sel_flag else ""))
         if sel_flag and cn and not fk_color:
             fk_color = cn[:40]
         if not full_u:
             full_u = eff_url if sel_flag else f"https://www.flipkart.com/product/p/itme?pid={cp}"
         fk_colors.append({
             "sku": f"fk_{cp[:40]}",
-            "color": (cn or cp)[:40],
+            "color": (cn or (fk_color if sel_flag else "") or f"Colour {len(fk_colors) + 1}")[:40],
             "url": full_u,
             "in_stock": (cur_in_stock if sel_flag else c_in_stock),
             "selected": sel_flag,
@@ -2195,14 +2272,22 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
                         img_t = a.find("img")
                         raw_a_txt = _clean_html_text(a.get_text(" ", strip=True))
                         clean_a_txt = re.sub(r"out\s*of\s*stock|currently\s*unavailable|sold\s*out", "", raw_a_txt, flags=re.IGNORECASE).strip()
-                        c_lbl = _clean_html_text(
-                            str(a.get("title") or a.get("aria-label") or a.get("data-tooltip") or (img_t.get("alt") if img_t else "") or clean_a_txt or "")
-                        )
+                        c_lbl = ""
+                        for _raw_c in (
+                            a.get("title"),
+                            a.get("aria-label"),
+                            a.get("data-tooltip"),
+                            clean_a_txt,
+                            (img_t.get("alt") if img_t else ""),
+                        ):
+                            _cand_c = _clean_color_label(str(_raw_c or ""), href="")
+                            if _cand_c:
+                                c_lbl = _cand_c
+                                break
                         if not c_lbl:
-                            m_slug = re.search(r"/([a-z0-9-]+?)/p/itm", href, re.IGNORECASE)
-                            if m_slug:
-                                toks = [t for t in m_slug.group(1).split("-") if t]
-                                c_lbl = toks[-1].title() if toks else ""
+                            c_lbl = _extract_color_from_url_slug(href)
+                        if not c_lbl:
+                            c_lbl = f"Colour {len(fk_colors) + 1}"
                         if c_lbl and not _SIZE_TOKEN_RE.match(c_lbl):
                             cls = (" ".join(a.get("class") or []) + " " + " ".join((a.parent.get("class") or []) if a.parent else [])).lower()
                             oos_txt = "out of stock" in raw_a_txt.lower() or "out of stock" in (a.parent.get_text(" ", strip=True).lower() if a.parent else "")
@@ -2258,7 +2343,7 @@ def parse_flipkart_html(html_text: str, url: str, source: str = "flipkart", cred
         fk_color = _extract_color_from_specs_or_title(soup, _title_with_sub)
     if fk_colors and fk_color:
         for _fc in fk_colors:
-            if _fc.get("selected") and (_fc.get("color") in ("Current", "", pid)):
+            if _fc.get("selected") and (_is_junk_color_name(_fc.get("color", "")) or str(_fc.get("color", "")).startswith("Colour ") or _fc.get("color") == pid):
                 _fc["color"] = fk_color[:40]
 
     return _finalize_product(
