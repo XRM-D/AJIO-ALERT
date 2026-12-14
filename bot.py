@@ -4987,7 +4987,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 r_h, f_h, kb_sw = _render_scraper_webview_bundle(db)
             finally:
                 db.close()
-            PENDING_INPUT[chat_id] = {"mode": "scraper_webview_link"}
+            PENDING_INPUT.pop(chat_id, None)
             hdr_r = "<p><b>✅ WebView link saved!</b></p>"
             hdr_f = "<b>✅ WebView link saved!</b>\n\n"
             await _send_rich_html(context.bot, chat_id, hdr_r + r_h, hdr_f + f_h, reply_markup=kb_sw)
@@ -4996,7 +4996,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if mode == "scraper_webview_link":
             if not _is_admin(chat_id):
                 return
-            PENDING_INPUT[chat_id] = state_obj
+            PENDING_INPUT.pop(chat_id, None)
             m_link = re.search(r"https://[^\s<>\"']+", text)
             db = SessionLocal()
             try:
@@ -5557,7 +5557,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
 
             if sub == "scraper_web":
-                PENDING_INPUT[chat_id] = {"mode": "scraper_webview_link"}
+                PENDING_INPUT.pop(chat_id, None)
                 r_h, f_h, kb_sw = _render_scraper_webview_bundle(db)
                 await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_sw)
             elif sub == "wv_link":
@@ -5566,7 +5566,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_wl)
             elif sub == "wv_reset":
                 _set_webview_url(db, SCRAPERAPI_DASHBOARD_URL)
-                PENDING_INPUT[chat_id] = {"mode": "scraper_webview_link"}
+                PENDING_INPUT.pop(chat_id, None)
                 r_h, f_h, kb_sw = _render_scraper_webview_bundle(db)
                 await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb_sw)
             elif sub == "wv_clr_bm":

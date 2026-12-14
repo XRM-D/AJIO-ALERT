@@ -51,7 +51,7 @@ SUPPORTED_DOMAIN_RE = re.compile(
     r"https?://[^\s<>'\"\)\]]*?"
     r"(?:ajio\.com|ajio\.in|ajio\.me|ajio\.page\.link|ajioapps\.onelink\.me|ajio\.onelink\.me|ajiio\.(?:in|co)|"
     r"amazon\.in|amazon\.com|amzn\.in|amzn\.to|amzn\.eu|a\.co|"
-    r"flipkart\.com|flipkart\.onelink\.me|fkrt\.(?:it|cc|co|to|in)|fktr\.in|"
+    r"flipkart\.com|flipkart\.onelink\.me|fkrt\.(?:it|cc|co|to|in|site|net|me)|fktr\.in|"
     r"myntra\.com|myntra\.me|myntr\.(?:it|in)|myntra\.app\.link|myntra\.onelink\.me|myntra\.page\.link)"
     r"[^\s<>'\"\)\]]*",
     re.IGNORECASE,
@@ -132,7 +132,7 @@ def detect_platform(url: str) -> str:
         return "ajio"
     if _match(("amazon.in", "amazon.com", "amzn.in", "amzn.to", "amzn.eu", "a.co")):
         return "amazon"
-    if _match(("flipkart.com", "flipkart.onelink.me", "fkrt.it", "fkrt.cc", "fkrt.co", "fkrt.to", "fkrt.in", "fktr.in")):
+    if _match(("flipkart.com", "flipkart.onelink.me", "fkrt.it", "fkrt.cc", "fkrt.co", "fkrt.to", "fkrt.in", "fkrt.site", "fkrt.net", "fkrt.me", "fktr.in")):
         return "flipkart"
     if _match(("myntra.com", "myntra.me", "myntr.it", "myntr.in", "myntra.app.link", "myntra.onelink.me", "myntra.page.link")):
         return "myntra"
