@@ -4214,11 +4214,11 @@ def _fmt_dur_hm(seconds: float) -> str:
 
 
 def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> Tuple[str, str, InlineKeyboardMarkup]:
-    """Deep per-product tracking analytics in ORDER BILL receipt style: duration, checks, credits, price flicks & size stock timelines."""
+    """Deep per-product tracking analytics inside a single Telegram blockquote (3 aligned tree cards) with exact IST times."""
     p = db.query(Product).filter(Product.id == product_id).first()
     if not p:
         kb_nf = InlineKeyboardMarkup([[styled_btn("🏠 Home", callback_data="menu:home", style="primary")]])
-        return "<p><b>⚠️ Product not found.</b></p>", "<b>⚠️ Product not found.</b>", kb_nf
+        return "", "<b>⚠️ Product not found.</b>", kb_nf
 
     now = datetime.now(timezone.utc)
     pm = get_platform_meta(getattr(p, "platform", "") or "ajio")
@@ -4228,19 +4228,25 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
             return now
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
-    def _short_time(dt) -> str:
-        t = dt.astimezone(IST).strftime("%I:%M%p").lstrip("0")
-        return t.replace("AM", "A").replace("PM", "P")
+    def _ist_hm(dt) -> str:
+        return dt.astimezone(IST).strftime("%I:%M%p").lstrip("0")
 
-    def _short_dur(secs: float) -> str:
-        s = max(0, int(secs))
+    def _ist_hm_space(dt) -> str:
+        return dt.astimezone(IST).strftime("%I:%M %p").lstrip("0")
+
+    def _exact_dur(secs: float) -> str:
+        s = max(0, int(round(secs)))
         if s < 60:
-            return "<1m"
+            return f"{s}s"
         mins = s // 60
         hrs, rem_m = divmod(mins, 60)
         days, rem_h = divmod(hrs, 24)
         if days > 0:
-            return f"{days}d {rem_h}h" if rem_h else f"{days}d"
+            if rem_h and rem_m:
+                return f"{days}d {rem_h}h {rem_m}m"
+            if rem_h:
+                return f"{days}d {rem_h}h"
+            return f"{days}d {rem_m}m" if rem_m else f"{days}d"
         if hrs > 0:
             return f"{hrs}h {rem_m}m" if rem_m else f"{hrs}h"
         return f"{rem_m}m"
@@ -4253,8 +4259,19 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
     )
 
     started_dt = _aware(snaps[0].recorded_at) if snaps else _aware(p.created_at)
+    last_snap_dt = _aware(snaps[-1].recorded_at) if snaps else _aware(p.last_checked or p.created_at)
     tracked_sec = max(0.0, (now - started_dt).total_seconds())
     started_compact = started_dt.astimezone(IST).strftime("%d %b %I:%M%p").replace(" 0", " ")
+    last_chk_str = _ist_hm_space(last_snap_dt)
+
+    # Active alert check: if actively monitored (or checked within 30m), extend last segment to now; otherwise cap at last_snap_dt
+    has_active_alert = (
+        db.query(Alert)
+        .filter(Alert.product_id == p.id, Alert.is_active == True)
+        .first()
+        is not None
+    )
+    tail_end_dt = now if (has_active_alert or (now - last_snap_dt).total_seconds() <= 1800) else last_snap_dt
 
     # Credits & checks from ActivityLog matching this product's URL or title
     title_key = (p.title or "")[:36].strip()
@@ -4275,38 +4292,33 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
     total_credits = sum(int(lg.credits_used or 0) for lg in matched_logs)
     avg_cr = (total_credits / total_checks) if total_checks > 0 else 0.0
 
-    # --- PRICE MOVEMENT & FLICK SEGMENTS ---
+    # --- PRICE MOVEMENT & EXACT FLICK SEGMENTS ---
     valid_snaps = [(s, int(s.selling_price or 0), _aware(s.recorded_at)) for s in snaps if int(s.selling_price or 0) > 0]
     cur_p = int(p.current_price or 0)
     if valid_snaps:
         first_p = valid_snaps[0][1]
         min_p = min(x[1] for x in valid_snaps)
         max_p = max(x[1] for x in valid_snaps)
-        avg_p = int(round(sum(x[1] for x in valid_snaps) / len(valid_snaps)))
     else:
         first_p = cur_p
         min_p = int(p.all_time_low or cur_p)
         max_p = int(p.all_time_high or cur_p)
-        avg_p = int(p.avg_price or cur_p)
 
-    # Collapse consecutive identical prices into runs to detect exact flicks & hold durations
-    price_runs = []  # list of [price, start_dt, end_dt, prev_price]
+    # Collapse consecutive identical prices into exact runs: [price, start_dt, end_dt, prev_price]
+    price_runs = []
     for _s, sp, ts in valid_snaps:
         if not price_runs:
-            price_runs.append([sp, ts, now, None])
+            price_runs.append([sp, ts, tail_end_dt, None])
         elif price_runs[-1][0] != sp:
             price_runs[-1][2] = ts
             prev_sp = price_runs[-1][0]
-            price_runs.append([sp, ts, now, prev_sp])
+            price_runs.append([sp, ts, tail_end_dt, prev_sp])
 
     drops_cnt = 0
     hikes_cnt = 0
-    low_dur_sec = 0.0
     flicks = []  # (prev_p, new_p, diff, start_dt, dur_sec, is_live)
     for idx_r, (rp, r_start, r_end, prev_rp) in enumerate(price_runs):
         dur_r = max(0.0, (r_end - r_start).total_seconds())
-        if rp == min_p:
-            low_dur_sec += dur_r
         if prev_rp is not None:
             diff_r = rp - prev_rp
             if diff_r < 0:
@@ -4315,10 +4327,7 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
                 hikes_cnt += 1
             flicks.append((prev_rp, rp, diff_r, r_start, dur_r, idx_r == len(price_runs) - 1))
 
-    if not price_runs:
-        low_dur_sec = tracked_sec
-
-    # --- PER-SIZE STOCK & STAY DURATION TIMELINE ---
+    # --- PER-SIZE STOCK & EXACT STAY TIMELINE ---
     sz_total_sec: Dict[str, float] = {}
     sz_restocks: Dict[str, int] = {}
     sz_last_in_dt: Dict[str, datetime] = {}
@@ -4327,7 +4336,7 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
 
     for idx_s, s in enumerate(snaps):
         ts = _aware(s.recorded_at)
-        next_ts = _aware(snaps[idx_s + 1].recorded_at) if idx_s + 1 < len(snaps) else now
+        next_ts = _aware(snaps[idx_s + 1].recorded_at) if idx_s + 1 < len(snaps) else tail_end_dt
         seg_sec = max(0.0, (next_ts - ts).total_seconds())
         try:
             cur_sz_set = {str(x).strip() for x in json.loads(s.in_stock_sizes or "[]") if str(x).strip()}
@@ -4350,7 +4359,7 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
             for x in json.loads(p.sizes_json or "[]"):
                 if x.get("in_stock") and str(x.get("size") or "").strip():
                     sn = str(x.get("size")).strip()
-                    sz_total_sec[sn] = tracked_sec
+                    sz_total_sec[sn] = max(0.0, (tail_end_dt - started_dt).total_seconds())
                     sz_live[sn] = True
                     sz_last_in_dt[sn] = started_dt
         except Exception:
@@ -4369,39 +4378,35 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
         if cheaper:
             best_sib = min(cheaper, key=lambda x: int(x.current_price))
             c_name = (best_sib.color or "Other")[:7]
-            col_val = f"{c_name} ₹{best_sib.current_price:,}"
+            col_val = f"{len(cols_arr)} · {c_name} ₹{best_sib.current_price:,}"
         else:
             in_c = sum(1 for c in cols_arr if c.get("in_stock") is not False)
             col_val = f"{len(cols_arr)} ({in_c} avail)"
 
-    # --- BUILD ORDER-BILL STYLE RECEIPT CARDS (24-char exact alignment) ---
+    # --- BUILD SINGLE BLOCKQUOTE WITH 3 TREE-BORDER SECTIONS (24-char aligned) ---
     W = 24
     sep = "─" * W
 
-    def _card(title_html: str, lines: List[str]) -> str:
-        body = "\n".join(html.escape(ln) for ln in lines)
-        return f"<blockquote><b>{title_html}</b>\n<b><code>{sep}\n{body}</code></b></blockquote>"
+    def _tree_section(title_html: str, lines: List[str]) -> str:
+        inner = "\n".join("│ " + html.escape(ln) for ln in lines)
+        return f"<b>┌ {title_html}</b>\n<b><code>│ {sep}\n{inner}</code></b>\n<b>└</b>"
 
-    # Card 1: Tracking Summary
-    chk_val = f"{total_checks:,} ({avg_cr:.1f}/c)" if total_credits > 0 else f"{total_checks:,}"
+    # Section 1: Tracking Summary
+    chk_val = f"{total_checks:,} ({avg_cr:.1f}/chk)" if total_credits > 0 else f"{total_checks:,}"
     c1_lines = [
         _receipt_line("Started", started_compact, W),
-        _receipt_line("Duration", _short_dur(tracked_sec), W),
+        _receipt_line("Duration", _exact_dur(tracked_sec), W),
+        _receipt_line("Last Chk", last_chk_str, W),
         _receipt_line("Checks", chk_val, W),
-        _receipt_line("Credits Used", f"{total_credits:,} cr", W),
+        _receipt_line("Credits", f"{total_credits:,} cr", W),
     ]
 
-    # Card 2: Price & Flicks
-    if first_p > 0 and cur_p != first_p:
-        s2n_val = f"₹{first_p:,}→₹{cur_p:,}"
-    else:
-        s2n_val = f"₹{cur_p:,} (Stable)"
+    # Section 2: Price & Flicks
+    s2n_val = f"₹{first_p:,} → ₹{cur_p:,}" if (first_p > 0 and cur_p != first_p) else f"₹{cur_p:,} (Stable)"
     c2_lines = [
-        _receipt_line("Start → Now", s2n_val, W),
+        _receipt_line("Start→Now", s2n_val, W),
         _receipt_line("Low / High", f"₹{min_p:,} / ₹{max_p:,}", W),
-        _receipt_line("Average", f"₹{avg_p:,}", W),
-        _receipt_line("Drops / Hikes", f"{drops_cnt} / {hikes_cnt}", W),
-        _receipt_line("Lowest Hold", f"₹{min_p:,} · {_short_dur(low_dur_sec)}", W),
+        _receipt_line("Drops/Hikes", f"{drops_cnt} / {hikes_cnt}", W),
         sep,
     ]
     if flicks:
@@ -4409,17 +4414,18 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
             arr = "▼" if diff_r < 0 else "▲"
             sgn = "-" if diff_r < 0 else "+"
             left_f = f"{arr}₹{new_p:,}({sgn}{abs(diff_r):,})"
-            right_f = f"Live·{_short_dur(f_dur)}" if f_live else f"{_short_dur(f_dur)}·{_short_time(f_dt)}"
+            t_str = _ist_hm(f_dt)
+            right_f = f"Live·{_exact_dur(f_dur)}" if f_live else f"{_exact_dur(f_dur)}·{t_str}"
             if len(left_f) + len(right_f) + 1 > W:
-                right_f = f"Live {_short_dur(f_dur)}" if f_live else _short_dur(f_dur)
+                t_short = t_str.replace("AM", "A").replace("PM", "P")
+                right_f = f"Live {_exact_dur(f_dur)}" if f_live else f"{_exact_dur(f_dur)}·{t_short}"
             c2_lines.append(_receipt_line(left_f, right_f, W))
     else:
-        c2_lines.append(_receipt_line("Price Flicks", "None yet", W))
+        c2_lines.append(_receipt_line("Flicks", "None yet", W))
 
-    # Card 3: Size Stock & Variants
+    # Section 3: Size Stock & Stay
     c3_lines = []
     if sz_total_sec:
-        # Prioritize sizes that restocked/flicked, then live sizes, then longest stay
         ordered_sz = sorted(
             sz_total_sec.keys(),
             key=lambda k: (sz_restocks.get(k, 0) > 0, sz_live.get(k, False), sz_total_sec.get(k, 0.0)),
@@ -4427,11 +4433,14 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
         )
         for sz_n in ordered_sz[:5]:
             rc = sz_restocks.get(sz_n, 0)
-            dur_s = _short_dur(sz_total_sec.get(sz_n, 0.0))
+            dur_s = _exact_dur(sz_total_sec.get(sz_n, 0.0))
             is_l = sz_live.get(sz_n, False)
             if rc > 0:
                 lbl_s = f"★ {sz_n[:6]} ({rc}×)"
-                val_s = f"Live·{dur_s}" if is_l else f"{dur_s}·{_short_time(sz_last_in_dt.get(sz_n, now))}"
+                t_str = _ist_hm(sz_last_in_dt.get(sz_n, last_snap_dt))
+                val_s = f"Live·{dur_s}" if is_l else f"{dur_s}·{t_str}"
+                if len(lbl_s) + len(val_s) + 1 > W:
+                    val_s = f"Live {dur_s}" if is_l else f"{dur_s}·{t_str.replace('AM', 'A').replace('PM', 'P')}"
             elif is_l:
                 lbl_s = f"● {sz_n[:8]}"
                 val_s = f"Live · {dur_s}"
@@ -4444,15 +4453,21 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> 
     c3_lines.append(sep)
     c3_lines.append(_receipt_line("Colours", col_val, W))
 
-    pname = f"{(p.brand or pm['name']).upper()} · {(p.title or '')[:42]}"
+    # Clean word-boundary product title (never cuts mid-word)
+    raw_title = _clean_display_title(p.brand, p.title, max_len=46)
+    pname = f"{(p.brand or pm['name']).upper()} · {raw_title}" if (p.brand and p.brand.lower() not in raw_title.lower()) else raw_title
+    inner_quote = "\n\n".join([
+        _tree_section("⏱️ TRACKING SUMMARY", c1_lines),
+        _tree_section("💰 PRICE &amp; FLICKS", c2_lines),
+        _tree_section("📦 SIZE STOCK &amp; STAY", c3_lines),
+    ])
     fb = (
-        f"<b>📊 TRACKING ANALYTICS</b>\n"
+        f"<b>📊 TRACKING ANALYTICS</b>\n\n"
         f"<b>{pm['icon']} {html.escape(pname)}</b>\n\n"
-        f"{_card('⏱️ TRACKING SUMMARY', c1_lines)}\n"
-        f"{_card('💰 PRICE &amp; FLICKS', c2_lines)}\n"
-        f"{_card('📦 SIZE STOCK &amp; STAY', c3_lines)}"
+        f"<blockquote>{inner_quote}</blockquote>"
     )
-    rich = f"<p><b>📊 TRACKING ANALYTICS — {html.escape(pname)}</b></p><p>{fb}</p>"
+    # Pass rich="" so Telegram sends clean ParseMode.HTML (preserving every newline & monospace space without rich_message collapsing)
+    rich = ""
 
     hist_url = _build_history_url(p.id)
     back_btn = (
