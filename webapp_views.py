@@ -728,7 +728,7 @@ def _fetch_buyhatke_history(product_url: str, db=None) -> Dict[str, object]:
             _HIST_INFLIGHT[clean_u] = own_ev
 
     if wait_ev is not None:
-        wait_ev.wait(timeout=11.0)
+        wait_ev.wait(timeout=18.0)
         cached2 = _HIST_CACHE.get(clean_u)
         if cached2 and (time.time() - cached2[0]) < cached2[1]:
             return cached2[2]
@@ -772,7 +772,7 @@ def _fetch_buyhatke_history(product_url: str, db=None) -> Dict[str, object]:
         # --- Tier 1: Fast 1bh.py urllib.request (0 credits, 5.5s timeout) ---
         canon_url = ""
         try:
-            st, fu, html_body = _urllib_get_text(entry_url, headers=_BH_HEADERS, timeout=5.5, max_bytes=4_000_000)
+            st, fu, html_body = _urllib_get_text(entry_url, headers=_BH_HEADERS, timeout=15.0, max_bytes=6_000_000)
             t1_status = st
             if fu:
                 canon_url = fu
@@ -793,7 +793,7 @@ def _fetch_buyhatke_history(product_url: str, db=None) -> Dict[str, object]:
         if len(pts_map) < 2 and "price-in-india-" in canon_url:
             base_u = canon_url.split("?", 1)[0].rstrip("/")
             try:
-                dj_st, _, dj_text = _http_get_text(f"{base_u}/__data.json", accept="application/json,*/*;q=0.8", timeout=3.5)
+                dj_st, _, dj_text = _http_get_text(f"{base_u}/__data.json", accept="application/json,*/*;q=0.8", timeout=6.0)
                 if dj_st == 200 and dj_text.lstrip().startswith("{"):
                     _merge(_parse_buyhatke_html(dj_text))
             except Exception:
@@ -802,7 +802,7 @@ def _fetch_buyhatke_history(product_url: str, db=None) -> Dict[str, object]:
         # --- Tier 2b: curl_cffi Chrome124 only if Tier 1 didn't return 200 HTML (0 credits, 4.5s) ---
         if len(pts_map) < 2 and t1_status != 200 and _cffi_requests is not None:
             try:
-                t2_status, fu2, body2 = _cffi_get_text(entry_url, timeout=4.5, max_bytes=4_000_000)
+                t2_status, fu2, body2 = _cffi_get_text(entry_url, timeout=10.0, max_bytes=6_000_000)
                 if fu2 and not canon_url:
                     canon_url = fu2
                 if body2:
@@ -818,7 +818,7 @@ def _fetch_buyhatke_history(product_url: str, db=None) -> Dict[str, object]:
                     f"https://api.scraperapi.com/?api_key={urllib.parse.quote(api_key)}"
                     f"&url={urllib.parse.quote(entry_url, safe='')}&follow_redirect=true"
                 )
-                t3_status, _, ssr_html = _urllib_get_text(sapi_ssr_url, headers=_BH_HEADERS, timeout=7.0, max_bytes=4_000_000)
+                t3_status, _, ssr_html = _urllib_get_text(sapi_ssr_url, headers=_BH_HEADERS, timeout=12.0, max_bytes=6_000_000)
                 if t3_status == 200 and ssr_html:
                     _ingest_html(ssr_html)
             except Exception as exc:
@@ -832,8 +832,10 @@ def _fetch_buyhatke_history(product_url: str, db=None) -> Dict[str, object]:
         )
 
         has_useful = bool(res.get("points") or res.get("compare") or res.get("atl"))
-        ttl = _HIST_TTL_OK if has_useful else _HIST_TTL_EMPTY
-        _HIST_CACHE[clean_u] = (time.time(), ttl, res)
+        if has_useful:
+            _HIST_CACHE[clean_u] = (time.time(), _HIST_TTL_OK, res)
+        elif db is not None:
+            _HIST_CACHE[clean_u] = (time.time(), 20.0, res)
         return res
     finally:
         if own_ev is not None:
