@@ -761,6 +761,9 @@ def calculate_final_bill(
         else:
             delivery_fee = delivery_fee_cfg
             delivery_reason = f"₹{delivery_fee_cfg}"
+    elif best_code and best_savings > 0:
+        delivery_fee = 0
+        delivery_reason = f"FREE with {best_code}"
     elif free_deliv_coupon:
         delivery_fee = 0
         delivery_reason = f"FREE via {free_deliv_coupon}"
@@ -777,7 +780,11 @@ def calculate_final_bill(
     platform_fee = max(0, platform_fee_cfg)
     final_payable = discounted_subtotal + delivery_fee + platform_fee
 
-    all_user_deliv = 0 if (free_deliv_coupon or selling_price >= free_delivery_min or delivery_fee_cfg <= 0) else max(0, delivery_fee_cfg)
+    all_user_deliv = (
+        0
+        if (best_all_user_ev or free_deliv_coupon or selling_price >= free_delivery_min or delivery_fee_cfg <= 0)
+        else max(0, delivery_fee_cfg)
+    )
     all_user_payable = (
         max(0, selling_price - best_all_user_ev["savings"]) + all_user_deliv + platform_fee
         if best_all_user_ev

@@ -2900,15 +2900,237 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
         [
             row_filters,
             nav_row,
-            [styled_btn("🔄 Refresh", callback_data=f"logs:{filter_mode}:{page}", style="primary"),
-             styled_btn("📥 Download .txt", callback_data="logs_dl:menu", style="success")],
-            [styled_btn("📋 Copy", copy_text=_copy_payload, style="primary"),
-             styled_btn("🗑️ Clear", callback_data="logs:clear", style="danger")],
-            [styled_btn("📡 Live Status", callback_data="menu:status", style="primary"),
-             styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
+            [styled_btn("📊 Analyse", callback_data="logs:analyse:all", style="success"),
+             styled_btn("🔄 Refresh", callback_data=f"logs:{filter_mode}:{page}", style="primary")],
+            [styled_btn("📥 Download .txt", callback_data="logs_dl:menu", style="primary"),
+             styled_btn("📋 Copy", copy_text=_copy_payload, style="primary")],
+            [styled_btn("🗑️ Clear", callback_data="logs:clear", style="danger"),
+             styled_btn("📡 Live Status", callback_data="menu:status", style="primary")],
+            [styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ]
     )
     return text, kb
+
+
+def _render_logs_analytics_bundle(db, range_key: str = "all") -> Tuple[str, str, InlineKeyboardMarkup]:
+    """Comprehensive Bot Logs Analytics in single-blockquote aligned tree UI: uptime, work breakdown, platform & top credit spenders."""
+    now = datetime.now(timezone.utc)
+    now_ist = now.astimezone(IST)
+    rk = (range_key or "all").strip().lower()
+    if rk not in ("today", "24h", "7d", "all"):
+        rk = "all"
+
+    def _aware(dt):
+        if dt is None:
+            return now
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+    def _exact_dur(secs: float) -> str:
+        s = max(0, int(round(secs)))
+        if s < 60:
+            return f"{s}s"
+        mins = s // 60
+        hrs, rem_m = divmod(mins, 60)
+        days, rem_h = divmod(hrs, 24)
+        if days > 0:
+            if rem_h and rem_m:
+                return f"{days}d {rem_h}h {rem_m}m"
+            if rem_h:
+                return f"{days}d {rem_h}h"
+            return f"{days}d {rem_m}m" if rem_m else f"{days}d"
+        if hrs > 0:
+            return f"{hrs}h {rem_m}m" if rem_m else f"{hrs}h"
+        return f"{rem_m}m"
+
+    all_rows = db.query(ActivityLog).order_by(ActivityLog.id.asc()).all()
+    if rk == "today":
+        cutoff = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        range_lbl = "TODAY (IST)"
+    elif rk == "24h":
+        cutoff = now - timedelta(hours=24)
+        range_lbl = "LAST 24 HOURS"
+    elif rk == "7d":
+        cutoff = now - timedelta(days=7)
+        range_lbl = "LAST 7 DAYS"
+    else:
+        cutoff = None
+        range_lbl = "ALL-TIME"
+
+    rows = [r for r in all_rows if cutoff is None or _aware(r.created_at) >= cutoff]
+
+    # Latest BOOT timestamp for uptime
+    boot_rows = [r for r in all_rows if (r.event_type or "").upper() == "BOOT"]
+    if boot_rows:
+        uptime_sec = max(0.0, (now - _aware(boot_rows[-1].created_at)).total_seconds())
+    elif all_rows:
+        uptime_sec = max(0.0, (now - _aware(all_rows[0].created_at)).total_seconds())
+    else:
+        uptime_sec = 0.0
+
+    if rows:
+        first_dt = _aware(rows[0].created_at)
+        last_dt = _aware(rows[-1].created_at)
+        span_sec = max(0.0, (now - first_dt).total_seconds())
+        last_act_str = last_dt.astimezone(IST).strftime("%I:%M %p").lstrip("0")
+    else:
+        span_sec = 0.0
+        last_act_str = "None"
+
+    total_ev = len(rows)
+    ok_ev = 0
+    err_ev = 0
+    total_cr = 0
+    cr_checks = 0
+
+    auto_cnt, auto_cr = 0, 0
+    track_cnt, track_cr = 0, 0
+    ref_cnt, ref_cr = 0, 0
+    alert_cnt = 0
+
+    active_hour_buckets = set()
+    hour_counts: Dict[int, int] = {}
+    plat_stats: Dict[str, List[int]] = {}  # plat -> [checks, credits]
+    prod_spend: Dict[str, List[int]] = {}  # title -> [checks, credits]
+
+    for r in rows:
+        et = (r.event_type or "").upper()
+        st = (r.status or "").upper()
+        cr = int(r.credits_used or 0)
+        total_cr += cr
+        if cr > 0:
+            cr_checks += 1
+        if st in ("ERR", "ERROR", "FAIL") or et == "ERROR":
+            err_ev += 1
+        else:
+            ok_ev += 1
+
+        dt_ist = _aware(r.created_at).astimezone(IST)
+        active_hour_buckets.add(dt_ist.strftime("%Y-%m-%d-%H"))
+        hour_counts[dt_ist.hour] = hour_counts.get(dt_ist.hour, 0) + 1
+
+        if et == "AUTO_CHECK":
+            auto_cnt += 1
+            auto_cr += cr
+        elif et in ("TRACK", "EXP_TRACK", "COLOR_SWITCH"):
+            track_cnt += 1
+            track_cr += cr
+        elif et == "REFRESH":
+            ref_cnt += 1
+            ref_cr += cr
+        elif et in ("ALERT_HIT", "PRICE_DROP", "RESTOCK") or (st == "ALERT" and et != "ALERT_SAVE"):
+            alert_cnt += 1
+
+        # Platform classification
+        u = (r.site_url or "").lower()
+        if u:
+            if "ajio" in u or "ajiio" in u:
+                pk = "Ajio"
+            elif "myntra" in u or "myntr" in u:
+                pk = "Myntra"
+            elif "flipkart" in u or "fkrt" in u:
+                pk = "Flipkart"
+            elif "amazon" in u or "amzn" in u:
+                pk = "Amazon"
+            else:
+                pk = "Other"
+            ps = plat_stats.setdefault(pk, [0, 0])
+            ps[0] += 1
+            ps[1] += cr
+
+        # Top credit spenders by product
+        if cr > 0:
+            raw_t = (r.product_title or "").strip()
+            if not raw_t:
+                raw_t = (r.site_url or et or "Unknown").split("/")[-1][:18]
+            short_t = re.sub(r"\s+", " ", raw_t.split("—")[0]).strip()[:12] or "Product"
+            sp_item = prod_spend.setdefault(short_t, [0, 0])
+            sp_item[0] += 1
+            sp_item[1] += cr
+
+    ok_pct = int(round((ok_ev * 100.0) / total_ev)) if total_ev > 0 else 100
+    avg_cr = (total_cr / cr_checks) if cr_checks > 0 else 0.0
+
+    if hour_counts:
+        pk_h, pk_c = max(hour_counts.items(), key=lambda kv: kv[1])
+        h12 = pk_h % 12 or 12
+        ampm = "AM" if pk_h < 12 else "PM"
+        peak_str = f"{h12} {ampm} ({pk_c})"
+    else:
+        peak_str = "None"
+
+    W = 24
+    sep = "─" * W
+
+    def _tree_sec(title_html: str, lines: List[str]) -> str:
+        inner = "\n".join("│ " + html.escape(ln) for ln in lines)
+        return f"<b>┌ {title_html}</b>\n<b><code>│ {sep}\n{inner}</code></b>\n<b>└</b>"
+
+    # Section 1: Bot Uptime & Activity
+    c1 = [
+        _receipt_line("Bot Uptime", _exact_dur(uptime_sec), W),
+        _receipt_line("Active Span", _exact_dur(span_sec), W),
+        _receipt_line("Active Hrs", f"{len(active_hour_buckets)} hrs", W),
+        _receipt_line("Last Event", last_act_str, W),
+        _receipt_line("Events", f"{total_ev:,} ({ok_pct}% OK)", W),
+        _receipt_line("Credits", f"{total_cr:,}cr ({avg_cr:.1f}/c)" if cr_checks else f"{total_cr:,} cr", W),
+        _receipt_line("Peak Hour", peak_str, W),
+    ]
+
+    # Section 2: Work Breakdown
+    c2 = [
+        _receipt_line("Auto Checks", f"{auto_cnt:,} · {auto_cr:,}cr", W),
+        _receipt_line("Tracks", f"{track_cnt:,} · {track_cr:,}cr", W),
+        _receipt_line("Refreshes", f"{ref_cnt:,} · {ref_cr:,}cr", W),
+        _receipt_line("Alerts Hit", f"{alert_cnt:,} hits", W),
+        _receipt_line("Errors", f"{err_ev:,} err", W),
+    ]
+
+    # Section 3: Platform Spend
+    c3 = []
+    if plat_stats:
+        for pk, (pc, pcr) in sorted(plat_stats.items(), key=lambda kv: (kv[1][1], kv[1][0]), reverse=True)[:4]:
+            c3.append(_receipt_line(pk, f"{pc:,} · {pcr:,}cr", W))
+    else:
+        c3.append(_receipt_line("Platforms", "No data yet", W))
+
+    # Section 4: Top Credit Spenders
+    c4 = []
+    if prod_spend:
+        top_p = sorted(prod_spend.items(), key=lambda kv: (kv[1][1], kv[1][0]), reverse=True)[:4]
+        for idx_p, (pt, (pc, pcr)) in enumerate(top_p, 1):
+            pct_s = int(round((pcr * 100.0) / total_cr)) if total_cr > 0 else 0
+            lbl_p = f"{idx_p}.{pt[:10]}"
+            val_p = f"{pcr:,}cr ({pct_s}%)"
+            c4.append(_receipt_line(lbl_p, val_p, W))
+    else:
+        c4.append(_receipt_line("Top Spend", "0 credits used", W))
+
+    inner_q = "\n\n".join([
+        _tree_sec("⏱️ BOT ACTIVITY", c1),
+        _tree_sec("⚡ WORK BREAKDOWN", c2),
+        _tree_sec("🛍️ PLATFORM SPEND", c3),
+        _tree_sec("💳 TOP CREDIT SPENDERS", c4),
+    ])
+    fb = (
+        f"<b>📊 BOT LOGS ANALYTICS · {range_lbl}</b>\n\n"
+        f"<blockquote>{inner_q}</blockquote>"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                styled_btn(("✓ Today" if rk == "today" else "Today"), callback_data="logs:analyse:today", style=("success" if rk == "today" else "primary")),
+                styled_btn(("✓ 24h" if rk == "24h" else "24h"), callback_data="logs:analyse:24h", style=("success" if rk == "24h" else "primary")),
+                styled_btn(("✓ 7d" if rk == "7d" else "7d"), callback_data="logs:analyse:7d", style=("success" if rk == "7d" else "primary")),
+                styled_btn(("✓ All" if rk == "all" else "All"), callback_data="logs:analyse:all", style=("success" if rk == "all" else "primary")),
+            ],
+            [
+                styled_btn("🔄 Refresh", callback_data=f"logs:analyse:{rk}", style="success"),
+                styled_btn("← Back to Logs", callback_data="logs:all:0", style="primary"),
+            ],
+            [styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
+        ]
+    )
+    return "", fb, kb
 
 
 def _receipt_line(label: str, value: str, width: int = 24) -> str:
@@ -6139,6 +6361,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sub = parts[1] if len(parts) > 1 else "all"
             if sub == "noop":
                 return
+            elif sub == "analyse":
+                rk = parts[2] if len(parts) > 2 else "all"
+                rich_h, fb_h, kb = _render_logs_analytics_bundle(db, rk)
+                await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
             elif sub == "clear":
                 if not _is_admin(chat_id):
                     await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
