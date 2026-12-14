@@ -16,6 +16,7 @@ import hmac
 from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlparse, urlsplit, urlunsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from webapp_views import render_dashboard_page, render_history_page
+import webapp_app
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
@@ -126,6 +127,10 @@ def _build_dashboard_url(chat_id: int) -> Optional[str]:
         return None
     sig = _sign_webapp_token("dash", chat_id)
     return f"{WEBAPP_BASE_URL}/dashboard?{urlencode({'cid': chat_id, 'sig': sig})}"
+
+
+def _build_app_url() -> Optional[str]:
+    return f"{WEBAPP_BASE_URL}/app" if WEBAPP_BASE_URL.startswith("https://") else None
 
 
 # ==================== SMART ALERT, QUIET HOURS, CIRCUIT BREAKER & AFFILIATE HELPERS ====================
@@ -830,6 +835,29 @@ class _HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
 
+    def _api(self, method: str, name: str, body: dict):
+        status, data = webapp_app.handle_api(method, name, body, self.headers.get("X-Init-Data") or "")
+        self._send_bytes(
+            status,
+            json.dumps(data).encode("utf-8"),
+            "application/json; charset=utf-8",
+            {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    def do_POST(self):
+        path = urlparse(self.path).path.rstrip("/")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if not path.startswith("/api/") or not 0 < length <= webapp_app.MAX_BODY:
+                raise ValueError("bad request")
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError("bad body")
+        except Exception:
+            self._send_bytes(400, b'{"error":"Bad request"}', "application/json")
+            return
+        self._api("POST", path[5:], body)
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
@@ -841,6 +869,21 @@ class _HealthHandler(BaseHTTPRequestHandler):
         if path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
+            return
+        if path == "/app":
+            self._send_bytes(200, webapp_app.APP_HTML.encode("utf-8"), "text/html; charset=utf-8", {
+                "Content-Security-Policy": (
+                    "default-src 'none'; script-src 'unsafe-inline' https://telegram.org; "
+                    "style-src 'unsafe-inline'; img-src https: data:; connect-src 'self'; "
+                    "frame-ancestors https://web.telegram.org https://*.telegram.org;"
+                ),
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+            })
+            return
+        if path.startswith("/api/"):
+            self._api("GET", path[5:], {})
             return
         if path not in ("/history", "/dashboard"):
             self._send_bytes(404, b"Not Found", "text/plain; charset=utf-8")
@@ -1288,9 +1331,18 @@ def main_menu_keyboard(chat_id: int = 0, pending_count: int = 0) -> InlineKeyboa
              styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
             [styled_btn("❓ Help", callback_data="menu:help", style="primary")],
         ]
-    dash_url = _build_dashboard_url(chat_id)
-    if dash_url:
-        rows.insert(2, [styled_btn("📊 Open Deals & Watchlist App", web_app_url=dash_url, style="success")])
+    app_url = _build_app_url()
+    if app_url and chat_id > 0:
+        db = SessionLocal()
+        try:
+            wv_on = webapp_app.is_webview_on(db, chat_id)
+        finally:
+            db.close()
+        if wv_on:
+            rows.insert(0, [styled_btn("📱 Open DMRX App", web_app_url=app_url, style="success")])
+            rows.append([styled_btn("🔘 Web View: ON", callback_data="wv:0", style="success")])
+        else:
+            rows.append([styled_btn("⚪ Web View: OFF", callback_data="wv:1", style="primary")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -5220,6 +5272,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     db = SessionLocal()
     try:
+        if action == "wv":
+            on_flag = (len(parts) > 1 and parts[1] == "1")
+            webapp_app.set_webview(db, chat_id, on_flag)
+            _, kb = main_menu_caption(chat_id)
+            try:
+                await q.message.edit_reply_markup(reply_markup=kb)
+            except Exception:
+                await _send_home_screen(context.bot, chat_id, clean_prev=False)
+            return
         if action == "adm":
             if not _is_admin(chat_id):
                 await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
@@ -6882,7 +6943,16 @@ async def post_init(app: Application) -> None:
             BotCommand("debug_last", "Inspect Last Live Fetch Debug"),
         ]
     )
-    logger.info("Registered Telegram bot slash commands.")
+    webapp_app.setup(
+        token=TELEGRAM_BOT_TOKEN,
+        is_admin=_is_admin,
+        scrape=upsert_and_scrape_product,
+        ist_today=_ist_today_str,
+        hist_url=_build_history_url,
+        wrap_url=_wrap_affiliate_url,
+        loop=asyncio.get_running_loop(),
+    )
+    logger.info("Registered Telegram bot slash commands & Mini App bridge.")
     await _notify_new_deploy(app.bot)
 
 
