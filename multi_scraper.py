@@ -310,7 +310,7 @@ async def _expand_via_public_unshorteners(url: str, platform: str) -> Tuple[str,
 
     async def _try_unshorten():
         try:
-            r = await client.get(f"https://unshorten.me/json/{url}", timeout=9.0)
+            r = await client.get(f"https://unshorten.me/json/{url}", timeout=4.0)
             if r.status_code == 200:
                 res_u = str((r.json() or {}).get("resolved_url") or "").strip()
                 if res_u:
@@ -324,7 +324,7 @@ async def _expand_via_public_unshorteners(url: str, platform: str) -> Tuple[str,
     async def _try_microlink():
         disc = ""
         try:
-            r = await client.get("https://api.microlink.io/", params={"url": url}, timeout=10.0)
+            r = await client.get("https://api.microlink.io/", params={"url": url}, timeout=4.5)
             if r.status_code == 200:
                 data = (r.json() or {}).get("data") or {}
                 res_u = str(data.get("url") or "").strip()
@@ -443,7 +443,7 @@ async def _expand_short_url(
     client = _get_http_client()
     for hdrs in (_MOBILE_HEADERS, _BROWSER_HEADERS):
         try:
-            resp = await client.get(norm_in, headers=hdrs, follow_redirects=True, timeout=12.0)
+            resp = await client.get(norm_in, headers=hdrs, follow_redirects=True, timeout=5.0)
             for cand in [str(resp.url)] + [str(h.url) for h in resp.history] + [
                 h.headers.get("location", "") for h in resp.history
             ]:
@@ -464,9 +464,9 @@ async def _expand_short_url(
         if hit:
             return hit, disc_title
 
-    # Stage 4: ScraperAPI Redirect Resolver
+    # Stage 4: ScraperAPI Redirect Resolver (fast 9s cap)
     for key in _rotate_keys(scraperapi_keys or [])[:2]:
-        for dev in ("desktop", "mobile"):
+        for dev in ("desktop",):
             try:
                 resp = await client.get(
                     "https://api.scraperapi.com",
@@ -476,7 +476,7 @@ async def _expand_short_url(
                         "device_type": dev,
                         "follow_redirect": "false",
                     },
-                    timeout=25.0,
+                    timeout=9.0,
                 )
                 for h_name in ("location", "Location", "sa-final-url", "x-final-url"):
                     hv = resp.headers.get(h_name) or ""
@@ -679,9 +679,7 @@ async def _fetch_amazon_structured(
                 continue
             before_info = {"ok": True, "remaining": cached_rem, "limit": 5000}
         else:
-            before_info = await check_scraperapi_key_detail(key)
-            if before_info.get("ok") and before_info.get("remaining", 0) <= 0:
-                continue
+            before_info = {"ok": False, "remaining": 5000, "limit": 5000}
         param_variants = [
             {"api_key": key, "asin": asin, "tld": "in"},
         ]
@@ -690,7 +688,7 @@ async def _fetch_amazon_structured(
                 resp = await client.get(
                     "https://api.scraperapi.com/structured/amazon/product",
                     params=params,
-                    timeout=45.0,
+                    timeout=14.0,
                 )
                 if resp.status_code == 200:
                     data = resp.json()
@@ -779,20 +777,20 @@ async def _fetch_html_multi(
 
     if platform == "flipkart":
         modes: List[Tuple[str, Dict[str, str], float]] = [
-            ("sapi_desktop", {"device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 14.0),
-            ("sapi_premium", {"premium": "true", "device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 16.0),
-            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 22.0),
+            ("sapi_desktop", {"device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 9.5),
+            ("sapi_premium", {"premium": "true", "device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 11.5),
+            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 15.5),
         ]
     elif platform == "myntra":
         modes = [
-            ("sapi_mobile", {"device_type": "mobile", "retry_404": "true", "follow_redirect": "true"}, 14.0),
-            ("sapi_premium", {"premium": "true", "device_type": "mobile", "retry_404": "true", "follow_redirect": "true"}, 16.0),
-            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "mobile", "follow_redirect": "true"}, 22.0),
+            ("sapi_mobile", {"device_type": "mobile", "retry_404": "true", "follow_redirect": "true"}, 8.5),
+            ("sapi_premium", {"premium": "true", "device_type": "mobile", "retry_404": "true", "follow_redirect": "true"}, 11.0),
+            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "mobile", "follow_redirect": "true"}, 15.0),
         ]
     else:
         modes = [
-            ("sapi_desktop", {"device_type": "desktop", "follow_redirect": "true"}, 14.0),
-            ("sapi_premium", {"premium": "true", "device_type": "desktop", "follow_redirect": "true"}, 16.0),
+            ("sapi_desktop", {"device_type": "desktop", "follow_redirect": "true"}, 8.5),
+            ("sapi_premium", {"premium": "true", "device_type": "desktop", "follow_redirect": "true"}, 11.0),
         ]
 
     # Superfast Adaptive Fast-Lane: jump straight to the last known working tier for this platform (30-min TTL)
@@ -2954,10 +2952,10 @@ async def fetch_any_product(
                 from myntra_coupons import get_myntra_coupon_data
                 _mc_url = eff_url or parsed.get("resolved_url") or expanded_url
                 _mc_data = get_myntra_coupon_data(_mc_url, html=html_text)
-                if not _mc_data.get("found"):
+                if not _mc_data.get("found") and time.time() >= _DIRECT_BLOCKED_UNTIL.get("myntra", 0.0):
                     _mc_data = await asyncio.wait_for(
                         asyncio.to_thread(get_myntra_coupon_data, _mc_url),
-                        timeout=12.0,
+                        timeout=4.5,
                     )
                 logger.info(
                     "[MYNTRA_COUPON] url=%s found=%s code=%s sav=%s fp=%s err=%s has_hc=%s",

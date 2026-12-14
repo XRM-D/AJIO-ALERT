@@ -13,8 +13,14 @@ import logging
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+
+try:
+    import httpx as _httpx
+except Exception:
+    _httpx = None
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -88,25 +94,65 @@ def _safe_bh_entry_url(product_url: str) -> str:
     return f"https://buyhatke.com/{safe_tail}"
 
 
-def _urllib_get_text(url: str, headers: Optional[Dict[str, str]] = None, timeout: float = 20.0, max_bytes: int = 6_000_000) -> Tuple[int, str, str]:
-    """Exact 1bh.py-compatible stdlib urllib GET (full response up to 6MB, gzip-aware)."""
-    hdrs = dict(headers or _BH_HEADERS)
-    req = urllib.request.Request(url, headers=hdrs)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        status = int(getattr(resp, "status", 200) or 200)
-        final_url = resp.geturl() or url
-        raw = resp.read(max_bytes)
-        enc = (resp.headers.get("Content-Encoding") or "").lower()
-        if "gzip" in enc or raw[:2] == b"\x1f\x8b":
-            try:
-                raw = gzip.decompress(raw)
-            except Exception:
-                pass
-        return status, final_url, raw.decode("utf-8", errors="ignore")
+def _short_err(exc: Exception) -> str:
+    name = type(exc).__name__
+    if "Timeout" in name or "timed out" in str(exc).lower():
+        return "Timeout"
+    if "Connect" in name:
+        return "ConnErr"
+    if "SSL" in name:
+        return "SSL"
+    return name[:10]
 
 
-def _cffi_get_text(url: str, accept: str = "", timeout: float = 18.0, max_bytes: int = 6_000_000) -> Tuple[int, str, str]:
-    """Optional curl_cffi Chrome TLS impersonation with matching Desktop Chrome UA."""
+def _httpx_get_text(
+    url: str,
+    params: Optional[Dict[str, str]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 15.0,
+    max_bytes: int = 6_000_000,
+) -> Tuple[int, str, str, Dict[str, str]]:
+    """Fast HTTP GET via httpx (pooling + gzip + clean connect/read timeouts), with urllib fallback."""
+    hdrs = dict(headers or _BH_DESKTOP_HEADERS)
+    hdrs.setdefault("Accept-Encoding", "gzip, deflate")
+    if _httpx is not None:
+        t_cfg = _httpx.Timeout(timeout, connect=min(5.0, timeout))
+        with _httpx.Client(follow_redirects=True, timeout=t_cfg, headers=hdrs) as cli:
+            r = cli.get(url, params=params)
+            body = (r.text or "")[:max_bytes]
+            r_hdrs = {k.lower(): v for k, v in r.headers.items()}
+            return int(r.status_code or 0), str(r.url or url), body, r_hdrs
+
+    # Stdlib urllib fallback
+    full_url = url
+    if params:
+        sep = "&" if "?" in url else "?"
+        full_url = f"{url}{sep}{urllib.parse.urlencode(params)}"
+    req = urllib.request.Request(full_url, headers=hdrs)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            final_url = resp.geturl() or full_url
+            raw = resp.read(max_bytes)
+            enc = (resp.headers.get("Content-Encoding") or "").lower()
+            if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+                try:
+                    raw = gzip.decompress(raw)
+                except Exception:
+                    pass
+            r_hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return status, final_url, raw.decode("utf-8", errors="ignore"), r_hdrs
+    except urllib.error.HTTPError as he:
+        return int(getattr(he, "code", 0) or 0), full_url, "", {}
+
+
+def _urllib_get_text(url: str, headers: Optional[Dict[str, str]] = None, timeout: float = 15.0, max_bytes: int = 6_000_000) -> Tuple[int, str, str]:
+    st, fu, body, _ = _httpx_get_text(url, headers=headers, timeout=timeout, max_bytes=max_bytes)
+    return st, fu, body
+
+
+def _cffi_get_text(url: str, accept: str = "", timeout: float = 12.0, max_bytes: int = 6_000_000) -> Tuple[int, str, str]:
+    """Optional curl_cffi Chrome TLS impersonation if installed."""
     if _cffi_requests is None:
         return 0, url, ""
     headers = dict(_BH_DESKTOP_HEADERS)
@@ -122,17 +168,16 @@ def _cffi_get_text(url: str, accept: str = "", timeout: float = 18.0, max_bytes:
     return int(r.status_code or 0), str(r.url or url), (r.text or "")[:max_bytes]
 
 
-def _http_get_text(url: str, accept: str = "", timeout: float = 20.0, max_bytes: int = 6_000_000) -> Tuple[int, str, str]:
-    """Primary: exact 1bh.py urllib GET (no TLS/UA mismatch). Fallback: curl_cffi Chrome124."""
-    hdrs = dict(_BH_HEADERS)
+def _http_get_text(url: str, accept: str = "", timeout: float = 14.0, max_bytes: int = 6_000_000) -> Tuple[int, str, str]:
+    hdrs = dict(_BH_DESKTOP_HEADERS)
     if accept:
         hdrs["Accept"] = accept
     try:
-        st, fu, body = _urllib_get_text(url, headers=hdrs, timeout=timeout, max_bytes=max_bytes)
+        st, fu, body, _ = _httpx_get_text(url, headers=hdrs, timeout=timeout, max_bytes=max_bytes)
         if st == 200 and body:
             return st, fu, body
     except Exception as exc:
-        logger.debug("urllib GET failed (%s): %s", url[:60], exc)
+        logger.debug("httpx GET failed (%s): %s", url[:60], exc)
     if _cffi_requests is not None:
         try:
             return _cffi_get_text(url, accept=accept, timeout=timeout, max_bytes=max_bytes)
@@ -697,19 +742,18 @@ def _parse_buyhatke_html(raw_html: str) -> Dict[str, object]:
 
 _HIST_INFLIGHT: Dict[str, threading.Event] = {}
 _HIST_INFLIGHT_LOCK = threading.Lock()
+_BH_DIRECT_BLOCKED_UNTIL: float = 0.0
+_BH_BEST_TIER: Tuple[str, float] = ("", 0.0)
 
 
 def prewarm_history_async(product_url: str) -> None:
-    """Starts a daemon background thread to warm _HIST_CACHE using 0-credit direct tiers only."""
+    """Starts a daemon background thread to warm _HIST_CACHE using 0-credit direct tier ONLY if direct is not blocked."""
     clean_u = _clean_product_url_for_history(product_url)
-    if not clean_u:
+    if not clean_u or time.time() < _BH_DIRECT_BLOCKED_UNTIL:
         return
     cached = _HIST_CACHE.get(clean_u)
     if cached and (time.time() - cached[0]) < cached[1] and (cached[2].get("points") or cached[2].get("atl")):
         return
-    with _HIST_INFLIGHT_LOCK:
-        if clean_u in _HIST_INFLIGHT:
-            return
     def _runner():
         try:
             _fetch_buyhatke_history(product_url, db=None, allow_paid=False)
@@ -720,12 +764,15 @@ def prewarm_history_async(product_url: str) -> None:
 
 def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) -> Dict[str, object]:
     """
-    Exact 7:25 AM proven 4-tier Price History engine (with Free+Paid ScraperAPI compatibility):
-      Tier 1: Exact 1bh.py urllib.request on entry_url + raw_entry_url (20s timeout, 6MB read, 0 credits)
-      Tier 2: curl_cffi Chrome124 + SvelteKit __data.json (0 credits)
-      Tier 3: ScraperAPI SSR (1 credit, 22s — bypasses Render datacenter IP blocks)
-      Tier 4: ScraperAPI render=true (JS + Highcharts SVG fallback — handles JS-only Ajio/Flipkart/Myntra charts)
+    Fast, adaptive Price History engine using httpx + ScraperAPI (Free+Paid compatible):
+      - T1: Direct httpx GET (0 cr, 6s; auto-skipped for 30m once Render datacenter IP is blocked)
+      - T2: ScraperAPI SSR (1 cr, 14s, follow_redirect=true, device_type=desktop, rotates keys)
+      - T3: ScraperAPI Premium SSR (10 cr, 16s, premium=true, bypasses Cloudflare without JS render)
+      - T4: ScraperAPI JS Render (5 cr, 22s, render=true, Highcharts SVG fallback)
+      Adaptive fast-lane remembers the working tier for 30m so subsequent opens load in ~3-8s.
     """
+    global _BH_DIRECT_BLOCKED_UNTIL, _BH_BEST_TIER
+
     raw_u = (product_url or "").strip()
     clean_u = _clean_product_url_for_history(raw_u)
     if not clean_u:
@@ -737,23 +784,22 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
         if cached[2].get("points") or cached[2].get("atl") or not allow_paid:
             return cached[2]
 
-    # Wait briefly if a 0-credit prewarm is already in-flight; if it finishes empty and allow_paid=True, fall through to full 4-tier fetch
+    # Only paid/full requests participate in _HIST_INFLIGHT so 0-credit prewarm NEVER blocks the user!
     wait_ev = None
     own_ev = None
-    with _HIST_INFLIGHT_LOCK:
-        if clean_u in _HIST_INFLIGHT:
-            wait_ev = _HIST_INFLIGHT[clean_u]
-        else:
-            own_ev = threading.Event()
-            _HIST_INFLIGHT[clean_u] = own_ev
+    if allow_paid and db is not None:
+        with _HIST_INFLIGHT_LOCK:
+            if clean_u in _HIST_INFLIGHT:
+                wait_ev = _HIST_INFLIGHT[clean_u]
+            else:
+                own_ev = threading.Event()
+                _HIST_INFLIGHT[clean_u] = own_ev
 
     if wait_ev is not None:
-        wait_ev.wait(timeout=15.0)
+        wait_ev.wait(timeout=20.0)
         cached2 = _HIST_CACHE.get(clean_u)
         if cached2 and (time.time() - cached2[0]) < cached2[1] and (cached2[2].get("points") or cached2[2].get("atl")):
             return cached2[2]
-        if not allow_paid or db is None:
-            return {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
         with _HIST_INFLIGHT_LOCK:
             own_ev = threading.Event()
             _HIST_INFLIGHT[clean_u] = own_ev
@@ -765,14 +811,13 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
         seen_c: set = set()
 
         entry_url = _safe_bh_entry_url(clean_u)
-        raw_entry_url = _safe_bh_entry_url(raw_u) if (raw_u and raw_u != clean_u) else ""
-
-        t1_status = 0
-        t2_status = 0
-        t3_status = 0
-        t4_status = 0
+        t1_tag = "skip"
+        t2_tag = "-"
+        t3_tag = "-"
+        t4_tag = "-"
         last_len = 0
         has_pd = False
+        canon_url = ""
 
         def _merge(parsed: Dict[str, object]) -> None:
             for p in (parsed.get("points") or []):
@@ -787,110 +832,130 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
                     seen_c.add(ck)
                     comp.append(c_it)
 
-        def _ingest_html(body: str) -> None:
+        def _extract_canon(body: str, final_u: str = "") -> None:
+            nonlocal canon_url
+            if final_u and "price-in-india-" in final_u:
+                canon_url = final_u
+                return
+            if not body or "price-in-india-" in canon_url:
+                return
+            cm = re.search(r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\'](https://(?:www\.)?buyhatke\.com/[^"\']+)["\']', body, re.I)
+            if cm and "price-in-india-" in cm.group(1):
+                canon_url = cm.group(1).strip()
+                return
+            sm = re.search(r'https://(?:www\.)?buyhatke\.com/[a-z0-9-]+-price-in-india-\d+-\d+', body, re.I)
+            if sm:
+                canon_url = sm.group(0)
+
+        def _ingest_html(body: str, final_u: str = "") -> None:
             nonlocal last_len, has_pd
             if not body:
                 return
             last_len = len(body)
             if "predictedData" in body:
                 has_pd = True
+            _extract_canon(body, final_u)
             _merge(_parse_buyhatke_html(body))
 
-        # --- Tier 1: Exact 7:25 AM 1bh.py urllib.request (0 credits, 20s timeout, both clean & raw URLs) ---
-        canon_url = ""
-        for cand_url in ([entry_url, raw_entry_url] if raw_entry_url else [entry_url]):
-            if len(pts_map) >= 2:
-                break
+        # --- T1: Direct httpx GET (0 credits, 6s; auto-skipped for 30m if blocked) ---
+        if time.time() >= _BH_DIRECT_BLOCKED_UNTIL:
             try:
-                st, fu, html_body = _urllib_get_text(cand_url, headers=_BH_HEADERS, timeout=20.0, max_bytes=6_000_000)
-                t1_status = st
-                if fu:
-                    canon_url = fu
-                if html_body:
-                    _ingest_html(html_body)
-                    if len(pts_map) < 2 and "price-in-india-" not in canon_url:
-                        cm = re.search(r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\'](https://(?:www\.)?buyhatke\.com/[^"\']+)["\']', html_body, re.I)
-                        if cm:
-                            canon_url = cm.group(1).strip()
-                        else:
-                            sm = re.search(r'https://(?:www\.)?buyhatke\.com/[a-z0-9-]+-price-in-india-\d+-\d+', html_body, re.I)
-                            if sm:
-                                canon_url = sm.group(0)
+                st, fu, body, _ = _httpx_get_text(entry_url, headers=_BH_DESKTOP_HEADERS, timeout=6.0, max_bytes=6_000_000)
+                t1_tag = str(st)
+                if st == 200 and body:
+                    _ingest_html(body, fu)
+                    if len(pts_map) < 2 and "price-in-india-" in canon_url:
+                        base_u = canon_url.split("?", 1)[0].rstrip("/")
+                        try:
+                            dj_st, _, dj_text, _ = _httpx_get_text(f"{base_u}/__data.json", headers={**_BH_DESKTOP_HEADERS, "Accept": "application/json,*/*;q=0.8"}, timeout=5.0)
+                            if dj_st == 200 and dj_text.lstrip().startswith("{"):
+                                _merge(_parse_buyhatke_html(dj_text))
+                        except Exception:
+                            pass
+                elif st in (403, 429, 503, 520, 521, 522, 525):
+                    _BH_DIRECT_BLOCKED_UNTIL = time.time() + 1800.0
             except Exception as exc:
-                logger.info("[HIST] tier1 urllib failed: %s", exc)
+                t1_tag = _short_err(exc)
+                _BH_DIRECT_BLOCKED_UNTIL = time.time() + 1800.0
+                logger.info("[HIST] T1 direct failed: %s", exc)
 
-        # --- Tier 2: curl_cffi Chrome124 + SvelteKit __data.json (0 credits) ---
-        if len(pts_map) < 2 and _cffi_requests is not None:
-            try:
-                t2_status, fu2, body2 = _cffi_get_text(entry_url, timeout=18.0, max_bytes=6_000_000)
-                if fu2 and not canon_url:
-                    canon_url = fu2
-                if body2:
-                    _ingest_html(body2)
-            except Exception as exc:
-                logger.info("[HIST] tier2 cffi failed: %s", exc)
-
-        if len(pts_map) < 2 and "price-in-india-" in canon_url:
-            base_u = canon_url.split("?", 1)[0].rstrip("/")
-            try:
-                dj_st, _, dj_text = _http_get_text(f"{base_u}/__data.json", accept="application/json,*/*;q=0.8", timeout=10.0)
-                if dj_st == 200 and dj_text.lstrip().startswith("{"):
-                    _merge(_parse_buyhatke_html(dj_text))
-            except Exception:
-                pass
-
-        # --- Tier 3: ScraperAPI SSR with multi-key rotation (1 credit, 22s) ---
+        # --- Paid ScraperAPI Cascade (T2: SSR 1cr, T3: Premium SSR 10cr, T4: Render 5cr) ---
         api_keys = _get_active_scraperapi_keys(db) if (allow_paid and len(pts_map) < 2 and db is not None) else []
-        working_key = ""
         if len(pts_map) < 2 and api_keys:
-            t3_target = canon_url if "price-in-india-" in canon_url else entry_url
-            for ak in api_keys[:3]:
+            tiers: List[Tuple[str, Dict[str, str], float]] = [
+                ("sapi_ssr", {"follow_redirect": "true", "device_type": "desktop"}, 14.0),
+                ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "desktop"}, 16.0),
+                ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 22.0),
+            ]
+            # Adaptive fast-lane: try the last working tier first (30m TTL)
+            if _BH_BEST_TIER[0] and time.time() < _BH_BEST_TIER[1]:
+                b_idx = next((i for i, t in enumerate(tiers) if t[0] == _BH_BEST_TIER[0]), 0)
+                if b_idx > 0:
+                    tiers = tiers[b_idx:] + tiers[:b_idx]
+
+            # Filter out dead keys if scraper cache knows remaining == 0
+            try:
+                import multi_scraper as _ms
+                healthy_keys = [k for k in api_keys if _ms._KEY_LAST_REMAINING.get(k, 1) > 0] or api_keys
+            except Exception:
+                healthy_keys = api_keys
+
+            def _set_tier_tag(tname: str, val: str) -> None:
+                nonlocal t2_tag, t3_tag, t4_tag
+                if tname == "sapi_ssr":
+                    t2_tag = val
+                elif tname == "sapi_prem":
+                    t3_tag = val
+                else:
+                    t4_tag = val
+
+            for tname, tparams, t_out in tiers:
                 if len(pts_map) >= 2:
                     break
-                try:
-                    sapi_ssr_url = (
-                        f"https://api.scraperapi.com/?api_key={urllib.parse.quote(ak)}"
-                        f"&url={urllib.parse.quote(t3_target, safe='')}"
-                    )
-                    st3, _, ssr_html = _urllib_get_text(sapi_ssr_url, headers=_BH_HEADERS, timeout=22.0, max_bytes=6_000_000)
-                    t3_status = st3
-                    if st3 == 200 and ssr_html:
-                        working_key = ak
-                        _ingest_html(ssr_html)
+                target_u = canon_url if "price-in-india-" in canon_url else entry_url
+                max_keys_try = 2 if tname == "sapi_ssr" else 1
+                for ak in healthy_keys[:max_keys_try]:
+                    if len(pts_map) >= 2:
                         break
-                    elif st3 == 403:
+                    try:
+                        q_params = {"api_key": ak, "url": target_u, **tparams}
+                        st_s, _, html_s, hdrs_s = _httpx_get_text(
+                            "https://api.scraperapi.com",
+                            params=q_params,
+                            headers={"Accept": "text/html,application/xhtml+xml,*/*;q=0.8", "Accept-Encoding": "gzip, deflate"},
+                            timeout=t_out,
+                            max_bytes=6_000_000,
+                        )
+                        _set_tier_tag(tname, str(st_s))
+                        sa_fin = hdrs_s.get("sa-final-url") or hdrs_s.get("x-final-url") or ""
+                        if st_s == 200 and html_s:
+                            _ingest_html(html_s, sa_fin)
+                            # If HTML gave us the canonical URL but no inline predictedData, grab tiny __data.json via ScraperAPI!
+                            if len(pts_map) < 2 and "price-in-india-" in canon_url and tname != "sapi_render":
+                                base_u = canon_url.split("?", 1)[0].rstrip("/")
+                                try:
+                                    dj_params = {"api_key": ak, "url": f"{base_u}/__data.json", "follow_redirect": "true"}
+                                    dj_st, _, dj_txt, _ = _httpx_get_text("https://api.scraperapi.com", params=dj_params, timeout=9.0)
+                                    if dj_st == 200 and dj_txt.lstrip().startswith("{"):
+                                        _merge(_parse_buyhatke_html(dj_txt))
+                                except Exception:
+                                    pass
+                            if len(pts_map) >= 2 or stats["atl"] > 0:
+                                _BH_BEST_TIER = (tname, time.time() + 1800.0)
+                                break
+                            # 200 OK received with HTML but no chart data -> move to next tier (e.g. render)
+                            break
+                        elif st_s in (401, 403):
+                            continue
+                        elif st_s == 500:
+                            continue
+                    except Exception as exc:
+                        _set_tier_tag(tname, _short_err(exc))
+                        logger.info("[HIST] %s failed on key ...%s: %s", tname, ak[-4:], exc)
                         continue
-                except urllib.error.HTTPError as he:
-                    t3_status = int(getattr(he, "code", 0) or 0)
-                    logger.info("[HIST] tier3 HTTP %s on key ...%s", t3_status, ak[-4:])
-                    if t3_status == 403:
-                        continue
-                except Exception as exc:
-                    t3_status = -1
-                    logger.info("[HIST] tier3 sapi-ssr failed: %s", exc)
-                    break
-
-        # --- Tier 4: ScraperAPI render=true fallback (JS + Highcharts SVG) ---
-        ren_key = working_key or (api_keys[0] if api_keys else "")
-        if len(pts_map) < 2 and not stats["atl"] and ren_key:
-            t4_target = canon_url if "price-in-india-" in canon_url else entry_url
-            try:
-                sapi_ren_url = (
-                    f"https://api.scraperapi.com/?api_key={urllib.parse.quote(ren_key)}"
-                    f"&url={urllib.parse.quote(t4_target, safe='')}&render=true"
-                )
-                t4_status, _, rendered_html = _urllib_get_text(sapi_ren_url, headers=_BH_HEADERS, timeout=28.0, max_bytes=6_000_000)
-                if t4_status == 200 and rendered_html:
-                    _ingest_html(rendered_html)
-            except urllib.error.HTTPError as he:
-                t4_status = int(getattr(he, "code", 0) or 0)
-                logger.info("[HIST] tier4 HTTP %s", t4_status)
-            except Exception as exc:
-                t4_status = -1
-                logger.info("[HIST] tier4 sapi-render failed: %s", exc)
 
         res = _finalize_history_result(pts_map, stats, comp)
-        diag_str = f"T1:{t1_status} T2:{t2_status} T3:{t3_status} T4:{t4_status} len:{last_len//1024}k pd:{int(has_pd)} k:{len(api_keys)}"
+        diag_str = f"T1:{t1_tag} T2:{t2_tag} T3:{t3_tag} T4:{t4_tag} len:{last_len//1024}k pd:{int(has_pd)} k:{len(api_keys)}"
         res["diag"] = diag_str
         logger.info(
             "[HIST] %s pts=%d atl=%d ath=%d avg=%d cmp=%d url=%s",
