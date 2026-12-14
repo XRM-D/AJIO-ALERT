@@ -1547,7 +1547,7 @@ async def fetch_ajio_product(
         before_rem = _KEY_LAST_REMAINING.get(key)
         if before_rem is None:
             try:
-                pre = await asyncio.wait_for(check_scraperapi_key_detail(key), timeout=3.0)
+                pre = {'ok': False}
                 if pre.get("ok"):
                     before_rem = int(pre["remaining"])
                     _KEY_LAST_REMAINING[key] = before_rem
@@ -1564,7 +1564,7 @@ async def fetch_ajio_product(
             _est_a = int(res.get("credits_used") or 1)
             if before_rem is None or (_a_cnt % 20 == 0) or before_rem < 100:
                 try:
-                    post = await asyncio.wait_for(check_scraperapi_key_detail(raw_k), timeout=4.5)
+                    post = {'ok': False}
                     if post.get("ok"):
                         after_rem = int(post["remaining"])
                         res["credits_remaining"] = after_rem
@@ -1693,7 +1693,7 @@ async def test_single_proxy_ajio(proxy_url: str, test_sku: str = "443099865_blac
         "Referer": "https://www.ajio.com/",
     }
     try:
-        async with httpx.AsyncClient(proxy=purl, timeout=9.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(proxy=purl, timeout=3.5, follow_redirects=True) as client:
             resp = await client.get(url, headers=headers)
             ms = int((time.time() - t0) * 1000)
             if resp.status_code == 200:

@@ -727,7 +727,7 @@ async def _fetch_html_multi(
     # 1. Proxy Pool first (0 credits)
     for px in _rotate_proxies(proxies or [])[:3]:
         try:
-            async with httpx.AsyncClient(proxy=px, follow_redirects=True, timeout=14.0, verify=False) as pc:
+            async with httpx.AsyncClient(proxy=px, follow_redirects=True, timeout=3.0, verify=False) as pc:
                 resp = await pc.get(target_url, headers=_BROWSER_HEADERS)
                 eff_u = _normalize_store_url(str(resp.url) or target_url, platform)
                 if resp.status_code == 200 and not _is_blocked_html(platform, resp.text):
@@ -741,7 +741,7 @@ async def _fetch_html_multi(
     if now_t >= _DIRECT_BLOCKED_UNTIL.get(platform, 0.0):
         try:
             client = _get_http_client()
-            resp = await client.get(target_url, headers=_BROWSER_HEADERS, follow_redirects=True, timeout=2.5)
+            resp = await client.get(target_url, headers=_BROWSER_HEADERS, follow_redirects=True, timeout=1.8)
             eff_u = _normalize_store_url(str(resp.url) or target_url, platform)
             if resp.status_code == 200 and not _is_blocked_html(platform, resp.text):
                 return resp.text, eff_u, "direct_html", 0, "Direct (0 cr)", ""
@@ -770,20 +770,20 @@ async def _fetch_html_multi(
 
     if platform == "flipkart":
         modes: List[Tuple[str, Dict[str, str], float]] = [
-            ("sapi_desktop", {"device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 11.0),
-            ("sapi_premium", {"premium": "true", "device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 18.0),
-            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 28.0),
+            ("sapi_desktop", {"device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 7.5),
+            ("sapi_premium", {"premium": "true", "device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 10.0),
+            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 14.0),
         ]
     elif platform == "myntra":
         modes = [
-            ("sapi_desktop", {"device_type": "desktop", "country_code": "in", "follow_redirect": "true"}, 12.0),
-            ("sapi_premium", {"premium": "true", "device_type": "desktop", "country_code": "in", "follow_redirect": "true"}, 18.0),
-            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "country_code": "in", "follow_redirect": "true"}, 28.0),
+            ("sapi_desktop", {"device_type": "desktop", "country_code": "in", "follow_redirect": "true"}, 7.5),
+            ("sapi_premium", {"premium": "true", "device_type": "desktop", "country_code": "in", "follow_redirect": "true"}, 10.0),
+            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "country_code": "in", "follow_redirect": "true"}, 14.0),
         ]
     else:
         modes = [
-            ("sapi_desktop", {"device_type": "desktop", "follow_redirect": "true"}, 11.0),
-            ("sapi_premium", {"premium": "true", "device_type": "desktop", "follow_redirect": "true"}, 18.0),
+            ("sapi_desktop", {"device_type": "desktop", "follow_redirect": "true"}, 7.5),
+            ("sapi_premium", {"premium": "true", "device_type": "desktop", "follow_redirect": "true"}, 10.0),
         ]
 
     # Superfast Adaptive Fast-Lane: jump straight to the last known working tier for this platform (30-min TTL)
@@ -846,18 +846,20 @@ async def _fetch_html_multi(
                     _k_cnt = _KEY_RECONCILE_CTR.get(key, 0) + 1
                     _KEY_RECONCILE_CTR[key] = _k_cnt
                     if _prev_rem is None or (_k_cnt % 20 == 0) or _prev_rem < 100:
+                        async def _bg_reconcile_key(_rk=key):
+                            try:
+                                _post = await asyncio.wait_for(check_scraperapi_key_detail(_rk), timeout=4.0)
+                                if _post.get("ok"):
+                                    _KEY_LAST_REMAINING[_rk] = int(_post["remaining"])
+                            except Exception:
+                                pass
                         try:
-                            _post = await asyncio.wait_for(check_scraperapi_key_detail(key), timeout=3.0)
-                            if _post.get("ok"):
-                                _after_rem = int(_post["remaining"])
-                                _lim = int(_post.get("limit") or 5000)
-                                if _prev_rem is not None and _prev_rem >= _after_rem:
-                                    _api_delta = _prev_rem - _after_rem
-                                    if _api_delta > total_billed_cr:
-                                        total_billed_cr = _api_delta
-                                _KEY_LAST_REMAINING[key] = _after_rem
+                            asyncio.create_task(_bg_reconcile_key())
                         except Exception:
                             pass
+                        if _prev_rem is not None:
+                            _after_rem = max(0, int(_prev_rem) - total_billed_cr)
+                            _KEY_LAST_REMAINING[key] = _after_rem
                     else:
                         _after_rem = max(0, int(_prev_rem) - total_billed_cr)
                         _KEY_LAST_REMAINING[key] = _after_rem
@@ -878,6 +880,8 @@ async def _fetch_html_multi(
                     return body, eff_u, f"{mode_name}_{platform}", total_billed_cr, cr_note, ""
 
                 traces.append(f"{mode_name}:{resp.status_code}({len(body)}B)")
+                if resp.status_code == 404 and not _is_short_link(target_url):
+                    break
             except Exception as exc:
                 traces.append(f"{mode_name}:{type(exc).__name__}")
 
@@ -1441,83 +1445,23 @@ async def verify_myntra_cart_coupons(
             "x-myntraweb": "Yes",
         }
 
-        found_live = False
+        # Fast 2.0s parallel direct gateway coupon check (0 credits; no 60s blocking render!)
         try:
-            async with httpx.AsyncClient(headers=gw_headers, follow_redirects=True, timeout=4.0) as sess:
-                try:
-                    await sess.get("https://www.myntra.com/", timeout=2.5)
-                except Exception:
-                    pass
-                for gu in gw_urls:
+            async with httpx.AsyncClient(headers=gw_headers, follow_redirects=True, timeout=2.0) as sess:
+                async def _try_gw(gu: str):
                     try:
-                        resp = await sess.get(gu, timeout=3.5)
-                        if resp.status_code == 200 and resp.text.strip().startswith(("{", "[")):
-                            extracted = _extract_myntra_coupons_from_json(resp.json(), selling_price)
-                            if extracted:
-                                _merge_entries(extracted)
-                                found_live = True
-                                break
+                        r_g = await sess.get(gu, timeout=2.0)
+                        if r_g.status_code == 200 and r_g.text.strip().startswith(("{", "[")):
+                            return _extract_myntra_coupons_from_json(r_g.json(), selling_price)
                     except Exception:
-                        continue
+                        return []
+                    return []
+                gw_results = await asyncio.gather(*(_try_gw(gu) for gu in gw_urls[:2]), return_exceptions=True)
+                for res_g in gw_results:
+                    if isinstance(res_g, list) and res_g:
+                        _merge_entries(res_g)
         except Exception:
             pass
-
-        keys = [k.strip() for k in (scraperapi_keys or []) if k and k.strip()]
-        healthy_keys = [k for k in keys if _KEY_LAST_REMAINING.get(k, 1) > 0] or keys
-        if not found_live and not merged and healthy_keys:
-            client = _get_http_client()
-            _st_key, _st_sess = _MYNTRA_STICKY_SESSIONS.pop(str(style_id), ("", ""))
-            key = _st_key if (_st_key and _st_key in healthy_keys) else healthy_keys[0]
-            s2_urls = [
-                f"https://www.myntra.com/gateway/v2/product/{style_id}/best-price",
-                f"https://www.myntra.com/gateway/v2/product/{style_id}/offers",
-            ]
-            for gu in s2_urls:
-                try:
-                    params = {
-                        "api_key": key,
-                        "url": gu,
-                        "premium": "true",
-                        **({"session_number": _st_sess} if _st_sess else {}),
-                    }
-                    resp = await client.get("https://api.scraperapi.com", params=params, timeout=14.0)
-                    if resp.status_code == 200:
-                        extra_cr += max(10, _safe_estimate_sapi_credits(params, resp_headers=resp.headers))
-                        extra_key = key
-                    elif resp.status_code in (401, 403):
-                        _KEY_LAST_REMAINING[key] = 0
-                    if resp.status_code == 200 and resp.text.strip().startswith(("{", "[")):
-                        extracted = _extract_myntra_coupons_from_json(resp.json(), selling_price)
-                        if extracted:
-                            _merge_entries(extracted)
-                            found_live = True
-                            break
-                except Exception:
-                    continue
-
-        if not found_live and not merged and has_service_on_pdp and selling_price >= 499 and healthy_keys:
-            client = _get_http_client()
-            key = healthy_keys[0]
-            try:
-                params = {
-                    "api_key": key,
-                    "url": f"https://www.myntra.com/{style_id}/buy",
-                    "premium": "true",
-                    "render": "true",
-                    "device_type": "mobile",
-                }
-                resp = await client.get("https://api.scraperapi.com", params=params, timeout=32.0)
-                if resp.status_code == 200:
-                    extra_cr += max(25, _safe_estimate_sapi_credits(params, resp_headers=resp.headers))
-                    extra_key = key
-                elif resp.status_code in (401, 403):
-                    _KEY_LAST_REMAINING[key] = 0
-                if resp.status_code == 200 and resp.text:
-                    md_entries = _extract_myntra_megadeal_from_html(resp.text, selling_price)
-                    if md_entries:
-                        _merge_entries(md_entries)
-            except Exception:
-                pass
 
     for c in merged:
         cc = str(c.get("code") or "").upper()
