@@ -6,68 +6,311 @@ Serves:
 """
 from __future__ import annotations
 
+import gzip
 import html
 import json
+import logging
 import re
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from database import Alert, PriceSnapshot, Product, UserWatch
+
+logger = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
-_BUYHATKE_CACHE: Dict[str, Tuple[float, Dict[str, object]]] = {}
-_BUYHATKE_TTL_SEC = 21600.0  # 6 hours
+_HIST_CACHE: Dict[str, Tuple[float, float, Dict[str, object]]] = {}
+_HIST_TTL_OK = 21600.0   # 6 hours for valid history
+_HIST_TTL_EMPTY = 300.0  # 5 min for transient empty/timeout
+
+_BH_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-IN,en;q=0.9",
+    "Accept-Encoding": "gzip, identity",
+}
+
+_STRIP_QS_KEYS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "fbclid", "gclid", "srsltid", "ref", "ref_", "shared", "cmpid", "affid",
+    "tag", "linkcode", "psc", "smid", "sp_csd", "th",
+}
 
 
-def _parse_buyhatke_html(raw_html: str) -> Dict[str, object]:
+def _clean_product_url_for_history(product_url: str) -> str:
+    """Strips tracking query params while preserving essential product IDs (e.g. Flipkart pid/lid)."""
+    raw = (product_url or "").strip()
+    if not raw.startswith(("http://", "https://")):
+        return ""
+    try:
+        p = urllib.parse.urlsplit(raw)
+        if p.query:
+            qs = urllib.parse.parse_qsl(p.query, keep_blank_values=False)
+            kept = [(k, v) for k, v in qs if k.lower() not in _STRIP_QS_KEYS and not k.lower().startswith("utm_")]
+            new_q = urllib.parse.urlencode(kept)
+        else:
+            new_q = ""
+        return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, new_q, ""))
+    except Exception:
+        return raw
+
+
+def _http_get_text(url: str, accept: str = "", timeout: float = 5.5, max_bytes: int = 900_000) -> Tuple[str, str]:
+    """Fetches URL with redirect following + transparent gzip decode. Returns (final_url, body_text)."""
+    headers = dict(_BH_HEADERS)
+    if accept:
+        headers["Accept"] = accept
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        final_url = resp.geturl() or url
+        raw = resp.read(max_bytes)
+        enc = (resp.headers.get("Content-Encoding") or "").lower()
+        if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+            try:
+                raw = gzip.decompress(raw)
+            except Exception:
+                pass
+        return final_url, raw.decode("utf-8", errors="ignore")
+
+
+def _decode_sveltekit_devalue(payload: Any) -> List[Any]:
     """
-    Extracts historical price points, ATL/ATH/Avg stats, and cross-store compare offers
-    from BuyHatke's SSR SvelteKit HTML (0 credits, pure stdlib).
+    Decodes SvelteKit __data.json (`{"type":"data","nodes":[{"type":"data","data":[...]}]}`)
+    where each node's `data` array uses integer indices as references to other slots.
     """
+    if not isinstance(payload, dict):
+        return []
+    nodes = payload.get("nodes")
+    if not isinstance(nodes, list):
+        return []
+
+    decoded_nodes: List[Any] = []
+    for node in nodes:
+        if not isinstance(node, dict) or node.get("type") != "data":
+            continue
+        arr = node.get("data")
+        if not isinstance(arr, list) or not arr:
+            continue
+
+        memo: Dict[int, Any] = {}
+        visiting: set = set()
+        budget = [12000]
+
+        def resolve(idx: Any, depth: int = 0) -> Any:
+            if budget[0] <= 0 or depth > 14:
+                return None
+            if not isinstance(idx, int) or idx < 0 or idx >= len(arr):
+                return idx
+            if idx in memo:
+                return memo[idx]
+            if idx in visiting:
+                return None
+            visiting.add(idx)
+            budget[0] -= 1
+            val = arr[idx]
+            if isinstance(val, dict):
+                out_d = {}
+                for k, v in val.items():
+                    out_d[k] = resolve(v, depth + 1) if isinstance(v, int) else v
+                res = out_d
+            elif isinstance(val, list):
+                # SvelteKit devalue typed markers e.g. ["Date", "2026-..."] or ["Set", ...]
+                if len(val) == 2 and isinstance(val[0], str) and val[0] in ("Date", "BigInt", "URL"):
+                    res = val[1]
+                else:
+                    res = [resolve(x, depth + 1) if isinstance(x, int) else x for x in val[:2500]]
+            else:
+                res = val
+            visiting.discard(idx)
+            memo[idx] = res
+            return res
+
+        try:
+            decoded_nodes.append(resolve(0, 0))
+        except Exception:
+            continue
+    return decoded_nodes
+
+
+def _parse_ts_ms(raw_t: Any) -> int:
+    """Converts epoch s/ms or ISO/human date strings into epoch milliseconds (2020..2032)."""
+    if isinstance(raw_t, (int, float)):
+        iv = int(raw_t)
+        ts_ms = iv * 1000 if 1_577_836_800 <= iv <= 1_956_528_000 else iv
+        if 1_577_836_800_000 <= ts_ms <= 1_956_528_000_000:
+            return ts_ms
+        return 0
+    if isinstance(raw_t, str):
+        s = raw_t.strip()
+        if not s:
+            return 0
+        if s.isdigit():
+            return _parse_ts_ms(int(s))
+        # ISO date YYYY-MM-DD...
+        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", s)
+        if m:
+            try:
+                dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
+                return int(dt.timestamp() * 1000)
+            except Exception:
+                return 0
+        # DD-MM-YYYY or DD/MM/YYYY
+        m2 = re.match(r"^(\d{2})[-/](\d{2})[-/](\d{4})", s)
+        if m2:
+            try:
+                dt = datetime(int(m2.group(3)), int(m2.group(2)), int(m2.group(1)), tzinfo=timezone.utc)
+                return int(dt.timestamp() * 1000)
+            except Exception:
+                return 0
+    return 0
+
+
+def _parse_price_int(raw_p: Any) -> int:
+    if isinstance(raw_p, bool):
+        return 0
+    if isinstance(raw_p, (int, float)):
+        iv = int(round(raw_p))
+        return iv if 10 <= iv <= 5_000_000 else 0
+    if isinstance(raw_p, str):
+        cleaned = re.sub(r"[^\d.]", "", raw_p)
+        if cleaned:
+            try:
+                iv = int(round(float(cleaned)))
+                return iv if 10 <= iv <= 5_000_000 else 0
+            except Exception:
+                return 0
+    return 0
+
+
+def _parse_tilde_series(s: str, pts_map: Dict[int, int]) -> None:
+    """Parses compact BuyHatke `YYYY-MM-DD~price~YYYY-MM-DD~price` or `ts,price;...` strings."""
+    if not s or len(s) < 12:
+        return
+    if "~" in s:
+        parts = s.split("~")
+        if len(parts) >= 4:
+            for i in range(0, len(parts) - 1, 2):
+                ts_ms = _parse_ts_ms(parts[i])
+                pr = _parse_price_int(parts[i + 1])
+                if ts_ms and pr:
+                    pts_map[ts_ms] = pr
+
+
+def _extract_from_decoded_tree(root: Any, pts_map: Dict[int, int], stats: Dict[str, int], compare: List[dict], seen_c: set) -> None:
+    """Recursively walks decoded SvelteKit JSON to pull price history points, stats, and cross-store offers."""
+    stack: List[Tuple[Any, int]] = [(root, 0)]
+    visited_ids: set = set()
+    steps = 0
+
+    while stack and steps < 10000:
+        obj, depth = stack.pop()
+        steps += 1
+        if depth > 14 or obj is None:
+            continue
+        oid = id(obj)
+        if isinstance(obj, (dict, list)):
+            if oid in visited_ids:
+                continue
+            visited_ids.add(oid)
+
+        if isinstance(obj, str):
+            if "~" in obj and len(obj) >= 16:
+                _parse_tilde_series(obj, pts_map)
+            continue
+
+        if isinstance(obj, list):
+            # Check if list is a series of [ts, price] pairs or {date, price} dicts
+            for item in obj:
+                if isinstance(item, list) and len(item) >= 2:
+                    ts_ms = _parse_ts_ms(item[0])
+                    pr = _parse_price_int(item[1])
+                    if ts_ms and pr:
+                        pts_map[ts_ms] = pr
+                        continue
+                elif isinstance(item, dict):
+                    # Date/price point dict
+                    t_raw = (
+                        item.get("date") or item.get("time") or item.get("x")
+                        or item.get("timestamp") or item.get("recordedAt") or item.get("created_at")
+                    )
+                    p_raw = (
+                        item.get("price") if "price" in item else
+                        item.get("y") if "y" in item else
+                        item.get("sellingPrice") if "sellingPrice" in item else
+                        item.get("cur_price") if "cur_price" in item else
+                        item.get("value")
+                    )
+                    ts_ms = _parse_ts_ms(t_raw)
+                    pr = _parse_price_int(p_raw)
+                    if ts_ms and pr:
+                        pts_map[ts_ms] = pr
+                    # Cross-store compare offer dict
+                    st_raw = (
+                        item.get("siteName") or item.get("storeName") or item.get("site_name")
+                        or item.get("site") or item.get("store") or item.get("domain")
+                    )
+                    u_raw = (
+                        item.get("link") or item.get("url") or item.get("productUrl")
+                        or item.get("prod_url") or item.get("deeplink") or item.get("redirectUrl")
+                    )
+                    if isinstance(st_raw, str) and isinstance(u_raw, str) and u_raw.startswith("http") and pr:
+                        st_clean = re.sub(r"\.com$|\.in$", "", st_raw.strip(), flags=re.I)
+                        st_clean = st_clean[:20].strip()
+                        if st_clean and "buyhatke" not in st_clean.lower():
+                            ck = (st_clean.lower(), pr)
+                            if ck not in seen_c and len(compare) < 4:
+                                seen_c.add(ck)
+                                compare.append({"store": st_clean, "price": pr, "url": u_raw.strip()})
+                if isinstance(item, (dict, list, str)):
+                    stack.append((item, depth + 1))
+            continue
+
+        if isinstance(obj, dict):
+            # Parallel arrays: dates/labels + prices/values
+            x_arr = obj.get("dates") or obj.get("labels") or obj.get("timestamps") or obj.get("x")
+            y_arr = obj.get("prices") or obj.get("values") or obj.get("y")
+            if isinstance(x_arr, list) and isinstance(y_arr, list) and len(x_arr) == len(y_arr) and len(x_arr) >= 2:
+                for xv, yv in zip(x_arr, y_arr):
+                    ts_ms = _parse_ts_ms(xv)
+                    pr = _parse_price_int(yv)
+                    if ts_ms and pr:
+                        pts_map[ts_ms] = pr
+
+            # Stats keys
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if kl in ("lowestprice", "minprice", "min_price", "alltimelow", "lowest") and not stats["atl"]:
+                    pv = _parse_price_int(v)
+                    if pv:
+                        stats["atl"] = pv
+                elif kl in ("highestprice", "maxprice", "max_price", "alltimehigh", "highest") and not stats["ath"]:
+                    pv = _parse_price_int(v)
+                    if pv:
+                        stats["ath"] = pv
+                elif kl in ("avgprice", "averageprice", "avg_price", "average") and not stats["avg"]:
+                    pv = _parse_price_int(v)
+                    if pv:
+                        stats["avg"] = pv
+                if isinstance(v, (dict, list, str)):
+                    stack.append((v, depth + 1))
+
+
+def _finalize_history_result(pts_map: Dict[int, int], stats: Dict[str, int], compare: List[dict]) -> Dict[str, object]:
     out: Dict[str, object] = {
         "points": [],
-        "atl": 0,
-        "ath": 0,
-        "avg": 0,
-        "deal_score": None,
-        "compare": [],
+        "atl": stats.get("atl", 0),
+        "ath": stats.get("ath", 0),
+        "avg": stats.get("avg", 0),
+        "compare": compare[:4],
     }
-    if not raw_html or len(raw_html) < 400:
-        return out
-
-    pts_map: Dict[int, int] = {}
-
-    # 1) Extract [timestamp, price] pairs (Highcharts / SvelteKit price series)
-    for m in re.finditer(r"\[\s*(\d{10,13})\s*,\s*(\d{2,7}(?:\.\d+)?)\s*\]", raw_html):
-        ts_raw = int(m.group(1))
-        pr_val = int(round(float(m.group(2))))
-        if pr_val < 10 or pr_val > 5_000_000:
-            continue
-        ts_ms = ts_raw * 1000 if ts_raw < 10_000_000_000 else ts_raw
-        # Sanity check: between 2020-01-01 and 2032-01-01
-        if 1577836800000 <= ts_ms <= 1956528000000:
-            pts_map[ts_ms] = pr_val
-
-    # 2) Extract ISO-date price objects e.g. {"date":"2026-10-12","price":2847} or {x:"2026-10-12",y:2847}
-    if len(pts_map) < 3:
-        for m in re.finditer(
-            r'["\']?(?:date|time|x|recordedAt)["\']?\s*:\s*["\'](\d{4}-\d{2}-\d{2}[^"\']{0,16})["\']\s*,\s*["\']?(?:price|y|value|sellingPrice)["\']?\s*:\s*(\d{2,7})',
-            raw_html,
-            re.IGNORECASE,
-        ):
-            try:
-                d_str = m.group(1)[:10]
-                dt = datetime.strptime(d_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-                pr_val = int(m.group(2))
-                if 10 <= pr_val <= 5_000_000:
-                    pts_map[int(dt.timestamp() * 1000)] = pr_val
-            except Exception:
-                continue
-
     if pts_map:
         sorted_pts = []
         for ts_ms in sorted(pts_map.keys()):
@@ -80,78 +323,175 @@ def _parse_buyhatke_html(raw_html: str) -> Dict[str, object]:
                 "fp": pr_val,
                 "cc": "",
                 "sz": 0,
-                "src": "bh",
             })
         out["points"] = sorted_pts
         vals = [p["sp"] for p in sorted_pts]
-        out["atl"] = min(vals)
-        out["ath"] = max(vals)
-        out["avg"] = int(round(sum(vals) / len(vals)))
-
-    # 3) Extract explicit lowest/highest/average stats if present in SSR JSON/text
-    for key_out, pats in (
-        ("atl", (r'["\']?(?:lowestPrice|minPrice|allTimeLow|lowest)["\']?\s*:\s*(\d{2,7})', r"All\s*time\s*low\s*price\s*\(?₹\s*([0-9,]+)\)?")),
-        ("ath", (r'["\']?(?:highestPrice|maxPrice|allTimeHigh|highest)["\']?\s*:\s*(\d{2,7})',)),
-        ("avg", (r'["\']?(?:avgPrice|averagePrice|average)["\']?\s*:\s*(\d{2,7})',)),
-    ):
-        if not out[key_out]:
-            for pat in pats:
-                mm = re.search(pat, raw_html, re.IGNORECASE)
-                if mm:
-                    val = int(re.sub(r"[^\d]", "", mm.group(1)) or "0")
-                    if 10 <= val <= 5_000_000:
-                        out[key_out] = val
-                        break
-
-    # 4) Extract cross-store comparison items if present
-    comp: List[dict] = []
-    seen_c = set()
-    for m in re.finditer(
-        r'["\']?(?:siteName|storeName|site|store)["\']?\s*:\s*["\']([A-Za-z][A-Za-z0-9 ]{1,20})["\'][^{}]{0,220}?["\']?(?:price|cur_price|sellingPrice)["\']?\s*:\s*(\d{2,7})[^{}]{0,220}?["\']?(?:link|url|productUrl)["\']?\s*:\s*["\'](https?://[^"\']+)["\']',
-        raw_html,
-        re.IGNORECASE,
-    ):
-        st_n = m.group(1).strip()
-        pr_v = int(m.group(2))
-        u_v = m.group(3).strip()
-        k = (st_n.lower(), pr_v)
-        if k not in seen_c and 10 <= pr_v <= 5_000_000:
-            seen_c.add(k)
-            comp.append({"store": st_n[:20], "price": pr_v, "url": u_v})
-            if len(comp) >= 4:
-                break
-    out["compare"] = comp
+        if not out["atl"]:
+            out["atl"] = min(vals)
+        if not out["ath"]:
+            out["ath"] = max(vals)
+        if not out["avg"]:
+            out["avg"] = int(round(sum(vals) / len(vals)))
     return out
 
 
-def _fetch_buyhatke_history(product_url: str) -> Dict[str, object]:
-    """Fetches BuyHatke's public price history page via buyhatke.com/<url> (0 credits, 6h cache, fail-safe)."""
-    clean_u = (product_url or "").strip()
-    if not clean_u.startswith(("http://", "https://")):
-        return {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
-    now_t = time.time()
-    cached = _BUYHATKE_CACHE.get(clean_u)
-    if cached and (now_t - cached[0]) < _BUYHATKE_TTL_SEC:
-        return cached[1]
-    bh_url = f"https://buyhatke.com/{clean_u}"
-    res: Dict[str, object] = {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
-    try:
-        req = urllib.request.Request(
-            bh_url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-IN,en;q=0.9",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=5.5) as resp:
-            raw_bytes = resp.read(700_000)
-            res = _parse_buyhatke_html(raw_bytes.decode("utf-8", errors="ignore"))
-    except Exception:
-        pass
-    _BUYHATKE_CACHE[clean_u] = (now_t, res)
-    return res
+def _parse_buyhatke_html(raw_html: str) -> Dict[str, object]:
+    """
+    Extracts historical price points, ATL/ATH/Avg stats, and cross-store compare offers
+    from SSR HTML or JSON payloads (0 credits, pure stdlib).
+    """
+    pts_map: Dict[int, int] = {}
+    stats = {"atl": 0, "ath": 0, "avg": 0}
+    comp: List[dict] = []
+    seen_c: set = set()
+    if not raw_html or len(raw_html) < 20:
+        return _finalize_history_result(pts_map, stats, comp)
 
+    # 0) If raw_html is already SvelteKit __data.json or JSON
+    stripped = raw_html.lstrip()
+    if stripped.startswith("{"):
+        try:
+            j = json.loads(stripped)
+            decoded = _decode_sveltekit_devalue(j)
+            if decoded:
+                for dn in decoded:
+                    _extract_from_decoded_tree(dn, pts_map, stats, comp, seen_c)
+            else:
+                _extract_from_decoded_tree(j, pts_map, stats, comp, seen_c)
+            if pts_map or comp or stats["atl"]:
+                return _finalize_history_result(pts_map, stats, comp)
+        except Exception:
+            pass
+
+    # 1) Compact tilde-delimited price history strings inside HTML/scripts
+    for tm in re.finditer(r'["\']((?:\d{4}-\d{2}-\d{2}~\d{2,7}~?){2,})["\']', raw_html):
+        _parse_tilde_series(tm.group(1), pts_map)
+
+    # 2) Extract [timestamp, price] pairs (Highcharts / SvelteKit price series)
+    for m in re.finditer(r"\[\s*(\d{10,13})\s*,\s*(\d{2,7}(?:\.\d+)?)\s*\]", raw_html):
+        ts_ms = _parse_ts_ms(int(m.group(1)))
+        pr_val = _parse_price_int(float(m.group(2)))
+        if ts_ms and pr_val:
+            pts_map[ts_ms] = pr_val
+
+    # 3) Extract ISO-date price objects e.g. {"date":"2026-10-12","price":2847}
+    if len(pts_map) < 3:
+        for m in re.finditer(
+            r'["\']?(?:date|time|x|recordedAt)["\']?\s*:\s*["\'](\d{4}-\d{2}-\d{2}[^"\']{0,16})["\']\s*,\s*["\']?(?:price|y|value|sellingPrice)["\']?\s*:\s*(\d{2,7})',
+            raw_html,
+            re.IGNORECASE,
+        ):
+            ts_ms = _parse_ts_ms(m.group(1))
+            pr_val = _parse_price_int(m.group(2))
+            if ts_ms and pr_val:
+                pts_map[ts_ms] = pr_val
+
+    # 4) Explicit lowest/highest/average stats in SSR JSON/text
+    for key_out, pats in (
+        ("atl", (r'["\']?(?:lowestPrice|minPrice|min_price|allTimeLow|lowest)["\']?\s*:\s*(\d{2,7})', r"All\s*time\s*low\s*price\s*\(?₹\s*([0-9,]+)\)?")),
+        ("ath", (r'["\']?(?:highestPrice|maxPrice|max_price|allTimeHigh|highest)["\']?\s*:\s*(\d{2,7})',)),
+        ("avg", (r'["\']?(?:avgPrice|averagePrice|avg_price|average)["\']?\s*:\s*(\d{2,7})',)),
+    ):
+        if not stats[key_out]:
+            for pat in pats:
+                mm = re.search(pat, raw_html, re.IGNORECASE)
+                if mm:
+                    val = _parse_price_int(mm.group(1))
+                    if val:
+                        stats[key_out] = val
+                        break
+
+    # 5) Cross-store comparison items in HTML/JSON
+    if not comp:
+        for m in re.finditer(
+            r'["\']?(?:siteName|storeName|site_name|site|store)["\']?\s*:\s*["\']([A-Za-z][A-Za-z0-9 .]{1,20})["\'][^{}]{0,260}?["\']?(?:price|cur_price|sellingPrice)["\']?\s*:\s*(\d{2,7})[^{}]{0,260}?["\']?(?:link|url|productUrl|prod_url)["\']?\s*:\s*["\'](https?://[^"\']+)["\']',
+            raw_html,
+            re.IGNORECASE,
+        ):
+            st_n = re.sub(r"\.com$|\.in$", "", m.group(1).strip(), flags=re.I)[:20].strip()
+            pr_v = _parse_price_int(m.group(2))
+            u_v = m.group(3).strip()
+            k = (st_n.lower(), pr_v)
+            if st_n and "buyhatke" not in st_n.lower() and k not in seen_c and pr_v:
+                seen_c.add(k)
+                comp.append({"store": st_n, "price": pr_v, "url": u_v})
+                if len(comp) >= 4:
+                    break
+
+    return _finalize_history_result(pts_map, stats, comp)
+
+
+def _fetch_buyhatke_history(product_url: str) -> Dict[str, object]:
+    """
+    Silently fetches historical price data + cross-store comparisons on the backend
+    (0 ScraperAPI credits, SvelteKit __data.json + devalue decoder + HTML fallback, fail-safe).
+    """
+    clean_u = _clean_product_url_for_history(product_url)
+    if not clean_u:
+        return {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
+
+    now_t = time.time()
+    cached = _HIST_CACHE.get(clean_u)
+    if cached and (now_t - cached[0]) < cached[1]:
+        return cached[2]
+
+    pts_map: Dict[int, int] = {}
+    stats = {"atl": 0, "ath": 0, "avg": 0}
+    comp: List[dict] = []
+    seen_c: set = set()
+    res: Dict[str, object] = {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
+
+    try:
+        # Step 1: Follow redirect from buyhatke.com/<product_url> to canonical slug URL
+        entry_url = f"https://buyhatke.com/{clean_u}"
+        final_url, html_body = _http_get_text(entry_url, timeout=6.0)
+
+        # Resolve canonical URL from HTML <link rel="canonical"> if redirect didn't land on slug
+        canon_url = final_url
+        if "price-in-india-" not in canon_url:
+            cm = re.search(r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\'](https://buyhatke\.com/[^"\']+)["\']', html_body, re.I)
+            if cm:
+                canon_url = cm.group(1).strip()
+
+        # Step 2: Fetch SvelteKit __data.json from canonical URL (richest structured data!)
+        if "buyhatke.com/" in canon_url and canon_url.rstrip("/") != "https://buyhatke.com":
+            base_u = canon_url.split("?", 1)[0].rstrip("/")
+            if not base_u.endswith("__data.json"):
+                data_json_url = f"{base_u}/__data.json"
+                try:
+                    _, dj_text = _http_get_text(data_json_url, accept="application/json,*/*;q=0.8", timeout=5.0)
+                    dj_parsed = json.loads(dj_text)
+                    decoded = _decode_sveltekit_devalue(dj_parsed)
+                    if decoded:
+                        for dn in decoded:
+                            _extract_from_decoded_tree(dn, pts_map, stats, comp, seen_c)
+                    else:
+                        _extract_from_decoded_tree(dj_parsed, pts_map, stats, comp, seen_c)
+                except Exception as exc:
+                    logger.debug("History __data.json fetch skipped: %s", exc)
+
+        # Step 3: Merge any additional points/stats/compare from SSR HTML
+        html_res = _parse_buyhatke_html(html_body)
+        for p in (html_res.get("points") or []):
+            if p["t"] not in pts_map:
+                pts_map[p["t"]] = p["sp"]
+        for sk in ("atl", "ath", "avg"):
+            if not stats[sk] and int(html_res.get(sk) or 0) > 0:
+                stats[sk] = int(html_res[sk])
+        for c_it in (html_res.get("compare") or []):
+            ck = (str(c_it.get("store", "")).lower(), int(c_it.get("price", 0)))
+            if ck not in seen_c and len(comp) < 4:
+                seen_c.add(ck)
+                comp.append(c_it)
+
+        res = _finalize_history_result(pts_map, stats, comp)
+    except Exception as exc:
+        logger.debug("External history fetch failed: %s", exc)
+
+    has_useful = bool(res.get("points") or res.get("compare") or res.get("atl"))
+    ttl = _HIST_TTL_OK if has_useful else _HIST_TTL_EMPTY
+    _HIST_CACHE[clean_u] = (now_t, ttl, res)
+    return res
 
 _STORE_META: Dict[str, Dict[str, str]] = {
     "ajio": {"name": "Ajio", "badge": "#0ea5e9", "bg": "rgba(14,165,233,0.16)"},
@@ -300,9 +640,10 @@ def render_history_page(
         except Exception:
             sz_cnt = 0
         sp_i = int(sp or 0)
-        fp_i = int(fp or 0) or sp_i
         if sp_i <= 0:
             continue
+        raw_fp = int(fp or 0)
+        fp_i = raw_fp if (raw_fp >= int(sp_i * 0.25)) else sp_i
         points.append({
             "t": _to_epoch_ms(rec_at),
             "lbl": _fmt_ist(rec_at),
@@ -317,7 +658,7 @@ def render_history_page(
             "t": _to_epoch_ms(prod.last_checked_at or datetime.now(timezone.utc)),
             "lbl": _fmt_ist(prod.last_checked_at or datetime.now(timezone.utc)),
             "sp": int(prod.current_price or 0),
-            "fp": int(prod.final_payable or 0) or int(prod.current_price or 0),
+            "fp": (int(prod.final_payable or 0) if int(prod.final_payable or 0) >= int((prod.current_price or 0) * 0.25) else int(prod.current_price or 0)),
             "cc": str(prod.best_coupon_code or "")[:32],
             "sz": 0,
         })
@@ -337,7 +678,6 @@ def render_history_page(
     plat = (prod.platform or "ajio").strip().lower()
     sm = _STORE_META.get(plat, {"name": plat.title(), "badge": "#38bdf8", "bg": "rgba(56,189,248,0.16)"})
     buy_url = wrap_url_fn(prod.url, plat) if wrap_url_fn else prod.url
-    bh_direct_url = f"https://buyhatke.com/{prod.url}" if (prod.url or "").startswith("http") else ""
 
     cur = int(prod.current_price or 0)
     mrp = int(prod.mrp or 0)
@@ -354,7 +694,8 @@ def render_history_page(
         ath = bh_ath
     if bh_avg > 0 and (len(rows) < 5 or avg <= 0):
         avg = bh_avg
-    fp = int(prod.final_payable or 0) or cur
+    raw_cur_fp = int(prod.final_payable or 0)
+    fp = raw_cur_fp if (raw_cur_fp >= int(cur * 0.25)) else cur
     best_code = (prod.best_coupon_code or "").strip()
     best_save = int(prod.best_coupon_savings or 0)
 
@@ -428,11 +769,17 @@ def render_history_page(
 
     compare_cards = []
     for cmp_it in bh_compare[:4]:
-        st_n = html.escape(str(cmp_it.get("store") or "Store"))
-        pr_v = int(cmp_it.get("price") or 0)
-        u_v = str(cmp_it.get("url") or "")
-        if not pr_v or not u_v.startswith("http"):
+        st_raw = str(cmp_it.get("store") or "Store").strip()
+        if "buyhatke" in st_raw.lower():
             continue
+        st_n = html.escape(st_raw)
+        pr_v = int(cmp_it.get("price") or 0)
+        u_v = str(cmp_it.get("url") or "").strip()
+        if not pr_v or not u_v.startswith("http") or "buyhatke.com" in u_v.lower():
+            continue
+        if wrap_url_fn:
+            cmp_plat = next((k for k in ("ajio", "myntra", "flipkart", "amazon") if k in st_raw.lower() or k in u_v.lower()), plat)
+            u_v = wrap_url_fn(u_v, cmp_plat)
         diff_badge = f'<span class="badge pill-green">Save ₹{cur - pr_v:,}</span>' if (cur > pr_v) else ""
         compare_cards.append(
             f'<div class="cp-row"><div class="cp-info"><div class="cp-head"><span class="cp-code">{st_n}</span>'
@@ -445,15 +792,13 @@ def render_history_page(
         if compare_cards
         else ""
     )
-    src_badge = '<span class="badge pill-green">📡 BuyHatke + DMRX</span>' if has_bh else '<span class="badge pill-cyan">📊 DMRX Live</span>'
-    bh_btn_html = '<button class="btn btn-hist" onclick="openBH()" style="flex:0.75">📊 BuyHatke</button>' if bh_direct_url else ""
+    src_badge = '<span class="badge pill-green" style="margin-left:auto">⚡ Full History</span>' if has_bh else '<span class="badge pill-cyan" style="margin-left:auto">📊 Live Tracked</span>'
 
     payload_json = _safe_json_for_script({
         "points": points,
         "avg": avg,
         "atl": atl,
         "buyUrl": buy_url,
-        "bhUrl": bh_direct_url,
     })
 
     return f"""<!DOCTYPE html>
@@ -542,7 +887,7 @@ def render_history_page(
 
   <div class="card">
     <div class="sec-head">
-      <div class="sec-t" style="margin:0;display:flex;align-items:center;gap:6px">📉 Price History {src_badge}</div>
+      <div class="sec-t" style="margin:0;white-space:nowrap">📉 Price History</div>
       <div class="ranges" id="ranges">
         <button class="r-btn" data-d="7">7D</button>
         <button class="r-btn" data-d="30">30D</button>
@@ -554,10 +899,11 @@ def render_history_page(
     <div class="chart-box" id="chartBox">
       <svg class="chart-svg" id="chartSvg" viewBox="0 0 360 200" preserveAspectRatio="none"></svg>
     </div>
-    <div class="legend">
+    <div class="legend" style="align-items:center;flex-wrap:wrap">
       <span class="lg-i"><span class="lg-dot" style="background:#38bdf8"></span>Selling Price</span>
       <span class="lg-i"><span class="lg-dot" style="background:#22c55e;border-top:2px dashed #22c55e;height:0"></span>Final Payable</span>
       <span class="lg-i"><span class="lg-dot" style="background:#64748b"></span>Avg</span>
+      {src_badge}
     </div>
   </div>
 
@@ -572,7 +918,6 @@ def render_history_page(
 
 <div class="sticky-bar">
   <div class="sticky-in">
-    {bh_btn_html}
     <button class="btn btn-buy" onclick="openBuy()">🛒 Buy on {html.escape(sm['name'])}</button>
   </div>
 </div>
@@ -609,7 +954,6 @@ function openExt(u) {{
   if (tg && tg.openLink) tg.openLink(u);
   else window.open(u, "_blank", "noopener");
 }}
-function openBH() {{ if (DATA.bhUrl) openExt(DATA.bhUrl); }}
 function openBuy() {{
   if (tg && tg.openLink) tg.openLink(DATA.buyUrl);
   else window.open(DATA.buyUrl, "_blank", "noopener");
@@ -746,7 +1090,8 @@ def render_dashboard_page(
         disc = int(p.discount_pct or 0)
         atl = int(p.all_time_low or 0)
         avg = int(p.avg_price or 0)
-        fp = int(p.final_payable or 0) or cur
+        raw_fp_d = int(p.final_payable or 0)
+        fp = raw_fp_d if (raw_fp_d >= int(cur * 0.25)) else cur
         try:
             szs = json.loads(p.sizes_json or "[]")
             oos = bool(szs) and not any(bool(s.get("in_stock")) for s in szs)
