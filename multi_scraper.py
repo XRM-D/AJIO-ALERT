@@ -185,9 +185,19 @@ def _normalize_store_url(url: str, platform: str) -> str:
         return u
 
     if platform == "myntra":
-        m_sid = re.search(r"/(\d{5,12})(?:/buy/?|/?(?:\?|#|$))", u)
+        # Strip /mailers/ from Myntra mobile app share links & preserve the full valid slug!
+        # Note: https://www.myntra.com/<id>/buy WITHOUT slug returns 404 on Myntra.
+        p_m = urlparse(u)
+        clean_path = re.sub(r"^/mailers/", "/", p_m.path or "", flags=re.IGNORECASE)
+        clean_path = re.sub(r"/{2,}", "/", clean_path).rstrip("/")
+        # Full slug URL: /<cat>/<brand>/<slug>/<id>/buy or /<cat>/<brand>/<slug>/<id>
+        m_full = re.match(r"^(/[^/]+(?:/[^/]+)+/\d{5,12})(?:/buy)?$", clean_path, re.IGNORECASE)
+        if m_full:
+            return f"https://www.myntra.com{m_full.group(1)}/buy"
+        # Bare numeric ID URL: /<id> or /<id>/buy -> use https://www.myntra.com/<id> (Myntra 301s to full slug)
+        m_sid = re.search(r"/(\d{5,12})(?:/buy/?|/?(?:\?|#|$))", clean_path)
         if m_sid:
-            return f"https://www.myntra.com/{m_sid.group(1)}/buy"
+            return f"https://www.myntra.com/{m_sid.group(1)}"
         return u
 
     if platform == "amazon":
@@ -766,9 +776,9 @@ async def _fetch_html_multi(
         ]
     elif platform == "myntra":
         modes = [
-            ("sapi_desktop", {"device_type": "desktop", "follow_redirect": "true"}, 11.0),
-            ("sapi_premium", {"premium": "true", "device_type": "desktop", "follow_redirect": "true"}, 18.0),
-            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 28.0),
+            ("sapi_desktop", {"device_type": "desktop", "country_code": "in", "follow_redirect": "true"}, 12.0),
+            ("sapi_premium", {"premium": "true", "device_type": "desktop", "country_code": "in", "follow_redirect": "true"}, 18.0),
+            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "country_code": "in", "follow_redirect": "true"}, 28.0),
         ]
     else:
         modes = [
