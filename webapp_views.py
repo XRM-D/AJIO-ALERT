@@ -1014,9 +1014,7 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
     if not prod:
         return None
     points = _build_local_points(db, prod)
-    _cached_bh = _get_cached_buyhatke_history(prod.url)
-    need_async_hist = _cached_bh is None
-    bh_data = _cached_bh if _cached_bh is not None else {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
+    bh_data = _fetch_buyhatke_history(prod.url, db=db)
     bh_pts = list(bh_data.get("points") or [])
     bh_compare = list(bh_data.get("compare") or [])
     has_bh = (len(bh_pts) >= 2) or (int(bh_data.get("atl") or 0) > 0 and int(bh_data.get("ath") or 0) > 0)
@@ -1106,7 +1104,9 @@ def render_history_page(
             "sz": 0,
         })
 
-    bh_data = _fetch_buyhatke_history(prod.url, db=db)
+    _cached_bh = _get_cached_buyhatke_history(prod.url)
+    need_async_hist = _cached_bh is None
+    bh_data = _cached_bh if _cached_bh is not None else {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
     bh_pts = list(bh_data.get("points") or [])
     bh_compare = list(bh_data.get("compare") or [])
     has_bh = (len(bh_pts) >= 2) or (int(bh_data.get('atl') or 0) > 0 and int(bh_data.get('ath') or 0) > 0)
