@@ -4668,8 +4668,10 @@ def alert_notification_keyboard(p: Product, al: Alert, coupon_code: str = "") ->
 
 
 def _render_single_alert_manager_bundle(a: Alert) -> Tuple[str, str, InlineKeyboardMarkup]:
+    """Scrape-style Product + Alert Manager caption (<= 1020 chars so it renders directly on the Product Photo!)."""
     p = a.product
-    pname = f"{p.brand} — {p.title[:45]}" if p else f"Product #{a.product_id}"
+    eff_plat = (getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio") if p else "ajio"
+    pm = get_platform_meta(eff_plat)
     status = "🟢 Active" if a.is_active else "⏸ Paused"
     mins = a.check_interval_min or 5
     cpn_new = bool(getattr(a, "coupon_alert", False) or (a.alert_type or "").lower() == "coupon" or (a.target_price == -1))
@@ -4682,27 +4684,63 @@ def _render_single_alert_manager_bundle(a: Alert) -> Tuple[str, str, InlineKeybo
         cpn_lbl = "🟠 On Removed"
     else:
         cpn_lbl = "⚪ OFF"
-    rich = (
-        f"<p><b>🔔 ALERT #{a.id}  ·  {status}</b></p>"
-        f"<p><b>{html.escape(pname)}</b></p>"
-        f"<table>"
-        f"<tr><th><b>Condition</b></th><th><b>Value</b></th></tr>"
-        f"<tr><td><b>Target Price</b></td><td><b>{html.escape(_fmt_price_cond(a.target_price))}</b></td></tr>"
-        f"<tr><td><b>Target Size</b></td><td><b>{html.escape(_fmt_size_cond(a.target_size))}</b></td></tr>"
-        f"<tr><td><b>Coupon Alerts</b></td><td><b>{cpn_lbl}</b></td></tr>"
-        f"<tr><td><b>Check Interval</b></td><td><b>Every {mins} min</b></td></tr>"
-        f"</table>"
+
+    prod_lines: List[str] = []
+    if p:
+        title_clean = _clean_display_title(p.brand, p.title, max_len=56)
+        prod_lines.append(f"<b>{pm['icon']} {html.escape((p.brand or pm['name']).upper())} · {html.escape(pm['name'])}</b>")
+        prod_lines.append(f"<b>{html.escape(title_clean)}</b>")
+        col_txt = (getattr(p, "color", "") or "").strip()
+        if col_txt:
+            prod_lines.append(f"<b>🎨 {html.escape(col_txt[:36])}</b>")
+
+        cur_p = int(p.current_price or 0)
+        mrp_p = int(p.mrp or 0)
+        disc_p = int(p.discount_pct or 0)
+        try:
+            sz_arr = json.loads(p.sizes_json or "[]")
+        except Exception:
+            sz_arr = []
+        in_stk = [str(s.get("size") or "").strip() for s in sz_arr if s.get("in_stock") and str(s.get("size") or "").strip()]
+        oos_stk = [str(s.get("size") or "").strip() for s in sz_arr if not s.get("in_stock") and str(s.get("size") or "").strip()]
+
+        if cur_p > 0:
+            if not in_stk and oos_stk:
+                prod_lines.append(f"<b>🏷️ ₹{cur_p:,} · ⛔ Out of Stock</b>")
+            elif mrp_p > cur_p:
+                prod_lines.append(f"<b>🏷️ ₹{cur_p:,}</b> <s>₹{mrp_p:,}</s> <b>· {disc_p}% OFF</b>")
+            else:
+                prod_lines.append(f"<b>🏷️ ₹{cur_p:,}</b>")
+
+        if in_stk:
+            prod_lines.append(f"<b>📦 Sizes: {html.escape(' · '.join(in_stk[:8]))}</b>")
+        elif oos_stk:
+            prod_lines.append("<b>⛔ All Sizes Out of Stock</b>")
+
+        b_code = (getattr(p, "best_coupon_code", "") or "").strip().upper()
+        b_sav = int(getattr(p, "best_coupon_savings", 0) or 0)
+        f_pay = int(getattr(p, "final_payable", 0) or 0)
+        if b_code and b_sav > 0 and f_pay > 0:
+            prod_lines.append(f"<b>🎟️ {html.escape(b_code)} (-₹{b_sav:,}) → Pay ₹{f_pay:,}</b>")
+        elif f_pay > 0 and f_pay != cur_p:
+            prod_lines.append(f"<b>🧾 Final Payable: ₹{f_pay:,}</b>")
+    else:
+        prod_lines.append(f"<b>📦 Product #{a.product_id}</b>")
+
+    rules_block = (
+        f"<blockquote><b>⚙️ ALERT RULES</b>\n"
+        f"• Price: <b>{html.escape(_fmt_price_cond(a.target_price))}</b>\n"
+        f"• Size: <b>{html.escape(_fmt_size_cond(a.target_size))}</b>\n"
+        f"• Coupons: <b>{cpn_lbl}</b>\n"
+        f"• Check: <b>Every {mins} min</b></blockquote>"
     )
     fb = (
-        f"<b>🔔 ALERT #{a.id}  ·  {status}</b>\n"
-        f"<blockquote><b>"
-        f"{html.escape(pname)}\n"
-        f"Price: {_fmt_price_cond(a.target_price)}\n"
-        f"Size: {html.escape(_fmt_size_cond(a.target_size))}\n"
-        f"Coupon Alerts: {cpn_lbl}\n"
-        f"Interval: Every {mins} min"
-        f"</b></blockquote>"
-    )
+        f"<b>🔔 ALERT #{a.id}  ·  {status}</b>\n\n"
+        + "\n".join(prod_lines)
+        + f"\n\n{rules_block}"
+    )[:1020]
+    rich = ""
+    buy_url = _wrap_affiliate_url(p.url, eff_plat) if (p and p.url) else ""
     kb = InlineKeyboardMarkup(
         [r for r in [
             [styled_btn("📦 View Product", callback_data=f"open:{a.product_id}", style="primary"),
@@ -4711,7 +4749,7 @@ def _render_single_alert_manager_bundle(a: Alert) -> Tuple[str, str, InlineKeybo
              styled_btn("📏 Edit Sizes", callback_data=f"al_mg_s:{a.id}", style="primary")],
             [styled_btn("🎟️ Coupon Alerts", callback_data=f"al_cmenu:{a.id}", style="success" if (cpn_new or cpn_rem) else "primary"),
              styled_btn("⏱️ Edit Interval", callback_data=f"al_mg_t:{a.id}", style="primary")],
-            ([styled_btn(f"🛒 Open on {get_platform_meta(getattr(p, 'platform', 'ajio'))['name']}", url=p.url, style="success")] if (p and p.url) else []),
+            ([styled_btn(f"🛒 Open on {pm['name']}", url=buy_url, style="success")] if buy_url else []),
             [styled_btn("⏸ Pause" if a.is_active else "▶ Resume", callback_data=f"al_tog:{a.id}", style="danger" if a.is_active else "success"),
              styled_btn("🗑️ Delete", callback_data=f"del_al:{a.id}", style="danger")],
             [styled_btn("← Alerts", callback_data="menu:alerts", style="primary"),
@@ -4719,6 +4757,43 @@ def _render_single_alert_manager_bundle(a: Alert) -> Tuple[str, str, InlineKeybo
         ] if r]
     )
     return rich, fb, kb
+
+
+async def _show_alert_manager_card(
+    bot,
+    chat_id: int,
+    msg,
+    al: Alert,
+    prefix_html: str = "",
+) -> None:
+    """Shows the Alert Manager card WITH the product photo (scrape-style) — never overwrites live alert notifications."""
+    rich_h, fb_h, kb = _render_single_alert_manager_bundle(al)
+    cap = (f"{prefix_html}\n\n{fb_h}" if prefix_html else fb_h)[:1020]
+    p = al.product
+    eff_plat = (getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio") if p else "ajio"
+    img_u = (_upgrade_ajio_image_hd(p.image_url or "") if eff_plat == "ajio" else (p.image_url or "")) if p else ""
+
+    # If current message already shows a photo (and is NOT a protected live alert notification), edit caption in place!
+    if msg is not None and not _is_alert_notif_msg(msg) and getattr(msg, "photo", None):
+        await _edit_card(msg, cap, kb)
+        return
+
+    # Otherwise send fresh Product Photo card with scrape-style caption (and clean stale non-alert UI menus)
+    if img_u.startswith("http"):
+        _cleanup_ui_bg(bot, chat_id)
+        try:
+            sent = await bot.send_photo(
+                chat_id=chat_id,
+                photo=img_u,
+                caption=cap,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+            _track_ui_msg(chat_id, sent.message_id)
+            return
+        except Exception as exc:
+            logger.debug("Alert manager send_photo failed, falling back to text: %s", exc)
+    await _navigate_rich(bot, chat_id, msg, rich_h, cap, kb)
 
 
 def _render_coupon_alert_menu_bundle(a: Alert) -> Tuple[str, str, InlineKeyboardMarkup]:
@@ -7586,8 +7661,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     credits_used=0,
                 )
                 db.refresh(al)
-                rich_h, fb_h, kb = _render_single_alert_manager_bundle(al)
-                await _navigate_rich(context.bot, chat_id, q.message, "<p><b>✅ Alert Saved!</b></p>" + rich_h, "<b>✅ Alert Saved!</b>\n\n" + fb_h, kb)
+                await _show_alert_manager_card(context.bot, chat_id, q.message, al, prefix_html="<b>✅ Alert Saved!</b>")
 
         # --- PRODUCT TRACKING ANALYTICS / INSIGHTS ---
         elif action == "p_stats":
@@ -7611,8 +7685,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             aid = int(parts[1])
             al = db.query(Alert).filter(Alert.id == aid, Alert.chat_id == chat_id).first()
             if al:
-                rich_h, fb_h, kb = _render_single_alert_manager_bundle(al)
-                await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
+                await _show_alert_manager_card(context.bot, chat_id, q.message, al)
             else:
                 await q.message.reply_text("<b>⚠️ Alert not found or already deleted.</b>", parse_mode=ParseMode.HTML)
 
@@ -7635,8 +7708,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     al.alert_type = "combo"
                 db.commit()
                 db.refresh(al)
-                rich_h, fb_h, kb = _render_single_alert_manager_bundle(al)
-                await _navigate_rich(context.bot, chat_id, q.message, "<p><b>✅ Price rule updated!</b></p>" + rich_h, "<b>✅ Price rule updated!</b>\n\n" + fb_h, kb)
+                await _show_alert_manager_card(context.bot, chat_id, q.message, al, prefix_html="<b>✅ Price rule updated!</b>")
 
         elif action == "al_cmenu":
             aid = int(parts[1])
@@ -7707,8 +7779,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 al.target_size = sz
                 db.commit()
                 db.refresh(al)
-                t_msg, kb = _render_single_alert_manager(al)
-                await _edit_card(q.message, "<b>✅ Size updated!</b>\n\n" + t_msg, kb)
+                await _show_alert_manager_card(context.bot, chat_id, q.message, al, prefix_html="<b>✅ Size updated!</b>")
 
         elif action == "al_mg_t":
             aid = int(parts[1])
@@ -7724,8 +7795,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 al.check_interval_min = mins
                 db.commit()
                 db.refresh(al)
-                t_msg, kb = _render_single_alert_manager(al)
-                await _edit_card(q.message, f"<b>✅ Check time updated ({mins} min)!</b>\n\n" + t_msg, kb)
+                await _show_alert_manager_card(context.bot, chat_id, q.message, al, prefix_html=f"<b>✅ Check time updated ({mins} min)!</b>")
 
         elif action == "al_tog":
             aid = int(parts[1])
@@ -7744,8 +7814,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     details=f"{st_lbl} alert #{al.id}",
                     credits_used=0,
                 )
-                t_msg, kb = _render_single_alert_manager(al)
-                await _edit_card(q.message, t_msg, kb)
+                await _show_alert_manager_card(context.bot, chat_id, q.message, al)
 
         elif action == "al_pause":
             aid = int(parts[1])
