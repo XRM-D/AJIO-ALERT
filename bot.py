@@ -4403,7 +4403,8 @@ def _render_single_alert_manager_bundle(a: Alert) -> Tuple[str, str, InlineKeybo
     )
     kb = InlineKeyboardMarkup(
         [
-            [styled_btn("📊 Track Analytics", callback_data=f"p_stats:{a.product_id}:{a.id}", style="success")],
+            [styled_btn("📦 View Product", callback_data=f"open:{a.product_id}", style="primary"),
+             styled_btn("📊 Track Analytics", callback_data=f"p_stats:{a.product_id}:{a.id}", style="success")],
             [styled_btn("💰 Edit Price", callback_data=f"al_mg_p:{a.id}", style="primary"),
              styled_btn("📏 Edit Size", callback_data=f"al_mg_s:{a.id}", style="primary")],
             [styled_btn("⏱️ Edit Interval", callback_data=f"al_mg_t:{a.id}", style="primary")]
