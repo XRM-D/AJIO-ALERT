@@ -1122,6 +1122,31 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
         platform_fee_cfg=eff_plat,
     )
     _md = scraped.get("myntra_mega_deal") if isinstance(scraped, dict) else None
+    if plat == "myntra" and not (isinstance(_md, dict) and _md.get("found")):
+        try:
+            from myntra_coupons import get_myntra_coupon_data
+            _md = await asyncio.wait_for(asyncio.to_thread(get_myntra_coupon_data, final_url or url), timeout=12.0)
+            if _md and _md.get("found"):
+                _mc_raw = json.loads(_md.get("coupons_json") or "[]")
+                if _mc_raw:
+                    coupons = [
+                        {
+                            "code": str(x.get("code") or "OFFER"),
+                            "description": str(x.get("description") or ""),
+                            "savings": int(x.get("savings") or 0),
+                            "flat_discount": int(x.get("savings") or 0),
+                            "max_saving": int(x.get("savings") or 0),
+                            "best_price": max(0, price - int(x.get("savings") or 0)),
+                            "min_purchase": 0,
+                            "cart_verified": True,
+                            "cart_eligible": True,
+                            "cart_savings": int(x.get("savings") or 0),
+                            "cart_shortfall": 0,
+                        }
+                        for x in _mc_raw
+                    ]
+        except Exception as _bm_exc:
+            logger.warning("Myntra coupon fetch failed in bot.py: %s", _bm_exc)
     if plat == "myntra" and isinstance(_md, dict) and _md.get("found"):
         if _md.get("best_coupon_code"):
             bill["best_coupon_code"] = str(_md["best_coupon_code"])
@@ -2988,6 +3013,17 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
     bill = calculate_final_bill(
         p.current_price, coupons, d_cfg, free_min, p_cfg, selected_coupon=selected_coupon
     )
+    _bank_sav = 0
+    if not selected_coupon and getattr(p, "platform", "") == "myntra":
+        if getattr(p, "best_coupon_code", "") and int(getattr(p, "best_coupon_savings", 0) or 0) > 0:
+            bill["best_coupon_code"] = str(p.best_coupon_code)
+            bill["best_coupon_savings"] = int(p.best_coupon_savings)
+        for _bc in coupons:
+            if str(_bc.get("code") or "").upper() == "BANK" and int(_bc.get("savings") or _bc.get("flat_discount") or 0) > 0:
+                _bank_sav += int(_bc.get("savings") or _bc.get("flat_discount") or 0)
+        _saved_fp = int(getattr(p, "final_payable", 0) or 0)
+        if 0 < _saved_fp <= int(p.current_price or 0):
+            bill["final_payable"] = _saved_fp
 
     in_stock = [s["size"] for s in sizes if s.get("in_stock")]
     oos = [s["size"] for s in sizes if not s.get("in_stock")]
@@ -3020,6 +3056,8 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         c_lbl = f"Coupon ({bill['best_coupon_code'][:8]})"
         sav_val = f"-₹{bill['best_coupon_savings']:,}"
         rec_rows.append(f"<b><code>{html.escape(_receipt_line(c_lbl, sav_val, 24))}</code></b>")
+    if _bank_sav > 0:
+        rec_rows.append(f"<b><code>{html.escape(_receipt_line('Bank Offer', f'-₹{_bank_sav:,}', 24))}</code></b>")
     elif coupons:
         rec_rows.append(f"<b><code>{html.escape(_receipt_line('Coupon', 'None', 24))}</code></b>")
 

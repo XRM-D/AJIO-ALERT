@@ -741,7 +741,16 @@ async def _fetch_html_multi(
     if now_t >= _DIRECT_BLOCKED_UNTIL.get(platform, 0.0):
         try:
             client = _get_http_client()
-            resp = await client.get(target_url, headers=_BROWSER_HEADERS, follow_redirects=True, timeout=1.8)
+            _req_hdrs = (
+                {
+                    "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+                    "Accept": "text/html,application/xhtml+xml",
+                    "Accept-Language": "en-IN,en;q=0.9",
+                }
+                if platform == "myntra"
+                else _BROWSER_HEADERS
+            )
+            resp = await client.get(target_url, headers=_req_hdrs, follow_redirects=True, timeout=1.8)
             eff_u = _normalize_store_url(str(resp.url) or target_url, platform)
             if resp.status_code == 200 and not _is_blocked_html(platform, resp.text):
                 return resp.text, eff_u, "direct_html", 0, "Direct (0 cr)", ""
@@ -776,9 +785,9 @@ async def _fetch_html_multi(
         ]
     elif platform == "myntra":
         modes = [
-            ("sapi_desktop", {"device_type": "desktop", "country_code": "in", "follow_redirect": "true"}, 7.5),
-            ("sapi_premium", {"premium": "true", "device_type": "desktop", "country_code": "in", "follow_redirect": "true"}, 10.0),
-            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "country_code": "in", "follow_redirect": "true"}, 14.0),
+            ("sapi_mobile", {"device_type": "mobile", "retry_404": "true", "follow_redirect": "true"}, 7.5),
+            ("sapi_premium", {"premium": "true", "device_type": "mobile", "retry_404": "true", "follow_redirect": "true"}, 10.0),
+            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "mobile", "follow_redirect": "true"}, 14.0),
         ]
     else:
         modes = [
@@ -2889,34 +2898,8 @@ async def fetch_any_product(
         parsed = parse_myntra_html(html_text, eff_url, source=source, credits_used=cr_used, credit_note=cr_note)
         if parsed and parsed.get("current_price", 0) > 0:
             _cur_p = int(parsed["current_price"])
-            _skip_m_verify = (
-                (not verify_coupons)
-                and (prev_price is not None)
-                and (_cur_p == int(prev_price))
-                and bool(prev_coupons)
-            )
-            if _skip_m_verify:
-                parsed["coupons"] = list(prev_coupons or [])
-            else:
-                try:
-                    _m_sid = str(parsed.get("sku") or "").replace("myn_", "")
-                    _v_cpns, _v_cr, _v_key = await verify_myntra_cart_coupons(
-                        _m_sid,
-                        _cur_p,
-                        parsed.get("coupons") or [],
-                        proxies=proxies,
-                        scraperapi_keys=scraperapi_keys,
-                        has_service_on_pdp=(verify_coupons and ("SERVICEONPDP" in (html_text or "").upper())),
-                    )
-                    parsed["coupons"] = _v_cpns
-                    if _v_cr > 0:
-                        parsed["credits_used"] = int(parsed.get("credits_used") or 0) + _v_cr
-                        if _v_key and _v_key in _KEY_LAST_REMAINING:
-                            _KEY_LAST_REMAINING[_v_key] = max(0, _KEY_LAST_REMAINING[_v_key] - _v_cr)
-                            parsed["credit_note"] = f"Key {mask_api_key(_v_key)} · -{parsed['credits_used']} cr · Left: {_KEY_LAST_REMAINING[_v_key]:,}/5,000"
-                except Exception as _mc_exc:
-                    logger.debug("Myntra coupon verify skipped: %s", _mc_exc)
-            # Myntra Mega Deal per-product coupon reader (myntra_coupons.py V8)
+            # 1) Instant 0ms Myntra Mega Deal widget parse from fetched mobile HTML (myntra_coupons.py V8)
+            _mc_found = False
             try:
                 from myntra_coupons import get_myntra_coupon_data
                 _mc_url = eff_url or parsed.get("resolved_url") or expanded_url
@@ -2924,9 +2907,20 @@ async def fetch_any_product(
                 if not _mc_data.get("found"):
                     _mc_data = await asyncio.wait_for(
                         asyncio.to_thread(get_myntra_coupon_data, _mc_url),
-                        timeout=5.0,
+                        timeout=12.0,
                     )
+                logger.info(
+                    "[MYNTRA_COUPON] url=%s found=%s code=%s sav=%s fp=%s err=%s has_hc=%s",
+                    _mc_url[:70],
+                    _mc_data.get("found"),
+                    _mc_data.get("best_coupon_code"),
+                    _mc_data.get("best_coupon_savings"),
+                    _mc_data.get("final_payable"),
+                    _mc_data.get("error"),
+                    ("halfcardData" in (html_text or "")),
+                )
                 if _mc_data and _mc_data.get("found"):
+                    _mc_found = True
                     parsed["myntra_mega_deal"] = _mc_data
                     try:
                         _mc_list = json.loads(_mc_data.get("coupons_json") or "[]")
@@ -2957,6 +2951,31 @@ async def fetch_any_product(
                             parsed["coupons"] = _norm_mc
             except Exception as _mc_err:
                 logger.warning("Myntra coupon fetch failed: %s", _mc_err)
+
+            # 2) Fallback gateway coupon check only if Mega Deal widget wasn't present
+            if not _mc_found:
+                _skip_m_verify = (
+                    (not verify_coupons)
+                    and (prev_price is not None)
+                    and (_cur_p == int(prev_price))
+                    and bool(prev_coupons)
+                )
+                if _skip_m_verify:
+                    parsed["coupons"] = list(prev_coupons or [])
+                else:
+                    try:
+                        _m_sid = str(parsed.get("sku") or "").replace("myn_", "")
+                        _v_cpns, _v_cr, _v_key = await verify_myntra_cart_coupons(
+                            _m_sid,
+                            _cur_p,
+                            parsed.get("coupons") or [],
+                            proxies=proxies,
+                            scraperapi_keys=scraperapi_keys,
+                            has_service_on_pdp=False,
+                        )
+                        parsed["coupons"] = _v_cpns
+                    except Exception as _mc_exc:
+                        logger.debug("Myntra coupon verify skipped: %s", _mc_exc)
     else:
         parsed = None
 
