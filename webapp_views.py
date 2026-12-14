@@ -34,9 +34,12 @@ except Exception:
     _cffi_requests = None
 
 _BH_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Linux; Android 14) Chrome/126.0 Mobile Safari/537.36",
+}
+_BH_DESKTOP_HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-IN,en;q=0.9",
@@ -45,12 +48,12 @@ _BH_HEADERS = {
 _STRIP_QS_KEYS = {
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
     "fbclid", "gclid", "srsltid", "ref", "ref_", "shared", "cmpid", "affid",
-    "tag", "linkcode", "psc", "smid", "sp_csd", "th",
+    "tag", "linkcode", "sp_csd",
 }
 
 
 def _clean_product_url_for_history(product_url: str) -> str:
-    """Strips tracking query params while preserving essential product IDs (e.g. Flipkart pid/lid)."""
+    """Strips ad tracking params while preserving essential product IDs (e.g. Flipkart pid/lid, Amazon th/psc)."""
     raw = (product_url or "").strip()
     if not raw.startswith(("http://", "https://")):
         return ""
@@ -67,25 +70,16 @@ def _clean_product_url_for_history(product_url: str) -> str:
         return raw
 
 
-def _http_get_text(url: str, accept: str = "", timeout: float = 6.5, max_bytes: int = 1_200_000) -> Tuple[int, str, str]:
-    """Fetches URL via curl_cffi Chrome TLS impersonation (fallback urllib). Returns (status, final_url, body_text)."""
-    headers = dict(_BH_HEADERS)
-    if accept:
-        headers["Accept"] = accept
-    if _cffi_requests is not None:
-        try:
-            r = _cffi_requests.get(
-                url,
-                headers=headers,
-                impersonate="chrome124",
-                allow_redirects=True,
-                timeout=timeout,
-            )
-            return int(r.status_code or 0), str(r.url or url), (r.text or "")[:max_bytes]
-        except Exception as exc:
-            logger.debug("curl_cffi GET failed (%s): %s", url[:60], exc)
-    headers["Accept-Encoding"] = "gzip, identity"
-    req = urllib.request.Request(url, headers=headers)
+def _safe_bh_entry_url(product_url: str) -> str:
+    """Builds https://buyhatke.com/<product_url> safely without breaking slashes/query params."""
+    safe_tail = urllib.parse.quote(product_url.strip(), safe=":/?&=%-+_.~@#")
+    return f"https://buyhatke.com/{safe_tail}"
+
+
+def _urllib_get_text(url: str, headers: Optional[Dict[str, str]] = None, timeout: float = 20.0, max_bytes: int = 6_000_000) -> Tuple[int, str, str]:
+    """Exact 1bh.py-compatible stdlib urllib GET (full response up to 6MB, gzip-aware)."""
+    hdrs = dict(headers or _BH_HEADERS)
+    req = urllib.request.Request(url, headers=hdrs)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         status = int(getattr(resp, "status", 200) or 200)
         final_url = resp.geturl() or url
@@ -97,6 +91,42 @@ def _http_get_text(url: str, accept: str = "", timeout: float = 6.5, max_bytes: 
             except Exception:
                 pass
         return status, final_url, raw.decode("utf-8", errors="ignore")
+
+
+def _cffi_get_text(url: str, accept: str = "", timeout: float = 18.0, max_bytes: int = 6_000_000) -> Tuple[int, str, str]:
+    """Optional curl_cffi Chrome TLS impersonation with matching Desktop Chrome UA."""
+    if _cffi_requests is None:
+        return 0, url, ""
+    headers = dict(_BH_DESKTOP_HEADERS)
+    if accept:
+        headers["Accept"] = accept
+    r = _cffi_requests.get(
+        url,
+        headers=headers,
+        impersonate="chrome124",
+        allow_redirects=True,
+        timeout=timeout,
+    )
+    return int(r.status_code or 0), str(r.url or url), (r.text or "")[:max_bytes]
+
+
+def _http_get_text(url: str, accept: str = "", timeout: float = 20.0, max_bytes: int = 6_000_000) -> Tuple[int, str, str]:
+    """Primary: exact 1bh.py urllib GET (no TLS/UA mismatch). Fallback: curl_cffi Chrome124."""
+    hdrs = dict(_BH_HEADERS)
+    if accept:
+        hdrs["Accept"] = accept
+    try:
+        st, fu, body = _urllib_get_text(url, headers=hdrs, timeout=timeout, max_bytes=max_bytes)
+        if st == 200 and body:
+            return st, fu, body
+    except Exception as exc:
+        logger.debug("urllib GET failed (%s): %s", url[:60], exc)
+    if _cffi_requests is not None:
+        try:
+            return _cffi_get_text(url, accept=accept, timeout=timeout, max_bytes=max_bytes)
+        except Exception as exc:
+            logger.debug("curl_cffi GET failed (%s): %s", url[:60], exc)
+    return 0, url, ""
 
 
 def _get_active_scraperapi_key(db) -> str:
@@ -511,24 +541,55 @@ def _parse_buyhatke_html(raw_html: str) -> Dict[str, object]:
         except Exception:
             pass
 
-    # 0b) Real BuyHatke SSR format: predictedData:{history:[{from:"Y-m-d H:M:S",to:"...",price:N},...]}
+    # 0b) Real BuyHatke SSR format (exact 1bh.py match): predictedData:{history:[{from:"...",to:"...",price:N},...]}
     hist_m = re.search(r'predictedData"?\s*:\s*\{\s*"?history"?\s*:\s*\[(.*?)\]', raw_html, re.DOTALL)
     if hist_m:
+        hist_chunk = hist_m.group(1)
+        def _parse_bh_dt_ms(d_str: str) -> int:
+            s_clean = d_str.strip().split(".")[0].strip()
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                try:
+                    dt = datetime.strptime(s_clean, fmt).replace(tzinfo=IST)
+                    return int(dt.timestamp() * 1000)
+                except ValueError:
+                    continue
+            return _parse_ts_ms(s_clean)
+
+        matched_pd = 0
         for m in re.finditer(
-            r'from"?\s*:\s*"([\d: -]{19})"\s*,\s*"?to"?\s*:\s*"([\d: -]{19})"\s*,\s*"?price"?\s*:\s*(\d+(?:\.\d+)?)',
-            hist_m.group(1),
+            r'from"?\s*:\s*["\']([\d: .T-]+)["\']\s*,\s*"?to"?\s*:\s*["\']([\d: .T-]+)["\']\s*,\s*"?price"?\s*:\s*(\d+(?:\.\d+)?)',
+            hist_chunk,
         ):
             pr_val = _parse_price_int(float(m.group(3)))
             if not pr_val:
                 continue
             for d_str in (m.group(1), m.group(2)):
-                try:
-                    dt = datetime.strptime(d_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
-                    pts_map[int(dt.timestamp() * 1000)] = pr_val
-                except ValueError:
+                ts_ms = _parse_bh_dt_ms(d_str)
+                if ts_ms:
+                    pts_map[ts_ms] = pr_val
+                    matched_pd += 1
+
+        # Fallback if keys inside history object are reordered or have extra fields
+        if matched_pd == 0:
+            for obj_m in re.finditer(r"\{[^{}]{10,240}\}", hist_chunk):
+                blk = obj_m.group(0)
+                pm = re.search(r'price"?\s*:\s*(\d+(?:\.\d+)?)', blk)
+                if not pm:
                     continue
+                pr_val = _parse_price_int(float(pm.group(1)))
+                if not pr_val:
+                    continue
+                for k_dt in ("from", "to"):
+                    dm = re.search(k_dt + r'"?\s*:\s*["\']([\d: .T-]+)["\']', blk)
+                    if dm:
+                        ts_ms = _parse_bh_dt_ms(dm.group(1))
+                        if ts_ms:
+                            pts_map[ts_ms] = pr_val
+
         head_blk = raw_html[max(0, hist_m.start() - 1500):hist_m.start()]
         for key_out, name in (("atl", "min"), ("ath", "maxall"), ("avg", "avg"), ("avg", "yearavg")):
+            if key_out == "avg" and stats["avg"] > 0 and name == "yearavg":
+                continue
             found = re.findall(r'[,{]"?' + name + r'"?\s*:\s*(\d+(?:\.\d+)?)', head_blk)
             if found:
                 pv = _parse_price_int(float(found[-1]))
@@ -618,10 +679,13 @@ def _parse_buyhatke_html(raw_html: str) -> Dict[str, object]:
 def _fetch_buyhatke_history(product_url: str, db=None) -> Dict[str, object]:
     """
     Silently fetches historical price data + cross-store comparisons on the backend:
-      Tier 1: curl_cffi Chrome TLS direct + SvelteKit __data.json devalue decoder (0 credits)
-      Tier 2: ScraperAPI render=true (Indian IP + headless JS + Highcharts SVG reverse-mapper, 24h cache)
+      Tier 1: Exact 1bh.py urllib.request (20s timeout, 6MB read, 0 credits)
+      Tier 2: curl_cffi Chrome124 + SvelteKit __data.json (0 credits)
+      Tier 3: ScraperAPI country_code=in SSR (fast Indian IP, 1 credit — bypasses Render datacenter IP blocks)
+      Tier 4: ScraperAPI render=true&country_code=in (JS + Highcharts SVG fallback)
     """
-    clean_u = _clean_product_url_for_history(product_url)
+    raw_u = (product_url or "").strip()
+    clean_u = _clean_product_url_for_history(raw_u)
     if not clean_u:
         return {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
 
@@ -634,11 +698,16 @@ def _fetch_buyhatke_history(product_url: str, db=None) -> Dict[str, object]:
     stats = {"atl": 0, "ath": 0, "avg": 0}
     comp: List[dict] = []
     seen_c: set = set()
-    res: Dict[str, object] = {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
 
-    entry_url = f"https://buyhatke.com/{clean_u}"
-    direct_status = 0
-    sapi_status = 0
+    entry_url = _safe_bh_entry_url(clean_u)
+    raw_entry_url = _safe_bh_entry_url(raw_u) if (raw_u and raw_u != clean_u) else ""
+
+    t1_status = 0
+    t2_status = 0
+    t3_status = 0
+    t4_status = 0
+    last_len = 0
+    has_pd = False
 
     def _merge(parsed: Dict[str, object]) -> None:
         for p in (parsed.get("points") or []):
@@ -653,59 +722,97 @@ def _fetch_buyhatke_history(product_url: str, db=None) -> Dict[str, object]:
                 seen_c.add(ck)
                 comp.append(c_it)
 
-    # --- Tier 1: Direct curl_cffi (0 credits) ---
-    try:
-        direct_status, final_url, html_body = _http_get_text(entry_url, timeout=6.5)
-        canon_url = final_url
-        if "price-in-india-" not in canon_url:
-            cm = re.search(r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\'](https://(?:www\.)?buyhatke\.com/[^"\']+)["\']', html_body, re.I)
-            if cm:
-                canon_url = cm.group(1).strip()
-            else:
-                sm = re.search(r'https://(?:www\.)?buyhatke\.com/[a-z0-9-]+-price-in-india-\d+-\d+', html_body, re.I)
-                if sm:
-                    canon_url = sm.group(0)
+    def _ingest_html(body: str) -> None:
+        nonlocal last_len, has_pd
+        if not body:
+            return
+        last_len = len(body)
+        if "predictedData" in body:
+            has_pd = True
+        _merge(_parse_buyhatke_html(body))
 
-        # Fetch SvelteKit __data.json if canonical slug found
-        if "price-in-india-" in canon_url:
-            base_u = canon_url.split("?", 1)[0].rstrip("/")
-            try:
-                dj_st, _, dj_text = _http_get_text(f"{base_u}/__data.json", accept="application/json,*/*;q=0.8", timeout=5.0)
-                if dj_st == 200 and dj_text.lstrip().startswith("{"):
-                    _merge(_parse_buyhatke_html(dj_text))
-            except Exception:
-                pass
+    # --- Tier 1: Exact 1bh.py urllib.request (0 credits, 20s timeout, 6MB cap) ---
+    canon_url = ""
+    for cand_url in ([entry_url, raw_entry_url] if raw_entry_url else [entry_url]):
+        if len(pts_map) >= 2:
+            break
+        try:
+            st, fu, html_body = _urllib_get_text(cand_url, headers=_BH_HEADERS, timeout=20.0, max_bytes=6_000_000)
+            t1_status = st
+            if fu:
+                canon_url = fu
+            if html_body:
+                _ingest_html(html_body)
+                if len(pts_map) < 2 and "price-in-india-" not in canon_url:
+                    cm = re.search(r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\'](https://(?:www\.)?buyhatke\.com/[^"\']+)["\']', html_body, re.I)
+                    if cm:
+                        canon_url = cm.group(1).strip()
+                    else:
+                        sm = re.search(r'https://(?:www\.)?buyhatke\.com/[a-z0-9-]+-price-in-india-\d+-\d+', html_body, re.I)
+                        if sm:
+                            canon_url = sm.group(0)
+        except Exception as exc:
+            logger.info("[HIST] tier1 urllib failed: %s", exc)
 
-        if html_body:
-            _merge(_parse_buyhatke_html(html_body))
-    except Exception as exc:
-        logger.info("[HIST] direct failed: %s", exc)
+    # --- Tier 2: curl_cffi Chrome124 + SvelteKit __data.json (0 credits) ---
+    if len(pts_map) < 2 and _cffi_requests is not None:
+        try:
+            t2_status, fu2, body2 = _cffi_get_text(entry_url, timeout=18.0, max_bytes=6_000_000)
+            if fu2 and not canon_url:
+                canon_url = fu2
+            if body2:
+                _ingest_html(body2)
+        except Exception as exc:
+            logger.info("[HIST] tier2 cffi failed: %s", exc)
 
-    # --- Tier 2: ScraperAPI render=true fallback (runs JS + Highcharts, 24h cache) ---
-    if len(pts_map) < 2 and not stats["atl"]:
-        api_key = _get_active_scraperapi_key(db)
-        if api_key:
-            try:
-                sapi_url = (
-                    f"https://api.scraperapi.com/?api_key={urllib.parse.quote(api_key)}"
-                    f"&url={urllib.parse.quote(entry_url, safe='')}&render=true&country_code=in"
-                )
-                sapi_status, _, rendered_html = _http_get_text(sapi_url, timeout=22.0)
-                if sapi_status == 200 and rendered_html:
-                    _merge(_parse_buyhatke_html(rendered_html))
-            except Exception as exc:
-                logger.info("[HIST] render fallback failed: %s", exc)
+    if len(pts_map) < 2 and "price-in-india-" in canon_url:
+        base_u = canon_url.split("?", 1)[0].rstrip("/")
+        try:
+            dj_st, _, dj_text = _http_get_text(f"{base_u}/__data.json", accept="application/json,*/*;q=0.8", timeout=10.0)
+            if dj_st == 200 and dj_text.lstrip().startswith("{"):
+                _merge(_parse_buyhatke_html(dj_text))
+        except Exception:
+            pass
+
+    # --- Tier 3: ScraperAPI Indian IP SSR (no render=true -> fast 1 credit, exact same HTML as 1bh.py!) ---
+    api_key = _get_active_scraperapi_key(db) if len(pts_map) < 2 else ""
+    if len(pts_map) < 2 and api_key:
+        try:
+            sapi_ssr_url = (
+                f"https://api.scraperapi.com/?api_key={urllib.parse.quote(api_key)}"
+                f"&url={urllib.parse.quote(entry_url, safe='')}&country_code=in"
+            )
+            t3_status, _, ssr_html = _urllib_get_text(sapi_ssr_url, headers=_BH_HEADERS, timeout=25.0, max_bytes=6_000_000)
+            if t3_status == 200 and ssr_html:
+                _ingest_html(ssr_html)
+        except Exception as exc:
+            logger.info("[HIST] tier3 sapi-ssr failed: %s", exc)
+
+    # --- Tier 4: ScraperAPI render=true fallback (JS + Highcharts SVG) ---
+    if len(pts_map) < 2 and not stats["atl"] and api_key:
+        try:
+            sapi_ren_url = (
+                f"https://api.scraperapi.com/?api_key={urllib.parse.quote(api_key)}"
+                f"&url={urllib.parse.quote(entry_url, safe='')}&render=true&country_code=in"
+            )
+            t4_status, _, rendered_html = _urllib_get_text(sapi_ren_url, headers=_BH_HEADERS, timeout=30.0, max_bytes=6_000_000)
+            if t4_status == 200 and rendered_html:
+                _ingest_html(rendered_html)
+        except Exception as exc:
+            logger.info("[HIST] tier4 sapi-render failed: %s", exc)
 
     res = _finalize_history_result(pts_map, stats, comp)
     logger.info(
-        "[HIST] direct=%s render=%s pts=%d atl=%d ath=%d avg=%d cmp=%d",
-        direct_status, sapi_status, len(res["points"]), res["atl"], res["ath"], res["avg"], len(res["compare"]),
+        "[HIST] t1=%s t2=%s t3_in=%s t4_ren=%s len=%d pd=%s pts=%d atl=%d ath=%d avg=%d cmp=%d",
+        t1_status, t2_status, t3_status, t4_status, last_len, int(has_pd),
+        len(res["points"]), res["atl"], res["ath"], res["avg"], len(res["compare"]),
     )
 
     has_useful = bool(res.get("points") or res.get("compare") or res.get("atl"))
     ttl = _HIST_TTL_OK if has_useful else _HIST_TTL_EMPTY
     _HIST_CACHE[clean_u] = (now_t, ttl, res)
     return res
+
 
 _STORE_META: Dict[str, Dict[str, str]] = {
     "ajio": {"name": "Ajio", "badge": "#0ea5e9", "bg": "rgba(14,165,233,0.16)"},
