@@ -3052,21 +3052,11 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
         f"<b>🧾 {pm['badge']} ORDER BILL</b>",
         f"<b><code>{sep}</code></b>",
     ]
-    # Flipkart / Amazon: show MRP + Discount row when no coupon applies; Myntra / Ajio: Selling Price + Coupon
-    if plat_k in ("flipkart", "amazon") and (not has_cpn) and p.mrp and p.mrp > bill["selling_price"]:
-        _mrp_disc = int(p.mrp - bill["selling_price"])
-        _dpct = int(p.discount_pct or round((_mrp_disc * 100.0) / p.mrp))
-        rec_rows.append(f"<b><code>{html.escape(_receipt_line('MRP', f'₹{p.mrp:,}', 24))}</code></b>")
-        rec_rows.append(f"<b><code>{html.escape(_receipt_line(f'Discount ({_dpct}%)', f'-₹{_mrp_disc:,}', 24))}</code></b>")
-        rec_rows.append(f"<b><code>{html.escape(_receipt_line('Selling Price', sp_val, 24))}</code></b>")
-    else:
-        rec_rows.append(f"<b><code>{html.escape(_receipt_line('Selling Price', sp_val, 24))}</code></b>")
-        if has_cpn:
-            c_lbl = f"Coupon ({bill['best_coupon_code'][:8]})"
-            sav_val = f"-₹{bill['best_coupon_savings']:,}"
-            rec_rows.append(f"<b><code>{html.escape(_receipt_line(c_lbl, sav_val, 24))}</code></b>")
-        elif coupons and plat_k in ("myntra", "ajio"):
-            rec_rows.append(f"<b><code>{html.escape(_receipt_line('Coupon', 'None', 24))}</code></b>")
+    rec_rows.append(f"<b><code>{html.escape(_receipt_line('Selling Price', sp_val, 24))}</code></b>")
+    if has_cpn:
+        c_lbl = f"Coupon ({bill['best_coupon_code'][:8]})"
+        sav_val = f"-₹{bill['best_coupon_savings']:,}"
+        rec_rows.append(f"<b><code>{html.escape(_receipt_line(c_lbl, sav_val, 24))}</code></b>")
 
     deliv_val = "FREE" if bill["delivery_fee"] == 0 else f"₹{bill['delivery_fee']}"
     rec_rows.append(f"<b><code>{html.escape(_receipt_line('Delivery Fee', deliv_val, 24))}</code></b>")

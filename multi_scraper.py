@@ -779,20 +779,20 @@ async def _fetch_html_multi(
 
     if platform == "flipkart":
         modes: List[Tuple[str, Dict[str, str], float]] = [
-            ("sapi_desktop", {"device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 7.5),
-            ("sapi_premium", {"premium": "true", "device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 10.0),
-            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 14.0),
+            ("sapi_desktop", {"device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 14.0),
+            ("sapi_premium", {"premium": "true", "device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 16.0),
+            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "desktop", "follow_redirect": "true"}, 22.0),
         ]
     elif platform == "myntra":
         modes = [
-            ("sapi_mobile", {"device_type": "mobile", "retry_404": "true", "follow_redirect": "true"}, 7.5),
-            ("sapi_premium", {"premium": "true", "device_type": "mobile", "retry_404": "true", "follow_redirect": "true"}, 10.0),
-            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "mobile", "follow_redirect": "true"}, 14.0),
+            ("sapi_mobile", {"device_type": "mobile", "retry_404": "true", "follow_redirect": "true"}, 14.0),
+            ("sapi_premium", {"premium": "true", "device_type": "mobile", "retry_404": "true", "follow_redirect": "true"}, 16.0),
+            ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "mobile", "follow_redirect": "true"}, 22.0),
         ]
     else:
         modes = [
-            ("sapi_desktop", {"device_type": "desktop", "follow_redirect": "true"}, 7.5),
-            ("sapi_premium", {"premium": "true", "device_type": "desktop", "follow_redirect": "true"}, 10.0),
+            ("sapi_desktop", {"device_type": "desktop", "follow_redirect": "true"}, 14.0),
+            ("sapi_premium", {"premium": "true", "device_type": "desktop", "follow_redirect": "true"}, 16.0),
         ]
 
     # Superfast Adaptive Fast-Lane: jump straight to the last known working tier for this platform (30-min TTL)
@@ -889,7 +889,7 @@ async def _fetch_html_multi(
                     return body, eff_u, f"{mode_name}_{platform}", total_billed_cr, cr_note, ""
 
                 traces.append(f"{mode_name}:{resp.status_code}({len(body)}B)")
-                if resp.status_code == 404 and not _is_short_link(target_url):
+                if resp.status_code == 404 and len(body) > 50000 and not _is_short_link(target_url):
                     break
             except Exception as exc:
                 traces.append(f"{mode_name}:{type(exc).__name__}")
