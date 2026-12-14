@@ -195,7 +195,7 @@ def _admin_payload(db) -> dict:
             "uname": u.username or "",
             "status": u.status or "pending",
             "cr_today": cr_t,
-            "cr_total": int(u.credits_used_total or 0),
+            "cr_total": int(u.credits_used_total or 0), "lim": int(getattr(u, "daily_credit_limit", 0) or 0),
         })
 
     logs = db.query(ActivityLog).order_by(ActivityLog.id.desc()).limit(35).all()
@@ -333,6 +333,8 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
         db = SessionLocal()
         try:
             is_adm = _require_allowed(db, chat_id)
+            if not is_adm:
+                raise ApiError("🔒 Web View abhi sirf Owner ke liye active hai.", 403)
             if method == "GET" and name == "data":
                 return 200, _data(db, chat_id, is_adm)
             if method == "GET" and name == "logs":
@@ -471,6 +473,21 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 u.status = st
                 db.commit()
                 return 200, {"ok": True}
+            if name == "admin/user/limit":
+                _require_admin(chat_id)
+                target_cid = _int(body, "cid", -10**15, 10**15)
+                lim = _int(body, "limit", 0, 100000)
+                u = db.query(BotUser).filter(BotUser.chat_id == target_cid).first()
+                if not u:
+                    raise ApiError("User nahi mila.", 404)
+                u.daily_credit_limit = lim
+                db.commit()
+                return 200, {"ok": True}
+            if name == "admin/logs/clear":
+                _require_admin(chat_id)
+                db.query(ActivityLog).delete()
+                db.commit()
+                return 200, {"ok": True}
 
             raise ApiError("Not found", 404)
         finally:
@@ -487,214 +504,223 @@ APP_HTML = r"""<!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>DMRX Alert · 3D App</title>
+<title>DMRX Alert</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
 :root{
-  --bg:#060911;
-  --surface:#0e1525;
-  --surface2:#151f36;
-  --line:rgba(148,163,184,.14);
-  --hi:rgba(255,255,255,.11);
-  --text:#f1f5f9;
-  --mute:#8b9bb4;
-  --acc:#4f8cff;
-  --acc2:#7c5cff;
-  --ok:#22c55e;
-  --bad:#f43f5e;
-  --warn:#f59e0b;
-  --cyan:#38bdf8;
+  --bg:#faf9f5;
+  --surface:#ffffff;
+  --surface2:#f0eee8;
+  --line:#dedbd2;
+  --line-strong:#c9c5b8;
+  --text:#141413;
+  --mute:#4a4842;
+  --acc:#141413;
+  --acc-fg:#ffffff;
+  --ok:#15803d;
+  --ok-bg:rgba(21,128,61,.12);
+  --bad:#b91c1c;
+  --bad-bg:rgba(185,28,28,.12);
+  --warn:#b45309;
+  --warn-bg:rgba(180,83,9,.13);
+  --cy:#0369a1;
+  --cy-bg:rgba(3,105,161,.12);
+  --dock:rgba(250,249,245,.96);
+}
+html.dark{
+  --bg:#0e0e0d;
+  --surface:#171715;
+  --surface2:#22211e;
+  --line:#2e2d28;
+  --line-strong:#43413a;
+  --text:#f6f5f0;
+  --mute:#bab7ad;
+  --acc:#f6f5f0;
+  --acc-fg:#111110;
+  --ok:#34d399;
+  --ok-bg:rgba(52,211,153,.16);
+  --bad:#f87171;
+  --bad-bg:rgba(248,113,113,.16);
+  --warn:#fbbf24;
+  --warn-bg:rgba(251,191,36,.16);
+  --cy:#38bdf8;
+  --cy-bg:rgba(56,189,248,.16);
+  --dock:rgba(14,14,13,.96);
 }
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
 body{
-  background:
-    radial-gradient(120% 55% at 15% -10%, rgba(79,140,255,.22), transparent 55%),
-    radial-gradient(90% 45% at 95% 0%, rgba(124,92,255,.18), transparent 50%),
-    var(--bg);
+  background:var(--bg);
   color:var(--text);
-  font:14px/1.45 -apple-system,BlinkMacSystemFont,Inter,Roboto,"Segoe UI",sans-serif;
+  font:600 14.5px/1.45 -apple-system,BlinkMacSystemFont,Inter,Roboto,"Segoe UI",sans-serif;
   overflow-x:hidden;min-height:100vh;
+  transition:background .16s ease,color .16s ease;
 }
-.wrap{max-width:640px;margin:0 auto;padding:14px 13px calc(98px + env(safe-area-inset-bottom))}
-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}
-.brand{display:flex;gap:11px;align-items:center;font-weight:900;font-size:17px;letter-spacing:.01em}
+.wrap{max-width:640px;margin:0 auto;padding:14px 13px calc(92px + env(safe-area-inset-bottom))}
+header{
+  display:flex;justify-content:space-between;align-items:center;gap:8px;
+  padding-bottom:12px;margin-bottom:14px;border-bottom:1.5px solid var(--line);
+}
+.brand{display:flex;gap:10px;align-items:center;font-weight:900;font-size:17px;letter-spacing:-.01em;color:var(--text)}
 .logo{
-  width:38px;height:38px;border-radius:13px;
-  background:linear-gradient(145deg,#60a5fa,#4f8cff 45%,#7c5cff);
-  display:grid;place-items:center;color:#fff;
-  box-shadow:0 8px 20px rgba(79,140,255,.42),inset 0 1px 1px rgba(255,255,255,.55),0 3px 0 #2b4db8;
+  width:36px;height:36px;border-radius:8px;
+  background:var(--acc);color:var(--acc-fg);
+  display:grid;place-items:center;flex:none;
 }
-.sub{color:var(--mute);font-size:11.5px;font-weight:500}
+.sub{color:var(--mute);font-size:12px;font-weight:700}
+.hdr-r{display:flex;align-items:center;gap:7px}
+.theme-btn{
+  border:1.5px solid var(--line-strong);background:var(--surface);color:var(--text);
+  border-radius:7px;padding:6px 10px;font-family:inherit;font-size:12px;font-weight:800;
+  cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;
+}
+.theme-btn:active{transform:scale(.97)}
 .live-pill{
-  display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:99px;
+  display:inline-flex;align-items:center;gap:5px;padding:5px 9px;border-radius:7px;
   font-size:11px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;
-  background:linear-gradient(180deg,rgba(34,197,94,.22),rgba(34,197,94,.1));
-  color:#4ade80;border:1px solid rgba(34,197,94,.38);
-  box-shadow:0 4px 12px rgba(34,197,94,.2),inset 0 1px 0 rgba(255,255,255,.18);
+  background:var(--ok-bg);color:var(--ok);border:1px solid var(--ok);
 }
-.dot{width:7px;height:7px;border-radius:50%;background:#4ade80;box-shadow:0 0 8px #4ade80;animation:pulse 1.8s infinite}
-@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}
-h2{font-size:19px;font-weight:800;margin-bottom:11px;letter-spacing:-.01em}
-h3{font-size:13px;font-weight:800;color:#cbd5e1;text-transform:uppercase;letter-spacing:.05em;margin:14px 0 8px}
-svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--ok);animation:pulse 1.8s infinite}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.82)}}
+h2{font-size:19px;font-weight:900;margin-bottom:11px;letter-spacing:-.02em;color:var(--text)}
+h3{font-size:12.5px;font-weight:900;color:var(--mute);text-transform:uppercase;letter-spacing:.06em;margin:14px 0 8px}
+svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2.3;stroke-linecap:round;stroke-linejoin:round}
 
-/* 3D Glass Cards & KPI Tiles */
-.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin-bottom:12px}
+/* Swiss Editorial Cards & KPI Tiles */
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px}
 .stat{
-  background:linear-gradient(165deg,rgba(28,39,66,.92),rgba(13,20,36,.96));
-  border:1px solid var(--line);border-top-color:var(--hi);
-  border-radius:16px;padding:12px 11px;
-  box-shadow:0 10px 24px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.08);
+  background:var(--surface);border:1.5px solid var(--line);
+  border-radius:9px;padding:11px 10px;
 }
-.stat b{font-size:22px;font-weight:900;display:block;font-variant-numeric:tabular-nums}
-.stat span{color:var(--mute);font-size:11px;font-weight:600}
+.stat b{font-size:22px;font-weight:900;display:block;font-variant-numeric:tabular-nums;color:var(--text)}
+.stat span{color:var(--mute);font-size:11.5px;font-weight:800;text-transform:uppercase;letter-spacing:.03em}
 .card{
-  background:linear-gradient(165deg,rgba(23,32,54,.92),rgba(12,18,32,.97));
-  border:1px solid var(--line);border-top-color:var(--hi);
-  border-radius:18px;padding:13px;margin-bottom:11px;
-  box-shadow:0 12px 28px rgba(0,0,0,.48),0 2px 0 rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.07);
+  background:var(--surface);border:1.5px solid var(--line);
+  border-radius:10px;padding:13px;margin-bottom:10px;
 }
 .card-in{
-  background:rgba(7,11,20,.65);border:1px solid rgba(148,163,184,.12);
-  border-radius:12px;padding:9px 11px;margin-top:8px;
+  background:var(--surface2);border:1px solid var(--line);
+  border-radius:8px;padding:9px 11px;margin-top:8px;
 }
 
+/* Bold High-Contrast Search & Inputs */
 input,textarea{
-  width:100%;background:rgba(10,15,28,.92);border:1px solid rgba(148,163,184,.2);
-  color:var(--text);border-radius:13px;padding:12px 13px;font:inherit;font-size:15px;outline:none;
-  box-shadow:inset 0 2px 6px rgba(0,0,0,.45);
+  width:100%;background:var(--surface);border:1.5px solid var(--line-strong);
+  color:var(--text);border-radius:8px;padding:12px 13px;
+  font-family:inherit;font-size:15px;font-weight:700;outline:none;
 }
-input:focus,textarea:focus{border-color:var(--acc);box-shadow:inset 0 2px 6px rgba(0,0,0,.45),0 0 0 3px rgba(79,140,255,.18)}
-textarea{resize:vertical;min-height:94px}
+input::placeholder,textarea::placeholder{color:var(--mute);font-weight:700;opacity:1}
+input:focus,textarea:focus{border-color:var(--acc);box-shadow:0 0 0 2px var(--line-strong)}
+textarea{resize:vertical;min-height:92px}
 
 .chips{display:flex;gap:7px;overflow-x:auto;padding:9px 0;scrollbar-width:none}
 .chips::-webkit-scrollbar{display:none}
 .chip{
-  flex:none;background:linear-gradient(180deg,#1a2540,#11192d);
-  border:1px solid var(--line);border-top-color:var(--hi);color:var(--mute);
-  border-radius:99px;padding:7px 13px;font-family:inherit;font-weight:700;font-size:12px;
-  cursor:pointer;text-transform:capitalize;
-  box-shadow:0 4px 10px rgba(0,0,0,.32),0 2px 0 #090e1a;
-  transition:transform .1s ease;
+  flex:none;background:var(--surface);border:1.5px solid var(--line-strong);color:var(--text);
+  border-radius:7px;padding:7px 12px;font-family:inherit;font-weight:800;font-size:12.5px;
+  cursor:pointer;text-transform:capitalize;white-space:nowrap;
 }
-.chip:active{transform:translateY(2px);box-shadow:0 1px 4px rgba(0,0,0,.3)}
-.chip.on{
-  background:linear-gradient(180deg,#60a5fa,#3b82f6);
-  border-color:#60a5fa;color:#fff;
-  box-shadow:0 6px 16px rgba(59,130,246,.42),0 2px 0 #1d4ed8,inset 0 1px 0 rgba(255,255,255,.35);
-}
+.chip:active{transform:scale(.97)}
+.chip.on{background:var(--acc);border-color:var(--acc);color:var(--acc-fg)}
 .chip.out{text-decoration:line-through;opacity:.55}
 .chip.out.on{opacity:1}
 
 .row{display:flex;gap:12px}.grow{flex:1;min-width:0}
 .pic{
-  width:82px;height:102px;border-radius:13px;background:#0b1120;object-fit:cover;flex:none;
-  display:grid;place-items:center;color:var(--mute);
-  border:1px solid var(--hi);box-shadow:0 6px 14px rgba(0,0,0,.45);
+  width:80px;height:100px;border-radius:8px;background:var(--surface2);object-fit:cover;flex:none;
+  display:grid;place-items:center;color:var(--mute);border:1px solid var(--line);
 }
-.meta{font-size:11px;color:var(--cyan);text-transform:uppercase;letter-spacing:.05em;font-weight:800}
-.name{font-weight:700;font-size:13.5px;margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.price{display:flex;gap:7px;align-items:baseline;flex-wrap:wrap;margin-top:5px}
-.price b{font-size:19px;font-weight:900;font-variant-numeric:tabular-nums}
-.price s{color:var(--mute);font-size:12px}
-.off{color:#4ade80;font-weight:800;font-size:12px}
-.tag{font-size:10.5px;font-weight:800;border-radius:7px;padding:3px 7px;background:rgba(148,163,184,.12);color:#cbd5e1;border:1px solid rgba(148,163,184,.16)}
-.tag.ok{background:rgba(34,197,94,.16);color:#4ade80;border-color:rgba(34,197,94,.32)}
-.tag.bad{background:rgba(244,63,94,.16);color:#fb7185;border-color:rgba(244,63,94,.32)}
-.tag.warn{background:rgba(245,158,11,.16);color:#fbbf24;border-color:rgba(245,158,11,.32)}
-.tag.cy{background:rgba(56,189,248,.16);color:#7dd3fc;border-color:rgba(56,189,248,.32)}
+.meta{font-size:11.5px;color:var(--mute);text-transform:uppercase;letter-spacing:.05em;font-weight:900}
+.name{font-weight:800;font-size:14.5px;line-height:1.32;color:var(--text);margin-top:3px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.price{display:flex;gap:7px;align-items:baseline;flex-wrap:wrap;margin-top:6px}
+.price b{font-size:20px;font-weight:900;font-variant-numeric:tabular-nums;color:var(--text)}
+.price s{color:var(--mute);font-size:12.5px;font-weight:700}
+.off{color:var(--ok);font-weight:900;font-size:12.5px}
+.tag{font-size:11px;font-weight:800;border-radius:6px;padding:3px 8px;background:var(--surface2);color:var(--text);border:1px solid var(--line)}
+.tag.ok{background:var(--ok-bg);color:var(--ok);border-color:var(--ok)}
+.tag.bad{background:var(--bad-bg);color:var(--bad);border-color:var(--bad)}
+.tag.warn{background:var(--warn-bg);color:var(--warn);border-color:var(--warn)}
+.tag.cy{background:var(--cy-bg);color:var(--cy);border-color:var(--cy)}
 
-/* 3D Tactile Embossed Buttons */
+/* Crisp Swiss Buttons */
 .acts{display:flex;gap:7px;margin-top:11px;flex-wrap:wrap}
 .btn{
-  flex:1;min-height:40px;padding:0 10px;border-radius:12px;
-  font-family:inherit;font-weight:800;font-size:12.5px;cursor:pointer;
+  flex:1;min-height:40px;padding:0 10px;border-radius:8px;
+  font-family:inherit;font-weight:800;font-size:13px;cursor:pointer;
   display:flex;align-items:center;justify-content:center;gap:5px;text-decoration:none;
-  color:var(--text);
-  background:linear-gradient(180deg,#233152,#162038);
-  border:1px solid rgba(148,163,184,.2);border-top-color:rgba(255,255,255,.16);
-  box-shadow:0 5px 12px rgba(0,0,0,.38),0 3px 0 #0a101e,inset 0 1px 0 rgba(255,255,255,.1);
-  transition:transform .09s ease,box-shadow .09s ease;
+  color:var(--text);background:var(--surface2);border:1.5px solid var(--line-strong);
+  white-space:nowrap;transition:transform .08s ease;
 }
-.btn:active{transform:translateY(2px);box-shadow:0 2px 5px rgba(0,0,0,.35),0 1px 0 #0a101e}
-.btn.main{
-  background:linear-gradient(180deg,#60a5fa,#3b82f6 55%,#2563eb);
-  border-color:#60a5fa;color:#fff;
-  box-shadow:0 6px 16px rgba(59,130,246,.42),0 3px 0 #1d4ed8,inset 0 1px 0 rgba(255,255,255,.38);
-}
-.btn.buy{
-  background:linear-gradient(180deg,#4ade80,#22c55e 55%,#16a34a);
-  border-color:#4ade80;color:#041a0c;
-  box-shadow:0 6px 16px rgba(34,197,94,.36),0 3px 0 #15803d,inset 0 1px 0 rgba(255,255,255,.45);
-}
-.btn.del{
-  color:#fb7185;flex:0 0 42px;
-  background:linear-gradient(180deg,#351828,#220f1a);
-  border-color:rgba(244,63,94,.3);box-shadow:0 5px 12px rgba(0,0,0,.38),0 3px 0 #14080f;
-}
-.btn.sm{min-height:34px;font-size:11.5px;border-radius:10px}
-.btn:disabled{opacity:.55;pointer-events:none}
-.big{width:100%;min-height:48px;font-size:14.5px;margin-top:12px}
+.btn:active{transform:scale(.97)}
+.btn.main{background:var(--acc);border-color:var(--acc);color:var(--acc-fg)}
+.btn.buy{background:var(--ok);border-color:var(--ok);color:#ffffff}
+.btn.del{color:var(--bad);flex:0 0 42px;background:var(--bad-bg);border-color:var(--bad)}
+.btn.sm{min-height:35px;font-size:12px;border-radius:7px}
+.btn:disabled{opacity:.5;pointer-events:none}
+.big{width:100%;min-height:48px;font-size:15px;margin-top:12px}
 
-label{display:block;color:var(--mute);font-size:11.5px;font-weight:800;text-transform:uppercase;letter-spacing:.04em;margin:13px 0 6px}
-.empty{text-align:center;color:var(--mute);padding:42px 16px}
+label{display:block;color:var(--text);font-size:12px;font-weight:900;text-transform:uppercase;letter-spacing:.04em;margin:13px 0 6px}
+.empty{text-align:center;color:var(--mute);font-weight:700;padding:40px 16px}
 .empty .btn{margin:14px auto 0;max-width:210px}
 
-/* 3D Floating Glass Bottom Dock */
+/* Bottom Navigation Bar */
 nav{
-  position:fixed;left:10px;right:10px;bottom:calc(10px + env(safe-area-inset-bottom));
-  max-width:620px;margin:0 auto;
+  position:fixed;left:0;right:0;bottom:0;
+  max-width:640px;margin:0 auto;
   display:grid;grid-template-columns:repeat(4,1fr);gap:4px;
-  background:rgba(13,20,36,.88);backdrop-filter:blur(16px);
-  border:1px solid rgba(148,163,184,.2);border-top-color:rgba(255,255,255,.16);
-  border-radius:20px;padding:6px;z-index:20;
-  box-shadow:0 16px 36px rgba(0,0,0,.65),inset 0 1px 0 rgba(255,255,255,.08);
+  background:var(--dock);backdrop-filter:blur(12px);
+  border-top:1.5px solid var(--line);
+  padding:7px 8px calc(8px + env(safe-area-inset-bottom));z-index:20;
 }
 nav button{
-  background:none;border:0;color:var(--mute);font-family:inherit;font-weight:700;font-size:11px;
-  display:flex;flex-direction:column;align-items:center;gap:3px;padding:7px 4px;cursor:pointer;border-radius:14px;
-  transition:all .15s ease;
+  background:none;border:0;color:var(--mute);font-family:inherit;font-weight:800;font-size:11.5px;
+  display:flex;flex-direction:column;align-items:center;gap:3px;padding:7px 4px;cursor:pointer;border-radius:8px;
 }
-nav button.on{
-  color:#fff;
-  background:linear-gradient(160deg,rgba(79,140,255,.32),rgba(124,92,255,.26));
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.2),0 4px 12px rgba(79,140,255,.25);
-}
+nav button.on{color:var(--acc-fg);background:var(--acc)}
 
 .sw{
-  width:52px;height:30px;border-radius:99px;background:#1e293b;border:1px solid rgba(148,163,184,.25);
-  position:relative;cursor:pointer;flex:none;box-shadow:inset 0 2px 5px rgba(0,0,0,.5);
+  width:50px;height:28px;border-radius:99px;background:var(--surface2);border:1.5px solid var(--line-strong);
+  position:relative;cursor:pointer;flex:none;
 }
 .sw:after{
-  content:"";position:absolute;width:22px;height:22px;border-radius:50%;
-  background:linear-gradient(180deg,#fff,#cbd5e1);top:3px;left:3px;transition:.18s ease;
-  box-shadow:0 2px 6px rgba(0,0,0,.5);
+  content:"";position:absolute;width:20px;height:20px;border-radius:50%;
+  background:var(--mute);top:2.5px;left:3px;transition:.16s ease;
 }
-.sw.on{background:linear-gradient(180deg,#4ade80,#16a34a);border-color:#4ade80}
-.sw.on:after{left:25px}
+.sw.on{background:var(--ok);border-color:var(--ok)}
+.sw.on:after{left:24px;background:#ffffff}
 
-.log-row{font-size:11.5px;padding:7px 0;border-bottom:1px solid rgba(148,163,184,.1)}
+.log-row{font-size:12px;font-weight:600;padding:8px 0;border-bottom:1px solid var(--line)}
 .log-row:last-child{border-bottom:0}
 .toast{
-  position:fixed;left:14px;right:14px;bottom:86px;max-width:612px;margin:auto;
-  background:rgba(20,30,52,.96);border:1px solid rgba(79,140,255,.45);border-radius:14px;
-  padding:12px 14px;font-weight:700;z-index:40;display:none;
-  box-shadow:0 14px 30px rgba(0,0,0,.6);
+  position:fixed;left:14px;right:14px;bottom:82px;max-width:612px;margin:auto;
+  background:var(--acc);color:var(--acc-fg);border:1.5px solid var(--line-strong);border-radius:9px;
+  padding:12px 14px;font-weight:800;font-size:13.5px;z-index:40;display:none;
 }
-.toast.show{display:block}.toast.bad{border-color:var(--bad)}
-.skel{height:126px;animation:p 1.2s infinite alternate}@keyframes p{to{opacity:.42}}
+.toast.show{display:block}.toast.bad{background:var(--bad);color:#fff;border-color:var(--bad)}
+.skel{height:120px;animation:p 1.2s infinite alternate}@keyframes p{to{opacity:.42}}
 </style></head><body>
 <div class="wrap">
 <header>
   <div class="brand">
     <div class="logo"><svg viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 7 3 9H3c0-2 3-2 3-9M10 21h4"/></svg></div>
-    <div>DMRX ALERT<div class="sub">3D Pro Control Center</div></div>
+    <div>DMRX ALERT<div class="sub">Price Tracker &amp; Control</div></div>
   </div>
-  <span class="live-pill" id="live"><span class="dot"></span>Live</span>
+  <div class="hdr-r">
+    <button class="theme-btn" id="themeBtn" type="button">🌙 Dark</button>
+    <span class="live-pill" id="live"><span class="dot"></span>Live</span>
+  </div>
 </header>
 <main id="view"><div class="card skel"></div><div class="card skel"></div></main>
 </div>
 <div class="toast" id="toast"></div>
+<div id="cfmBox" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:80;align-items:center;justify-content:center;padding:18px">
+  <div class="card" style="width:100%;max-width:340px;margin:0;padding:16px">
+    <div id="cfmTxt" style="font-size:15px;font-weight:800;margin-bottom:14px"></div>
+    <div class="acts" style="margin-top:0">
+      <button class="btn" id="cfmNo" type="button">Cancel</button>
+      <button class="btn main" id="cfmYes" type="button">Confirm</button>
+    </div>
+  </div>
+</div>
 <nav id="nav"></nav>
 <script>
 const tg = window.Telegram && Telegram.WebApp;
@@ -836,6 +862,10 @@ function settings() {
     <div class="card row" style="align-items:center">
       <div class="grow"><b>📱 Web View Button</b><div class="sub">ON: /start pe "Open DMRX App" dikhega. OFF: sirf bot buttons.</div></div>
       <button class="sw ${S.webview ? "on" : ""}" id="mode"></button>
+    </div>
+    <div class="card row" style="align-items:center">
+      <div class="grow"><b>🌓 Dark Mode</b><div class="sub">Editorial Paper Light / Ink Dark switch karo</div></div>
+      <button class="sw ${isDark() ? "on" : ""}" id="darkSw"></button>
     </div>`;
   if (!S.is_admin) {
     const cr = S.credits || {used: 0, limit: 0};
@@ -890,12 +920,15 @@ function settings() {
     const uRows = (A.users || []).map(u => `<div class="card">
       <div class="row" style="align-items:center">
         <div class="grow"><b>${esc(u.name)}</b> ${u.uname ? `<span class="sub">@${esc(u.uname)}</span>` : ""}
-        <div class="sub">ID ${u.cid} · ${u.cr_today} today · ${u.cr_total} total</div></div>
+        <div class="sub">ID ${u.cid} · ${u.cr_today}/${u.lim || "∞"} today · ${u.cr_total} total</div></div>
         <span class="tag ${u.status==="allowed"?"ok":(u.status==="pending"?"warn":"bad")}">${esc(u.status)}</span>
       </div>
       <div class="acts">
         ${u.status !== "allowed" ? `<button class="btn buy sm" data-ust="allowed" data-ucid="${u.cid}">✅ Allow</button>` : ""}
         ${u.status !== "blocked" ? `<button class="btn del sm" style="flex:1" data-ust="blocked" data-ucid="${u.cid}">⛔ Block</button>` : ""}
+        <button class="btn ${u.lim===50?"main":""} sm" data-ulim="50" data-ucid="${u.cid}">50/d</button>
+        <button class="btn ${u.lim===250?"main":""} sm" data-ulim="250" data-ucid="${u.cid}">250/d</button>
+        <button class="btn ${!u.lim?"main":""} sm" data-ulim="0" data-ucid="${u.cid}">∞</button>
       </div>
     </div>`).join("") || '<div class="empty">No users yet.</div>';
     out += uRows;
@@ -909,7 +942,7 @@ function settings() {
     out += `<div class="card">
       <div class="row" style="align-items:center;margin-bottom:8px">
         <b class="grow">📜 Recent Activity</b>
-        <button class="btn main sm" style="flex:0 0 auto;padding:0 12px" id="dlLogs">📥 Copy .txt</button>
+        <button class="btn main sm" style="flex:0 0 auto;padding:0 11px" id="dlLogs">📥 Copy .txt</button><button class="btn del sm" style="flex:0 0 auto;padding:0 10px" id="clrLogs">Clear</button>
       </div>
       ${lRows}
     </div>`;
@@ -927,7 +960,15 @@ function openForm(pid, a) {
   form = {pid, target: a && a.target ? a.target : "", size: a ? a.size : "ALL", mins: a ? a.mins : 5};
   edit = a ? a.id : 0; tab = "add"; render(); scrollTo(0, 0);
 }
-const ask = text => new Promise(res => tg && tg.isVersionAtLeast("6.2") ? tg.showConfirm(text, res) : res(confirm(text)));
+const ask = text => new Promise(res => {
+  const box = $("cfmBox"), txt = $("cfmTxt"), yes = $("cfmYes"), no = $("cfmNo");
+  if (!box) return res(true);
+  txt.textContent = text;
+  box.style.display = "flex";
+  const done = v => { box.style.display = "none"; yes.onclick = null; no.onclick = null; res(v); };
+  yes.onclick = () => done(true);
+  no.onclick = () => done(false);
+});
 
 async function fetchLinks() {
   let links;
@@ -958,8 +999,27 @@ document.addEventListener("input", e => {
   if (e.target.id === "target") form.target = e.target.value;
   if (e.target.id === "links") linkText = e.target.value;
 });
+function isDark() { return document.documentElement.classList.contains("dark"); }
+function applyTheme(dark) {
+  document.documentElement.classList.toggle("dark", !!dark);
+  try { localStorage.setItem("dmrx_theme", dark ? "dark" : "light"); } catch (e) {}
+  const tb = $("themeBtn");
+  if (tb) tb.textContent = dark ? "☀️ Light" : "🌙 Dark";
+  if (tg) {
+    const bg = dark ? "#0e0e0d" : "#faf9f5";
+    try { tg.setHeaderColor(bg); tg.setBackgroundColor(bg); } catch (e) {}
+  }
+}
+(function initTheme(){
+  let saved = "light";
+  try { saved = localStorage.getItem("dmrx_theme") || "light"; } catch (e) {}
+  applyTheme(saved === "dark");
+})();
+
 document.addEventListener("click", async e => {
-  const b = e.target.closest("button"); if (!b || !S) return;
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.id === "themeBtn" || b.id === "darkSw") { applyTheme(!isDark()); if (S) render(); return; }
+  if (!S) return;
   const d = b.dataset;
   if (d.go) return go(d.go);
   if (d.store) { store = d.store; return render(); }
@@ -968,11 +1028,15 @@ document.addEventListener("click", async e => {
   if (d.asub) { adminSub = d.asub; return render(); }
   if (d.pick) { form[d.pick] = d.v; return render(); }
   if (d.set) return openForm(Number(d.set));
-  if (d.buy) { const u = byId(Number(d.buy)).buy; return tg && tg.openLink ? tg.openLink(u) : open(u, "_blank"); }
+  if (d.buy) { const p = byId(Number(d.buy)); if (!p || !p.buy) return; try { if (tg && tg.openLink) return tg.openLink(p.buy); } catch (err) {} window.open(p.buy, "_blank", "noopener"); return; }
   if (d.ref) {
     refPid = Number(d.ref); render();
-    await act("product/refresh", {pid: refPid}, "Live price updated!");
-    refPid = 0; return render();
+    const t0 = performance.now();
+    const ok = await act("product/refresh", {pid: refPid});
+    const sec = ((performance.now() - t0) / 1000).toFixed(1);
+    refPid = 0; render();
+    if (ok) toast(`⚡ Live price updated in ${sec}s!`);
+    return;
   }
   if (d.edit) { const a = S.alerts.find(x => x.id === Number(d.edit)); return openForm(a.pid, a); }
   if (d.toggle) { const a = S.alerts.find(x => x.id === Number(d.toggle)); return act("alert/update", {id: a.id, active: !a.active}, a.active ? "Alert paused" : "Alert resumed"); }
@@ -1003,16 +1067,32 @@ document.addEventListener("click", async e => {
   }
   if (b.id === "pxClr") { if (await ask("Saare proxies clear karein?")) act("admin/proxies/clear", {}, "Proxies cleared"); return; }
   if (d.ust) return act("admin/user", {cid: Number(d.ucid), status: d.ust}, "User " + d.ust);
+  if (d.ulim !== undefined) return act("admin/user/limit", {cid: Number(d.ucid), limit: Number(d.ulim)}, "Daily limit updated");
+  if (b.id === "clrLogs") { if (await ask("Saare logs clear karein?")) act("admin/logs/clear", {}, "Logs cleared"); return; }
   if (b.id === "dlLogs") {
     try {
       const res = await api("logs");
-      if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(res.text);
-      toast("Logs copied to clipboard!");
+      const txt = String(res.text || "");
+      let copied = false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(txt);
+          copied = true;
+        }
+      } catch (ce) {}
+      if (!copied) {
+        const ta = document.createElement("textarea");
+        ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta); ta.focus(); ta.select();
+        try { document.execCommand("copy"); copied = true; } catch (ce2) {}
+        document.body.removeChild(ta);
+      }
+      toast(copied ? "Logs copied to clipboard!" : "Logs fetched (copy blocked by browser)", !copied);
     } catch (err) { toast(err.message, true); }
   }
 });
 
-if (tg) { tg.ready(); tg.expand(); try { tg.setHeaderColor("#060911"); tg.setBackgroundColor("#060911"); tg.BackButton.hide(); } catch (e) {} }
+if (tg) { tg.ready(); tg.expand(); try { applyTheme(isDark()); tg.BackButton.hide(); } catch (e) {} }
 render();
 load().catch(e => { $("live").hidden = true; $("view").innerHTML = `<div class="empty">${esc(e.message)}</div>`; });
 </script></body></html>"""

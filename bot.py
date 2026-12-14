@@ -1374,7 +1374,7 @@ def main_menu_keyboard(chat_id: int = 0, pending_count: int = 0) -> InlineKeyboa
             [styled_btn("❓ Help", callback_data="menu:help", style="primary")],
         ]
     app_url = _build_app_url()
-    if app_url and chat_id > 0:
+    if app_url and chat_id > 0 and _is_admin(chat_id):
         db = SessionLocal()
         try:
             wv_on = webapp_app.is_webview_on(db, chat_id)
@@ -5336,6 +5336,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     db = SessionLocal()
     try:
         if action == "wv":
+            if not _is_admin(chat_id):
+                await q.answer("🔒 Web View abhi sirf Owner ke liye hai.", show_alert=True)
+                return
             on_flag = (len(parts) > 1 and parts[1] == "1")
             webapp_app.set_webview(db, chat_id, on_flag)
             _, kb = main_menu_caption(chat_id)
