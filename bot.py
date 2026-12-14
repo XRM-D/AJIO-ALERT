@@ -1216,8 +1216,17 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
         PriceSnapshot.product_id == prod.id, PriceSnapshot.recorded_at < cutoff
     ).delete()
 
+    def _snap_in_stock(snap) -> bool:
+        try:
+            arr = json.loads(getattr(snap, "in_stock_sizes", "[]") or "[]")
+            return isinstance(arr, list) and len(arr) > 0
+        except Exception:
+            return False
+
     snaps = db.query(PriceSnapshot).filter(PriceSnapshot.product_id == prod.id).all()
-    prices = [s.selling_price for s in snaps if s.selling_price > 0] or [price]
+    in_stock_prices = [s.selling_price for s in snaps if s.selling_price > 0 and _snap_in_stock(s)]
+    all_prices = [s.selling_price for s in snaps if s.selling_price > 0]
+    prices = in_stock_prices or all_prices or [price]
     avg_p = int(round(sum(prices) / len(prices)))
     low_p = min(prices)
     high_p = max(prices)
@@ -1229,8 +1238,13 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
     prod.image_url = scraped.get("image_url") or prod.image_url
     prod.mrp = mrp
     prod.current_price = price
-    prod.all_time_low = min(prod.all_time_low or low_p, low_p)
-    prod.all_time_high = max(prod.all_time_high or high_p, high_p)
+    # Auto-heal all_time_low / all_time_high from verified IN-STOCK snapshots (ignores fake OOS MRP spikes!)
+    if in_stock_prices:
+        prod.all_time_low = low_p
+        prod.all_time_high = high_p
+    else:
+        prod.all_time_low = min(prod.all_time_low or low_p, low_p)
+        prod.all_time_high = max(prod.all_time_high or high_p, high_p)
     prod.avg_price = avg_p
     prod.discount_pct = int(round(((mrp - price) / mrp) * 100)) if mrp > 0 else 0
     prod.coupons_json = json.dumps(coupons)
@@ -1244,7 +1258,7 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
     prod.final_payable = bill["final_payable"]
     prod.best_coupon_code = bill["best_coupon_code"]
     prod.best_coupon_savings = bill["best_coupon_savings"]
-    prod.pre_sale_hike = price > int(avg_p * 1.12) and len(prices) >= 3
+    prod.pre_sale_hike = bool(in_stock) and price > int(avg_p * 1.12) and len(prices) >= 3
     prod.last_checked_at = now
     try:
         prewarm_history_async(final_url)
@@ -4888,15 +4902,26 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
     total_checks = max(len(snaps), len(matched_logs))
     total_credits = sum(int(lg.credits_used or 0) for lg in matched_logs)
 
-    # --- PRICE MOVEMENT ---
-    valid_snaps = [(s, int(s.selling_price or 0), _aware(s.recorded_at)) for s in snaps if int(s.selling_price or 0) > 0]
+    def _has_stock_snap(snap) -> bool:
+        try:
+            arr = json.loads(getattr(snap, "in_stock_sizes", "[]") or "[]")
+            return isinstance(arr, list) and len(arr) > 0
+        except Exception:
+            return False
+
+    # --- PRICE MOVEMENT (Strictly IN-STOCK only — ignores fake OOS MRP spikes on Ajio/Myntra/Flipkart/Amazon!) ---
+    in_stock_snaps = [s for s in snaps if int(s.selling_price or 0) > 0 and _has_stock_snap(s)]
+    oos_snap_cnt = sum(1 for s in snaps if not _has_stock_snap(s))
+    valid_snaps = [(s, int(s.selling_price or 0), _aware(s.recorded_at)) for s in in_stock_snaps]
     cur_p = int(p.current_price or 0)
     if valid_snaps:
         min_p = min(x[1] for x in valid_snaps)
         max_p = max(x[1] for x in valid_snaps)
+        last_instock_p = valid_snaps[-1][1]
     else:
         min_p = cur_p
         max_p = cur_p
+        last_instock_p = cur_p
 
     price_runs = []  # [price, start_dt, end_dt, prev_price]
     for _s, sp, ts in valid_snaps:
@@ -4919,9 +4944,9 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
                 hikes_cnt += 1
             flicks.append((rp, diff_r, r_start, r_end, dur_r, idx_r == len(price_runs) - 1))
 
-    # --- COUPON HISTORY ---
+    # --- COUPON HISTORY (Also IN-STOCK only so OOS never logs fake "Coupon Removed @ MRP") ---
     cpn_runs = []  # [code, savings, sp, fp, start_dt, end_dt]
-    for s in snaps:
+    for s in (in_stock_snaps if in_stock_snaps else []):
         ts = _aware(s.recorded_at)
         c_code = (getattr(s, "best_coupon_code", "") or "").strip().upper()
         sp_v = int(s.selling_price or 0)
@@ -4992,9 +5017,16 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
         f"Checks: <b>{total_checks:,}</b>  ·  Credits: <b>{total_credits:,} cr</b>",
     ]
 
-    # Card 2: Price History
+    # Card 2: Price History (In-Stock Verified)
+    if cur_live_sizes:
+        live_lbl = f"<b>₹{cur_p:,}</b>"
+    elif valid_snaps:
+        live_lbl = f"<b>⛔ OOS</b> (Last In-Stock ₹{last_instock_p:,})"
+    else:
+        live_lbl = "<b>⛔ Out of Stock</b>"
+    range_lbl = f"<b>₹{min_p:,} – ₹{max_p:,}</b>" if valid_snaps else "<b>No in-stock data yet</b>"
     s2 = [
-        f"Live: <b>₹{cur_p:,}</b>  ·  Range: <b>₹{min_p:,} – ₹{max_p:,}</b>",
+        f"Live: {live_lbl}  ·  Range: {range_lbl}",
     ]
     if flicks:
         s2.append(f"Moves: <b>{drops_cnt} Drop{'s' if drops_cnt != 1 else ''} · {hikes_cnt} Hike{'s' if hikes_cnt != 1 else ''}</b>")
@@ -5005,8 +5037,12 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
             s2.append(f"{arrow} <b>₹{new_p:,}</b> ({sign}₹{abs(diff_r):,}) · <code>{_ist_hm(f_st)} → {en_s} ({_exact_dur(f_dur)})</code>")
     elif is_cleared_baseline and not snaps:
         s2.append("Status: <b>🧹 Freshly cleared — tracking from now</b>")
+    elif not valid_snaps and oos_snap_cnt > 0:
+        s2.append("Status: <b>⛔ Product was Out of Stock (fake MRP ignored)</b>")
     else:
-        s2.append("Status: <b>Stable (no price change yet)</b>")
+        s2.append("Status: <b>Stable (no in-stock price change)</b>")
+    if oos_snap_cnt > 0:
+        s2.append(f"<i>🛡️ Ignored {oos_snap_cnt} Out-of-Stock check{'s' if oos_snap_cnt != 1 else ''}</i>")
 
     # Card 3: Coupons
     s3 = []

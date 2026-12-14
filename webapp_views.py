@@ -981,12 +981,39 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
                 if b_idx > 0:
                     tiers = tiers[b_idx:] + tiers[:b_idx]
 
-            # Filter out dead keys if scraper cache knows remaining == 0
-            try:
-                import multi_scraper as _ms
-                healthy_keys = [k for k in api_keys if _ms._KEY_LAST_REMAINING.get(k, 1) > 0] or api_keys
-            except Exception:
-                healthy_keys = api_keys
+            # Filter out known dead/0-credit keys immediately across both scraper & multi_scraper caches
+            dead_keys_local: set = set()
+            def _is_key_dead(k: str) -> bool:
+                if k in dead_keys_local:
+                    return True
+                try:
+                    import scraper as _sc
+                    if _sc._KEY_LAST_REMAINING.get(k, 1) <= 0:
+                        return True
+                except Exception:
+                    pass
+                try:
+                    import multi_scraper as _ms
+                    if _ms._KEY_LAST_REMAINING.get(k, 1) <= 0:
+                        return True
+                except Exception:
+                    pass
+                return False
+
+            def _mark_key_dead(k: str) -> None:
+                dead_keys_local.add(k)
+                try:
+                    import scraper as _sc
+                    _sc._KEY_LAST_REMAINING[k] = 0
+                except Exception:
+                    pass
+                try:
+                    import multi_scraper as _ms
+                    _ms._KEY_LAST_REMAINING[k] = 0
+                except Exception:
+                    pass
+
+            healthy_keys = [k for k in api_keys if not _is_key_dead(k)] or api_keys
 
             def _set_tier_tag(tname: str, val: str) -> None:
                 nonlocal t2_tag, t3_tag, t4_tag
@@ -1001,10 +1028,13 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
                 if len(pts_map) >= 2:
                     break
                 target_u = canon_url if "price-in-india-" in canon_url else entry_url
-                max_keys_try = 2 if tname == "sapi_ssr" else 1
-                for ak in healthy_keys[:max_keys_try]:
-                    if len(pts_map) >= 2:
+                max_real_tries = 2 if tname == "sapi_ssr" else 1
+                real_tries = 0
+                for ak in healthy_keys:
+                    if len(pts_map) >= 2 or real_tries >= max_real_tries:
                         break
+                    if ak in dead_keys_local:
+                        continue
                     try:
                         q_params = {"api_key": ak, "url": target_u, **tparams}
                         st_s, _, html_s, hdrs_s = _httpx_get_text(
@@ -1017,13 +1047,14 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
                         _set_tier_tag(tname, str(st_s))
                         sa_fin = hdrs_s.get("sa-final-url") or hdrs_s.get("x-final-url") or ""
                         if st_s == 200 and html_s:
+                            real_tries += 1
                             _ingest_html(html_s, sa_fin)
                             # If HTML gave us the canonical URL but no inline predictedData, grab tiny __data.json via ScraperAPI!
                             if len(pts_map) < 2 and "price-in-india-" in canon_url and tname != "sapi_render":
                                 base_u = canon_url.split("?", 1)[0].rstrip("/")
                                 try:
                                     dj_params = {"api_key": ak, "url": f"{base_u}/__data.json", "follow_redirect": "true"}
-                                    dj_st, _, dj_txt, _ = _httpx_get_text("https://api.scraperapi.com", params=dj_params, timeout=9.0)
+                                    dj_st, _, dj_txt, _ = _httpx_get_text("https://api.scraperapi.com", params=dj_params, timeout=8.0)
                                     if dj_st == 200 and dj_txt.lstrip().startswith("{"):
                                         _merge(_parse_buyhatke_html(dj_txt))
                                 except Exception:
@@ -1034,10 +1065,17 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
                             # 200 OK received with HTML but no chart data -> move to next tier (e.g. render)
                             break
                         elif st_s in (401, 403):
+                            # Exhausted/expired key (fast ~0.15s) -> mark dead and keep rotating through ALL remaining keys!
+                            if st_s == 401 or tname == "sapi_ssr" or any(w in (html_s or "").lower() for w in ("credit", "exhaust", "limit", "expired", "invalid", "suspended")):
+                                _mark_key_dead(ak)
                             continue
                         elif st_s == 500:
+                            real_tries += 1
                             continue
+                        else:
+                            real_tries += 1
                     except Exception as exc:
+                        real_tries += 1
                         _set_tier_tag(tname, _short_err(exc))
                         logger.info("[HIST] %s failed on key ...%s: %s", tname, ak[-4:], exc)
                         continue
@@ -1226,6 +1264,10 @@ def _build_local_points(db, prod: Product) -> List[dict]:
             "cc": str(ccode or "")[:32],
             "sz": sz_cnt,
         })
+    # Filter out Out-of-Stock (sz == 0) MRP spikes whenever in-stock snapshots exist
+    in_stock_pts = [pt for pt in points if int(pt.get("sz") or 0) > 0]
+    if in_stock_pts:
+        points = in_stock_pts
     if not points and int(prod.current_price or 0) > 0:
         cur_p = int(prod.current_price or 0)
         raw_fp0 = int(prod.final_payable or 0)
@@ -1257,9 +1299,15 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
     points = _downsample_snapshots(points, max_points=260)
 
     cur = int(prod.current_price or 0)
-    atl = int(prod.all_time_low or 0) or cur
-    ath = int(prod.all_time_high or 0) or cur
-    avg = int(prod.avg_price or 0) or cur
+    _is_sp = [int(pt["sp"]) for pt in points if int(pt.get("sp") or 0) > 0 and int(pt.get("sz") or 0) > 0]
+    if _is_sp:
+        atl = min(_is_sp)
+        ath = max(_is_sp)
+        avg = int(round(sum(_is_sp) / len(_is_sp)))
+    else:
+        atl = int(prod.all_time_low or 0) or cur
+        ath = int(prod.all_time_high or 0) or cur
+        avg = int(prod.avg_price or 0) or cur
     bh_atl = int(bh_data.get("atl") or 0)
     bh_ath = int(bh_data.get("ath") or 0)
     bh_avg = int(bh_data.get("avg") or 0)
@@ -1329,6 +1377,10 @@ def render_history_page(
             "sz": sz_cnt,
         })
 
+    # Filter out Out-of-Stock (sz == 0) MRP spikes whenever in-stock snapshots exist
+    in_stock_pts = [pt for pt in points if int(pt.get("sz") or 0) > 0]
+    if in_stock_pts:
+        points = in_stock_pts
     if not points and int(prod.current_price or 0) > 0:
         points.append({
             "t": _to_epoch_ms(prod.last_checked_at or datetime.now(timezone.utc)),
@@ -1365,9 +1417,15 @@ def render_history_page(
     cur = int(prod.current_price or 0)
     mrp = int(prod.mrp or 0)
     disc = int(prod.discount_pct or 0)
-    atl = int(prod.all_time_low or 0) or cur
-    ath = int(prod.all_time_high or 0) or cur
-    avg = int(prod.avg_price or 0) or cur
+    _is_sp2 = [int(pt["sp"]) for pt in points if int(pt.get("sp") or 0) > 0 and int(pt.get("sz") or 0) > 0]
+    if _is_sp2:
+        atl = min(_is_sp2)
+        ath = max(_is_sp2)
+        avg = int(round(sum(_is_sp2) / len(_is_sp2)))
+    else:
+        atl = int(prod.all_time_low or 0) or cur
+        ath = int(prod.all_time_high or 0) or cur
+        avg = int(prod.avg_price or 0) or cur
     bh_atl = int(bh_data.get("atl") or 0)
     bh_ath = int(bh_data.get("ath") or 0)
     bh_avg = int(bh_data.get("avg") or 0)
