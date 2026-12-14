@@ -1760,7 +1760,7 @@ _SEARCH_SYNONYMS: Dict[str, str] = {
     "sneaker": r"\b(?:sneakers?|shoes?|trainers?|runners?|footwear|high[\s-]?tops?|low[\s-]?tops?)\b",
     "slipper": r"\b(?:slippers?|sliders?|slides?|flip[\s-]?flops?|chappals?|clogs?|sandals?|footwear)\b",
     "sandal": r"\b(?:sandals?|sliders?|slippers?|chappals?|clogs?|floaters?|footwear)\b",
-    "jacket": r"\b(?:jackets?|coats?|blazers?|windcheaters?|bombers?|puffers?|parkas?|gilets?|shrugs?|overcoats?|bikers?|denim\s*jackets?|varsity)\b",
+    "jacket": r"\b(?:jackets?|coats?|blazers?|windcheaters?|bombers?|puffers?|parkas?|gilets?|shrugs?|overcoats?|bikers?|varsity)\b",
     "hoodie": r"\b(?:hoodies?|sweatshirts?|pullovers?|fleece|jumpers?|sweaters?)\b",
     "sweatshirt": r"\b(?:sweatshirts?|hoodies?|pullovers?|fleece|sweaters?|jumpers?)\b",
     "sweater": r"\b(?:sweaters?|pullovers?|cardigans?|jumpers?|knitwear|sweatshirts?|hoodies?)\b",
@@ -1782,34 +1782,72 @@ _SEARCH_SYNONYMS: Dict[str, str] = {
 }
 
 
-def _matches_strict_query(query: str, brand: str, title: str, color: str, brick: str) -> bool:
-    """High-recall smart relevance filter:
-    - Blocks cross-category noise (e.g. 'shirt' excludes 't-shirt'/'polo'; 'shoes' excludes 'socks'/'laces').
-    - Uses synonym groups ('cap' matches 'beanie'/'hat'/'muffler') & treats style/season modifiers ('winter', 'casual')
-      as soft so legitimate Ajio catalog items are never dropped."""
+def _detect_query_gender(query: str) -> str:
+    """Detects explicit gender intent from query: 'men', 'women', 'boys', 'girls', 'kids', or ''."""
+    q = f" {(query or '').lower()} "
+    has_women = bool(re.search(r"\b(?:women|womens|woman|ladies|female)\b", q))
+    has_men = bool(re.search(r"(?<!wo)\b(?:men|mens|man|male|gents)\b", q))
+    has_girls = bool(re.search(r"\b(?:girl|girls)\b", q))
+    has_boys = bool(re.search(r"\b(?:boy|boys)\b", q))
+    has_kids = bool(re.search(r"\b(?:kid|kids|toddler|infant|baby|junior)\b", q))
+    if has_women and not has_men:
+        return "women"
+    if has_men and not has_women:
+        return "men"
+    if has_girls and not has_boys:
+        return "girls"
+    if has_boys and not has_girls:
+        return "boys"
+    if has_kids:
+        return "kids"
+    return ""
+
+
+def _matches_strict_query(query: str, brand: str, title: str, color: str, brick: str, segment: str = "") -> bool:
+    """Strict Gender + Brand + Category relevance filter with Indian e-commerce synonyms:
+    - 'PERFORMAX jacket for men' -> ONLY Men's PERFORMAX Jackets (blocks Women, Sweatshirts, other brands!).
+    - 'Winter Cap For Men' -> Men's Caps & Beanies (synonym match for cap<->beanie, blocks Women & non-caps)."""
     q_low = (query or "").strip().lower()
     if not q_low:
         return True
-    hay = f" {brand} {title} {color} {brick} ".lower()
+    hay = f" {brand} {title} {color} {brick} {segment} ".lower()
+
+    # 1. STRICT GENDER GUARD (Never show Women's items for 'men' queries or Men's items for 'women' queries!)
+    q_gender = _detect_query_gender(q_low)
+    if q_gender == "men":
+        if re.search(r"\b(?:women|womens|woman|ladies|female|girl|girls)\b", hay):
+            return False
+    elif q_gender == "women":
+        if re.search(r"(?<!wo)\b(?:men|mens|man|male|gents|boy|boys)\b", hay):
+            return False
+    elif q_gender == "boys":
+        if re.search(r"\b(?:women|womens|woman|ladies|girl|girls)\b", hay):
+            return False
+    elif q_gender == "girls":
+        if re.search(r"(?<!wo)\b(?:men|mens|man|boy|boys)\b", hay):
+            return False
+
     tokens = [t for t in re.findall(r"[a-z0-9]+", q_low) if len(t) >= 2 and t not in _SEARCH_STOPWORDS]
     if not tokens:
         return True
 
-    # Negative cross-category conflict guards (prevent obvious garbage leaks)
+    # 2. NEGATIVE CROSS-CATEGORY CONFLICT GUARDS
     wants_shirt = any(t in ("shirt", "shirts") for t in tokens)
     wants_tshirt = any(t in ("tshirt", "tshirts", "tee", "tees", "polo", "sweatshirt", "sweatshirts") for t in tokens) or bool(re.search(r"\bt[\s-]?shirts?\b", q_low))
     if wants_tshirt and not wants_shirt:
-        if not re.search(r"\b(?:t[\s-]?shirts?|tees?|polos?|sweatshirts?|henleys?|vests?|tops?)\b", hay):
+        if not re.search(r"\b(?:t[\s-]?shirts?|tees?|polos?|sweatshirts?|sweatshi\w*|henleys?|vests?|tops?)\b", hay):
             return False
     elif wants_shirt and not wants_tshirt:
-        if re.search(r"\b(?:t[\s-]?shirts?|tees?|polos?|sweatshirts?|hoodies?)\b", hay):
+        if re.search(r"\b(?:t[\s-]?shirts?|tees?|polos?|sweatshirts?|sweatshi\w*|hoodies?)\b", hay):
             return False
         if not re.search(r"(?<![a-z\-])\bshirts?\b", hay):
             return False
 
     wants_jacket = any(t in ("jacket", "jackets") for t in tokens)
-    if wants_jacket and not wants_tshirt:
-        if re.search(r"\b(?:t[\s-]?shirts?|tees?|polos?)\b", hay) and not re.search(_SEARCH_SYNONYMS["jacket"], hay):
+    if wants_jacket:
+        if not re.search(_SEARCH_SYNONYMS["jacket"], hay):
+            return False
+        if re.search(r"\b(?:sweatshirts?|sweatshi\w*|t[\s-]?shirts?|tees?|polos?|pullovers?)\b", hay) and not re.search(r"\bjackets?\b", hay):
             return False
 
     wants_jeans = any(t in ("jean", "jeans") for t in tokens)
@@ -1825,41 +1863,30 @@ def _matches_strict_query(query: str, brand: str, title: str, color: str, brick:
         if re.search(r"\b(?:shoes?|sneakers?|jeans?|trousers?|pants?|shirts?|t[\s-]?shirts?|kurtas?|sarees?)\b", hay) and not re.search(_SEARCH_SYNONYMS["cap"], hay):
             return False
 
-    # Core (non-modifier) tokens: match via synonym group OR stem; if all tokens are modifiers, allow all Ajio results
+    # 3. EVERY CORE (NON-MODIFIER) TOKEN MUST MATCH (Brand + Product Type both enforced!)
     core_tokens = [t for t in tokens if t not in _SEARCH_SOFT_MODIFIERS]
     if not core_tokens:
         return True
 
-    matched_core = 0
     for tok in core_tokens:
         stem = tok[:-1] if (len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss")) else tok
-        if stem.endswith("ie") and len(stem) > 3:
-            syn_key = stem
-        elif tok.endswith("ies") and len(tok) > 4:
-            syn_key = tok[:-3] + "y"
-        else:
-            syn_key = stem
         if tok == "beanies":
             syn_key = "beanie"
         elif tok in ("sunglasses", "sunglass"):
             syn_key = "sunglass"
+        elif tok.endswith("ies") and len(tok) > 4:
+            syn_key = tok[:-3] + "y"
+        else:
+            syn_key = stem
 
         syn_pat = _SEARCH_SYNONYMS.get(syn_key) or _SEARCH_SYNONYMS.get(tok)
-        if syn_pat:
-            if re.search(syn_pat, hay):
-                matched_core += 1
-                continue
+        if syn_pat and re.search(syn_pat, hay):
+            continue
         if re.search(rf"(?<![a-z0-9]){re.escape(stem)}[a-z0-9]*", hay):
-            matched_core += 1
+            continue
+        return False
 
-    # Require at least 1 core token match (for 1-2 core tokens, or >=50% for 3+ core tokens)
-    # so brand+category queries stay accurate without dropping synonymized titles
-    if len(core_tokens) == 1:
-        return matched_core >= 1
-    if len(core_tokens) == 2:
-        # If one of the 2 tokens is a known category synonym and matched, accept; otherwise require both or >=1
-        return matched_core >= 1
-    return matched_core >= max(1, (len(core_tokens) + 1) // 2)
+    return True
 
 
 def _parse_ajio_search_json(
@@ -1924,7 +1951,8 @@ def _parse_ajio_search_json(
             raw_col = raw_col.split("_", 1)[1]
         color = raw_col.replace("-", " ").strip().title() if raw_col else ""
 
-        if query and not _matches_strict_query(query, brand, title, color, brick_txt):
+        seg_txt = _clean_html_text(str(prod.get("segmentNameText") or prod.get("gender") or ""))
+        if query and not _matches_strict_query(query, brand, title, color, brick_txt, seg_txt):
             continue
 
         coupon_savings = (price - offer_price) if (0 < offer_price < price) else 0
@@ -2119,6 +2147,10 @@ async def search_ajio_products(
     eff_max_pages = max(1, min(5, int(max_pages)))
 
     facet_parts: List[str] = []
+    _q_gen = _detect_query_gender(q_clean)
+    _gen_facet_map = {"men": "Men", "women": "Women", "boys": "Boys", "girls": "Girls"}
+    if _q_gen in _gen_facet_map:
+        facet_parts.append(f"genderfilter:{_gen_facet_map[_q_gen]}")
     if min_price > 0 or max_price > 0:
         lo = max(0, int(min_price))
         hi = int(max_price) if max_price > 0 else 999999
