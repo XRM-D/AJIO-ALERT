@@ -48,12 +48,12 @@ PLATFORM_META: Dict[str, Dict[str, Any]] = {
 }
 
 SUPPORTED_DOMAIN_RE = re.compile(
-    r"https?://[^\s<>'\"\)\]]*?"
+    r"https?://[^\s<>\"\)\]]*?"
     r"(?:ajio\.com|ajio\.in|ajio\.me|ajio\.page\.link|ajioapps\.onelink\.me|ajio\.onelink\.me|ajiio\.(?:in|co)|"
     r"amazon\.in|amazon\.com|amzn\.in|amzn\.to|amzn\.eu|a\.co|"
     r"flipkart\.com|flipkart\.onelink\.me|fkrt\.(?:it|cc|co|to|in|site|net|me)|fktr\.in|"
     r"myntra\.com|myntra\.me|myntr\.(?:it|in)|myntra\.app\.link|myntra\.onelink\.me|myntra\.page\.link)"
-    r"[^\s<>'\"\)\]]*",
+    r"[^\s<>\"\)\]]*",
     re.IGNORECASE,
 )
 
@@ -193,7 +193,8 @@ def _normalize_store_url(url: str, platform: str) -> str:
         # Full slug URL: /<cat>/<brand>/<slug>/<id>/buy or /<cat>/<brand>/<slug>/<id>
         m_full = re.match(r"^(/[^/]+(?:/[^/]+)+/\d{5,12})(?:/buy)?$", clean_path, re.IGNORECASE)
         if m_full:
-            return f"https://www.myntra.com{m_full.group(1)}/buy"
+            safe_p = m_full.group(1).replace("'", "%27")
+            return f"https://www.myntra.com{safe_p}/buy"
         # Bare numeric ID URL: /<id> or /<id>/buy -> use https://www.myntra.com/<id> (Myntra 301s to full slug)
         m_sid = re.search(r"/(\d{5,12})(?:/buy/?|/?(?:\?|#|$))", clean_path)
         if m_sid:
@@ -522,6 +523,17 @@ def _is_blocked_html(platform: str, text: str) -> bool:
     return False
 
 
+def _has_product_data(platform: str, html_text: str, url: str) -> bool:
+    """For Myntra, verify the 200 HTML actually contains parseable price/title before accepting."""
+    if platform != "myntra":
+        return True
+    try:
+        parsed = parse_myntra_html(html_text, url)
+        return bool(parsed and int(parsed.get("current_price") or 0) > 0)
+    except Exception:
+        return False
+
+
 
 _PLATFORM_BEST_MODE: Dict[str, Tuple[str, float]] = {}
 _DIRECT_BLOCKED_UNTIL: Dict[str, float] = {}
@@ -784,6 +796,7 @@ async def _fetch_html_multi(
     elif platform == "myntra":
         modes = [
             ("sapi_mobile", {"device_type": "mobile", "retry_404": "true", "follow_redirect": "true"}, 8.5),
+            ("sapi_desktop", {"device_type": "desktop", "retry_404": "true", "follow_redirect": "true"}, 9.5),
             ("sapi_premium", {"premium": "true", "device_type": "mobile", "retry_404": "true", "follow_redirect": "true"}, 11.0),
             ("sapi_prem_render", {"premium": "true", "render": "true", "device_type": "mobile", "follow_redirect": "true"}, 15.0),
         ]
@@ -846,7 +859,7 @@ async def _fetch_html_multi(
                         break
                     continue
 
-                if resp.status_code == 200 and not _is_blocked_html(platform, body):
+                if resp.status_code == 200 and not _is_blocked_html(platform, body) and _has_product_data(platform, body, target_url):
                     _prev_rem = _KEY_LAST_REMAINING.get(key)
                     _after_rem = None
                     _lim = 5000
