@@ -3132,7 +3132,12 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
         if col_row:
             rows.append(col_row)
         if hist_url:
-            rows.append([styled_btn("📈 Price History & Chart", web_app_url=hist_url, style="primary")])
+            rows.append([
+                styled_btn("📈 Price History", web_app_url=hist_url, style="primary"),
+                styled_btn("📊 Insights", callback_data=f"p_stats:{p.id}:0", style="primary"),
+            ])
+        else:
+            rows.append([styled_btn("📊 Track Insights", callback_data=f"p_stats:{p.id}:0", style="primary")])
         rows.extend([
             [styled_btn("🔄 Refresh Live", callback_data=f"refresh:{p.id}", style="primary"),
              styled_btn(f"View on {pm['name']}" if lid else f"🛒 View on {pm['name']}", url=buy_url, style="primary", icon_custom_emoji_id=lid)],
@@ -3158,7 +3163,12 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
             c_lbl = f"🎟️ Coupons ({c_cnt})" if c_cnt > 1 else "🎟️ View Coupon"
         rows.append([styled_btn(c_lbl, callback_data=f"bill:{p.id}", style="primary")])
     if hist_url:
-        rows.append([styled_btn("📈 Price History & Chart", web_app_url=hist_url, style="primary")])
+        rows.append([
+            styled_btn("📈 Price History", web_app_url=hist_url, style="primary"),
+            styled_btn("📊 Insights", callback_data=f"p_stats:{p.id}:0", style="primary"),
+        ])
+    else:
+        rows.append([styled_btn("📊 Track Insights", callback_data=f"p_stats:{p.id}:0", style="primary")])
     rows.append([
         al_btn,
         styled_btn("🔄 Refresh", callback_data=f"refresh:{p.id}", style="primary"),
@@ -4171,6 +4181,7 @@ def _render_single_alert_manager_bundle(a: Alert) -> Tuple[str, str, InlineKeybo
     )
     kb = InlineKeyboardMarkup(
         [
+            [styled_btn("📊 Track Analytics", callback_data=f"p_stats:{a.product_id}:{a.id}", style="success")],
             [styled_btn("💰 Edit Price", callback_data=f"al_mg_p:{a.id}", style="primary"),
              styled_btn("📏 Edit Size", callback_data=f"al_mg_s:{a.id}", style="primary")],
             [styled_btn("⏱️ Edit Interval", callback_data=f"al_mg_t:{a.id}", style="primary")]
@@ -4183,6 +4194,203 @@ def _render_single_alert_manager_bundle(a: Alert) -> Tuple[str, str, InlineKeybo
     )
     return rich, fb, kb
 
+
+
+def _fmt_dur_hm(seconds: float) -> str:
+    s = max(0, int(round(seconds)))
+    if s < 60:
+        return f"{s}s" if s > 0 else "<1m"
+    mins = s // 60
+    hrs, rem_m = divmod(mins, 60)
+    days, rem_h = divmod(hrs, 24)
+    parts = []
+    if days > 0:
+        parts.append(f"{days}d")
+    if rem_h > 0:
+        parts.append(f"{rem_h}h")
+    if rem_m > 0 and days == 0:
+        parts.append(f"{rem_m}m")
+    return " ".join(parts) or "<1m"
+
+
+def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0) -> Tuple[str, str, InlineKeyboardMarkup]:
+    """Deep per-product tracking analytics: duration, checks, credits, price drops/durations, size & colour changes."""
+    p = db.query(Product).filter(Product.id == product_id).first()
+    if not p:
+        kb_nf = InlineKeyboardMarkup([[styled_btn("🏠 Home", callback_data="menu:home", style="primary")]])
+        return "<p><b>⚠️ Product not found.</b></p>", "<b>⚠️ Product not found.</b>", kb_nf
+
+    now = datetime.now(timezone.utc)
+    pm = get_platform_meta(getattr(p, "platform", "") or "ajio")
+
+    def _aware(dt):
+        if dt is None:
+            return now
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+    snaps = (
+        db.query(PriceSnapshot)
+        .filter(PriceSnapshot.product_id == p.id)
+        .order_by(PriceSnapshot.recorded_at.asc())
+        .all()
+    )
+
+    started_dt = _aware(snaps[0].recorded_at) if snaps else _aware(p.created_at)
+    tracked_sec = max(0.0, (now - started_dt).total_seconds())
+    started_ist = started_dt.astimezone(IST).strftime("%d %b, %I:%M %p IST")
+
+    # Credits & checks from ActivityLog matching this product's URL or title
+    title_key = (p.title or "")[:36].strip()
+    url_key = (p.url or "").split("?")[0].strip()
+    log_q = db.query(ActivityLog).filter(
+        ActivityLog.event_type.in_(("TRACK", "AUTO_CHECK", "REFRESH", "COLOR_SWITCH", "EXP_TRACK"))
+    )
+    matched_logs = []
+    for lg in log_q.order_by(ActivityLog.id.desc()).limit(1500).all():
+        lu = (lg.site_url or "").split("?")[0].strip()
+        lt = (lg.product_title or "").strip()
+        if (url_key and lu and (url_key == lu or (p.sku and p.sku.split("_")[-1] in lu))) or (
+            title_key and len(title_key) >= 10 and title_key.lower() in lt.lower()
+        ):
+            matched_logs.append(lg)
+
+    total_checks = max(len(snaps), len(matched_logs))
+    total_credits = sum(int(lg.credits_used or 0) for lg in matched_logs)
+    avg_cr = (total_credits / total_checks) if total_checks > 0 else 0.0
+
+    # Price movement & duration analysis
+    valid_snaps = [(s, int(s.selling_price or 0), _aware(s.recorded_at)) for s in snaps if int(s.selling_price or 0) > 0]
+    cur_p = int(p.current_price or 0)
+    if valid_snaps:
+        first_p = valid_snaps[0][1]
+        min_p = min(x[1] for x in valid_snaps)
+        max_p = max(x[1] for x in valid_snaps)
+        avg_p = int(round(sum(x[1] for x in valid_snaps) / len(valid_snaps)))
+    else:
+        first_p = cur_p
+        min_p = int(p.all_time_low or cur_p)
+        max_p = int(p.all_time_high or cur_p)
+        avg_p = int(p.avg_price or cur_p)
+
+    drops_cnt = 0
+    hikes_cnt = 0
+    low_dur_sec = 0.0
+    last_low_dt = None
+    last_change_dt = started_dt
+    last_change_txt = "No price change yet"
+
+    for i, (_s, sp, ts) in enumerate(valid_snaps):
+        next_ts = valid_snaps[i + 1][2] if i + 1 < len(valid_snaps) else now
+        seg_sec = max(0.0, (next_ts - ts).total_seconds())
+        if sp == min_p:
+            low_dur_sec += seg_sec
+            last_low_dt = ts
+        if i > 0:
+            prev_sp = valid_snaps[i - 1][1]
+            if sp < prev_sp:
+                drops_cnt += 1
+                last_change_dt = ts
+                last_change_txt = f"Dropped ₹{prev_sp:,} → ₹{sp:,} (-₹{prev_sp - sp:,})"
+            elif sp > prev_sp:
+                hikes_cnt += 1
+                last_change_dt = ts
+                last_change_txt = f"Hiked ₹{prev_sp:,} → ₹{sp:,} (+₹{sp - prev_sp:,})"
+
+    hold_sec = max(0.0, (now - last_change_dt).total_seconds())
+    diff_p = cur_p - first_p
+    if first_p > 0 and diff_p != 0:
+        diff_pct = (abs(diff_p) * 100.0) / first_p
+        sign = "-" if diff_p < 0 else "+"
+        diff_str = f"₹{first_p:,} → ₹{cur_p:,} ({sign}₹{abs(diff_p):,} · {sign}{diff_pct:.1f}%)"
+    else:
+        diff_str = f"₹{cur_p:,} (Stable)"
+
+    low_active = (cur_p > 0 and cur_p == min_p)
+    if last_low_dt is not None:
+        low_stay_str = f"₹{min_p:,} stayed {_fmt_dur_hm(low_dur_sec)}" + (" (Active Now)" if low_active else f" · last {last_low_dt.astimezone(IST).strftime('%d %b %I:%M %p')}")
+    else:
+        low_stay_str = f"₹{min_p:,} ({_fmt_dur_hm(tracked_sec)})"
+
+    # Size restock / OOS transitions across snapshots
+    restock_map: Dict[str, int] = {}
+    oos_map: Dict[str, int] = {}
+    prev_sz_set = None
+    for s in snaps:
+        try:
+            cur_sz_set = {str(x).strip() for x in json.loads(s.in_stock_sizes or "[]") if str(x).strip()}
+        except Exception:
+            cur_sz_set = set()
+        if prev_sz_set is not None:
+            for sz_n in (cur_sz_set - prev_sz_set):
+                restock_map[sz_n] = restock_map.get(sz_n, 0) + 1
+            for sz_n in (prev_sz_set - cur_sz_set):
+                oos_map[sz_n] = oos_map.get(sz_n, 0) + 1
+        prev_sz_set = cur_sz_set
+
+    sz_events = []
+    if restock_map:
+        top_r = ", ".join(f"{k}({v}×)" for k, v in list(restock_map.items())[:4])
+        sz_events.append(f"Restocked: {top_r}")
+    if oos_map:
+        top_o = ", ".join(f"{k}({v}×)" for k, v in list(oos_map.items())[:4])
+        sz_events.append(f"OOS: {top_o}")
+    if not sz_events:
+        try:
+            cur_szs = [str(x.get("size") or "") for x in json.loads(p.sizes_json or "[]") if x.get("in_stock")]
+        except Exception:
+            cur_szs = []
+        sz_summary = f"Stable ({len(cur_szs)} in stock)" if cur_szs else "No size changes recorded"
+    else:
+        sz_summary = " · ".join(sz_events)
+
+    # Other colours comparison
+    try:
+        cols_arr = json.loads(getattr(p, "colors_json", "[]") or "[]")
+    except Exception:
+        cols_arr = []
+    col_summary = "Single colour"
+    if isinstance(cols_arr, list) and len(cols_arr) > 1:
+        sib_skus = [str(c.get("sku") or "") for c in cols_arr if c.get("sku") and str(c.get("sku")) != p.sku]
+        sib_prods = db.query(Product).filter(Product.sku.in_(sib_skus)).all() if sib_skus else []
+        cheaper = [sp for sp in sib_prods if int(sp.current_price or 0) > 0 and int(sp.current_price) < cur_p]
+        if cheaper:
+            best_sib = min(cheaper, key=lambda x: int(x.current_price))
+            col_summary = f"{len(cols_arr)} colours · Cheaper: {(best_sib.color or 'Other')[:18]} ₹{best_sib.current_price:,} (-₹{cur_p - best_sib.current_price:,})"
+        else:
+            in_c = sum(1 for c in cols_arr if c.get("in_stock") is not False)
+            col_summary = f"{len(cols_arr)} colours ({in_c} avail)"
+
+    pname = f"{(p.brand or pm['name']).upper()} · {(p.title or '')[:44]}"
+    fb = (
+        f"<b>📊 TRACKING ANALYTICS</b>\n"
+        f"<b>{pm['icon']} {html.escape(pname)}</b>\n\n"
+        f"<blockquote><b>"
+        f"⏱️ Started: {started_ist}\n"
+        f"⏳ Tracked For: {_fmt_dur_hm(tracked_sec)}\n"
+        f"🔍 Checks: {total_checks:,} · 💳 Credits: {total_credits:,} cr ({avg_cr:.1f}/chk)\n\n"
+        f"💰 Start → Now: {diff_str}\n"
+        f"📉 Low ₹{min_p:,} · 📈 High ₹{max_p:,} · 📊 Avg ₹{avg_p:,}\n"
+        f"↕️ Changes: {drops_cnt} Drops · {hikes_cnt} Hikes\n"
+        f"🏆 Lowest Hold: {low_stay_str}\n"
+        f"📌 Latest: {last_change_txt} ({_fmt_dur_hm(hold_sec)})\n\n"
+        f"📏 Sizes: {html.escape(sz_summary)}\n"
+        f"🎨 Colours: {html.escape(col_summary)}"
+        f"</b></blockquote>"
+    )
+    rich = f"<p><b>📊 TRACKING ANALYTICS — {html.escape(pname)}</b></p><p>{fb}</p>"
+
+    hist_url = _build_history_url(p.id)
+    back_btn = (
+        styled_btn("← Back to Alert", callback_data=f"al_mg:{alert_id}", style="primary")
+        if alert_id > 0
+        else styled_btn("← Back to Product", callback_data=f"open:{p.id}", style="primary")
+    )
+    kb_rows = [
+        [styled_btn("🔄 Refresh Stats", callback_data=f"p_stats:{p.id}:{alert_id}", style="success")]
+        + ([styled_btn("📈 Price Chart", web_app_url=hist_url, style="primary")] if hist_url else []),
+        [back_btn, styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
+    ]
+    return rich, fb, InlineKeyboardMarkup(kb_rows)
 
 def _render_single_alert_manager(a: Alert) -> Tuple[str, InlineKeyboardMarkup]:
     _, fb, kb = _render_single_alert_manager_bundle(a)
@@ -6519,6 +6727,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 db.refresh(al)
                 rich_h, fb_h, kb = _render_single_alert_manager_bundle(al)
                 await _navigate_rich(context.bot, chat_id, q.message, "<p><b>✅ Alert Saved!</b></p>" + rich_h, "<b>✅ Alert Saved!</b>\n\n" + fb_h, kb)
+
+        # --- PRODUCT TRACKING ANALYTICS / INSIGHTS ---
+        elif action == "p_stats":
+            pid = int(parts[1])
+            aid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+            rich_h, fb_h, kb = _render_product_analytics_bundle(db, pid, alert_id=aid)
+            await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
 
         # --- MANAGE EXISTING ALERTS ---
         elif action == "al_mg":
