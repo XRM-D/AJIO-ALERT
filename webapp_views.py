@@ -7,6 +7,7 @@ Serves:
 from __future__ import annotations
 
 import gzip
+import hashlib
 import html
 import json
 import logging
@@ -105,23 +106,92 @@ def _short_err(exc: Exception) -> str:
     return name[:10]
 
 
+_HTTPX_POOL = None
+_HTTPX_POOL_LOCK = threading.Lock()
+
+
+def _get_httpx_pool():
+    global _HTTPX_POOL
+    if _httpx is None:
+        return None
+    if _HTTPX_POOL is None:
+        with _HTTPX_POOL_LOCK:
+            if _HTTPX_POOL is None:
+                _HTTPX_POOL = _httpx.Client(
+                    follow_redirects=True,
+                    limits=_httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=60.0),
+                )
+    return _HTTPX_POOL
+
+
+def _db_hist_cache_key(clean_u: str) -> str:
+    return "bh_hist:" + hashlib.sha1(clean_u.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+def _db_get_hist_cache(db, clean_u: str) -> Optional[Dict[str, object]]:
+    if db is None or not clean_u:
+        return None
+    try:
+        from database import BotSetting
+        row = db.query(BotSetting).filter(BotSetting.key == _db_hist_cache_key(clean_u)).first()
+        if not row or not row.value:
+            return None
+        obj = json.loads(row.value)
+        ts = float(obj.get("_ts") or 0)
+        if (time.time() - ts) < _HIST_TTL_OK and (obj.get("points") or obj.get("atl")):
+            obj.pop("_ts", None)
+            return obj
+    except Exception:
+        pass
+    return None
+
+
+def _db_set_hist_cache(db, clean_u: str, res: Dict[str, object]) -> None:
+    if db is None or not clean_u:
+        return
+    try:
+        from database import BotSetting
+        payload = {
+            "_ts": int(time.time()),
+            "points": list(res.get("points") or [])[-240:],
+            "atl": int(res.get("atl") or 0),
+            "ath": int(res.get("ath") or 0),
+            "avg": int(res.get("avg") or 0),
+            "compare": list(res.get("compare") or [])[:4],
+            "diag": str(res.get("diag") or "db-cache"),
+        }
+        k = _db_hist_cache_key(clean_u)
+        val = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        row = db.query(BotSetting).filter(BotSetting.key == k).first()
+        if row:
+            row.value = val
+        else:
+            db.add(BotSetting(key=k, value=val))
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
 def _httpx_get_text(
     url: str,
     params: Optional[Dict[str, str]] = None,
     headers: Optional[Dict[str, str]] = None,
-    timeout: float = 15.0,
+    timeout: float = 12.0,
     max_bytes: int = 6_000_000,
 ) -> Tuple[int, str, str, Dict[str, str]]:
-    """Fast HTTP GET via httpx (pooling + gzip + clean connect/read timeouts), with urllib fallback."""
+    """Ultra-fast HTTP GET via persistent keep-alive httpx pool + gzip + clean timeouts, with urllib fallback."""
     hdrs = dict(headers or _BH_DESKTOP_HEADERS)
     hdrs.setdefault("Accept-Encoding", "gzip, deflate")
-    if _httpx is not None:
-        t_cfg = _httpx.Timeout(timeout, connect=min(5.0, timeout))
-        with _httpx.Client(follow_redirects=True, timeout=t_cfg, headers=hdrs) as cli:
-            r = cli.get(url, params=params)
-            body = (r.text or "")[:max_bytes]
-            r_hdrs = {k.lower(): v for k, v in r.headers.items()}
-            return int(r.status_code or 0), str(r.url or url), body, r_hdrs
+    cli = _get_httpx_pool()
+    if cli is not None:
+        t_cfg = _httpx.Timeout(timeout, connect=min(3.5, timeout))
+        r = cli.get(url, params=params, headers=hdrs, timeout=t_cfg)
+        body = (r.text or "")[:max_bytes]
+        r_hdrs = {k.lower(): v for k, v in r.headers.items()}
+        return int(r.status_code or 0), str(r.url or url), body, r_hdrs
 
     # Stdlib urllib fallback
     full_url = url
@@ -747,18 +817,30 @@ _BH_BEST_TIER: Tuple[str, float] = ("", 0.0)
 
 
 def prewarm_history_async(product_url: str) -> None:
-    """Starts a daemon background thread to warm _HIST_CACHE using 0-credit direct tier ONLY if direct is not blocked."""
+    """Starts a daemon background thread right after a user pastes a link so Price History opens in ~0.1s."""
     clean_u = _clean_product_url_for_history(product_url)
-    if not clean_u or time.time() < _BH_DIRECT_BLOCKED_UNTIL:
+    if not clean_u:
         return
     cached = _HIST_CACHE.get(clean_u)
     if cached and (time.time() - cached[0]) < cached[1] and (cached[2].get("points") or cached[2].get("atl")):
         return
+    with _HIST_INFLIGHT_LOCK:
+        if clean_u in _HIST_INFLIGHT:
+            return
     def _runner():
+        db_bg = None
         try:
-            _fetch_buyhatke_history(product_url, db=None, allow_paid=False)
+            from database import SessionLocal
+            db_bg = SessionLocal()
+            _fetch_buyhatke_history(product_url, db=db_bg, allow_paid=True)
         except Exception:
             pass
+        finally:
+            if db_bg is not None:
+                try:
+                    db_bg.close()
+                except Exception:
+                    pass
     threading.Thread(target=_runner, daemon=True, name="hist-prewarm").start()
 
 
@@ -783,6 +865,12 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
     if cached and (now_t - cached[0]) < cached[1]:
         if cached[2].get("points") or cached[2].get("atl") or not allow_paid:
             return cached[2]
+
+    # Check 24h persistent Postgres/SQLite cache (0.05s, 0 credits, survives Render restarts!)
+    db_cached = _db_get_hist_cache(db, clean_u)
+    if db_cached:
+        _HIST_CACHE[clean_u] = (now_t, _HIST_TTL_OK, db_cached)
+        return db_cached
 
     # Only paid/full requests participate in _HIST_INFLIGHT so 0-credit prewarm NEVER blocks the user!
     wait_ev = None
@@ -860,7 +948,7 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
         # --- T1: Direct httpx GET (0 credits, 6s; auto-skipped for 30m if blocked) ---
         if time.time() >= _BH_DIRECT_BLOCKED_UNTIL:
             try:
-                st, fu, body, _ = _httpx_get_text(entry_url, headers=_BH_DESKTOP_HEADERS, timeout=6.0, max_bytes=6_000_000)
+                st, fu, body, _ = _httpx_get_text(entry_url, headers=_BH_DESKTOP_HEADERS, timeout=2.5, max_bytes=6_000_000)
                 t1_tag = str(st)
                 if st == 200 and body:
                     _ingest_html(body, fu)
@@ -883,9 +971,9 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
         api_keys = _get_active_scraperapi_keys(db) if (allow_paid and len(pts_map) < 2 and db is not None) else []
         if len(pts_map) < 2 and api_keys:
             tiers: List[Tuple[str, Dict[str, str], float]] = [
-                ("sapi_ssr", {"follow_redirect": "true", "device_type": "desktop"}, 14.0),
-                ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "desktop"}, 16.0),
-                ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 22.0),
+                ("sapi_ssr", {"follow_redirect": "true", "device_type": "desktop"}, 10.0),
+                ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "desktop"}, 12.0),
+                ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 18.0),
             ]
             # Adaptive fast-lane: try the last working tier first (30m TTL)
             if _BH_BEST_TIER[0] and time.time() < _BH_BEST_TIER[1]:
@@ -965,6 +1053,7 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
         has_useful = bool(res.get("points") or res.get("compare") or res.get("atl"))
         if has_useful:
             _HIST_CACHE[clean_u] = (time.time(), _HIST_TTL_OK, res)
+            _db_set_hist_cache(db, clean_u, res)
         elif allow_paid and db is not None:
             _HIST_CACHE[clean_u] = (time.time(), 5.0, res)
         return res
@@ -1251,6 +1340,11 @@ def render_history_page(
         })
 
     _cached_bh = _get_cached_buyhatke_history(prod.url)
+    if _cached_bh is None:
+        _c_u = _clean_product_url_for_history(prod.url)
+        _cached_bh = _db_get_hist_cache(db, _c_u)
+        if _cached_bh:
+            _HIST_CACHE[_c_u] = (time.time(), _HIST_TTL_OK, _cached_bh)
     need_async_hist = _cached_bh is None
     bh_data = _cached_bh if _cached_bh is not None else {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
     bh_pts = list(bh_data.get("points") or [])
@@ -1408,28 +1502,88 @@ def render_history_page(
 .hero-row {{ display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-top: 12px; }}
 .hero-price {{ font-size: 30px; font-weight: 800; letter-spacing: -0.02em; color: #ffffff; }}
 .mrp {{ font-size: 15px; color: var(--muted); text-decoration: line-through; }}
-.kpi-grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-bottom: 12px; }}
-.kpi {{ background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 12px 13px; }}
-.kpi-lbl {{ font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; }}
-.kpi-val {{ font-size: 20px; font-weight: 800; margin-top: 4px; }}
-.kpi-sub {{ font-size: 11.5px; color: #64748b; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
-.sec-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }}
-.sec-t {{ font-size: 13.5px; font-weight: 700; color: #e2e8f0; margin-bottom: 8px; }}
-.ranges {{ display: flex; gap: 5px; }}
-.r-btn {{ background: var(--card2); color: var(--muted); border: 1px solid var(--border); border-radius: 9px; padding: 5px 10px; font-size: 11.5px; font-weight: 700; cursor: pointer; min-height: 31px; transition: all 0.15s ease; }}
-.r-btn.act {{ background: rgba(56,189,248,0.16); color: #7dd3fc; border-color: rgba(56,189,248,0.48); }}
-.tip {{ background: #0f172a; border: 1px solid #263348; border-radius: 10px; padding: 8px 10px; font-size: 11.5px; margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; gap: 6px; white-space: nowrap; overflow-x: auto; scrollbar-width: none; min-height: 36px; }}
+body {{
+  background: radial-gradient(circle at 18% -10%, rgba(56,189,248,0.13), transparent 45%),
+              radial-gradient(circle at 88% 12%, rgba(34,197,94,0.09), transparent 40%),
+              #070b14;
+}}
+.card {{
+  background: linear-gradient(165deg, #151e31 0%, #0d1424 100%);
+  border: 1px solid rgba(148,163,184,0.16);
+  border-radius: 18px;
+  box-shadow: 0 12px 28px rgba(0,0,0,0.48), 0 2px 0 rgba(255,255,255,0.03), inset 0 1px 0 rgba(255,255,255,0.09);
+}}
+.thumb {{ box-shadow: 0 6px 16px rgba(0,0,0,0.45), 0 0 0 1px rgba(255,255,255,0.12); }}
+.kpi-grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 11px; margin-bottom: 13px; }}
+.kpi {{
+  position: relative; overflow: hidden;
+  background: linear-gradient(165deg, #162035 0%, #0d1423 100%);
+  border: 1px solid rgba(148,163,184,0.17);
+  border-radius: 16px; padding: 13px 14px;
+  box-shadow: 0 10px 22px rgba(0,0,0,0.44), inset 0 1px 0 rgba(255,255,255,0.10), inset 0 -2px 0 rgba(0,0,0,0.35);
+  transition: transform 0.15s ease;
+}}
+.kpi::before {{
+  content: ""; position: absolute; left: 12px; right: 12px; top: 0; height: 2px; border-radius: 99px;
+  background: linear-gradient(90deg, transparent, var(--kpi-glow, rgba(56,189,248,0.55)), transparent);
+}}
+.kpi:nth-child(1) {{ --kpi-glow: rgba(34,197,94,0.75); }}
+.kpi:nth-child(2) {{ --kpi-glow: rgba(245,158,11,0.75); }}
+.kpi:nth-child(3) {{ --kpi-glow: rgba(56,189,248,0.75); }}
+.kpi:nth-child(4) {{ --kpi-glow: rgba(167,139,250,0.70); }}
+.kpi:active {{ transform: translateY(1px) scale(0.99); }}
+.kpi-lbl {{ font-size: 10.5px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 700; }}
+.kpi-val {{ font-size: 21px; font-weight: 800; margin-top: 4px; text-shadow: 0 2px 10px rgba(0,0,0,0.4); }}
+.kpi-sub {{ font-size: 11px; color: #64748b; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+.sec-head {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 10px; flex-wrap: nowrap; }}
+.sec-t {{ font-size: 13px; font-weight: 800; color: #f1f5f9; margin-bottom: 8px; letter-spacing: -0.01em; }}
+.ranges {{ display: flex; gap: 4px; flex-shrink: 0; }}
+.r-btn {{
+  background: linear-gradient(180deg, #1c2840 0%, #111a2d 100%);
+  color: #94a3b8; border: 1px solid rgba(148,163,184,0.18);
+  border-radius: 9px; padding: 5px 8px; font-size: 11px; font-weight: 800;
+  cursor: pointer; min-height: 30px;
+  box-shadow: 0 3px 0 #070b14, inset 0 1px 0 rgba(255,255,255,0.08);
+  transition: all 0.12s ease;
+}}
+.r-btn:active {{ transform: translateY(2px); box-shadow: 0 1px 0 #070b14; }}
+.r-btn.act {{
+  background: linear-gradient(180deg, rgba(56,189,248,0.30) 0%, rgba(14,165,233,0.16) 100%);
+  color: #bae6fd; border-color: rgba(56,189,248,0.62);
+  box-shadow: 0 3px 0 #082f49, 0 0 14px rgba(56,189,248,0.25), inset 0 1px 0 rgba(255,255,255,0.22);
+}}
+.tip {{
+  background: linear-gradient(180deg, #0c1322 0%, #090e1a 100%);
+  border: 1px solid rgba(56,189,248,0.22); border-radius: 12px; padding: 8px 11px;
+  font-size: 11.5px; margin-bottom: 9px; display: flex; align-items: center;
+  justify-content: space-between; gap: 6px; white-space: nowrap; overflow-x: auto;
+  scrollbar-width: none; min-height: 36px;
+  box-shadow: inset 0 2px 6px rgba(0,0,0,0.45);
+}}
 .tip::-webkit-scrollbar {{ display: none; }}
 .zoom-bar {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; }}
-.zoom-grp {{ display: flex; align-items: center; gap: 4px; }}
+.zoom-grp {{ display: flex; align-items: center; gap: 5px; }}
 .z-btn {{
-  background: var(--card2); color: #e2e8f0; border: 1px solid var(--border);
-  border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 700;
+  background: linear-gradient(180deg, #1d2942 0%, #121b2e 100%);
+  color: #e2e8f0; border: 1px solid rgba(148,163,184,0.2);
+  border-radius: 9px; padding: 4px 10px; font-size: 12px; font-weight: 800;
   cursor: pointer; min-height: 30px; min-width: 32px;
   display: inline-flex; align-items: center; justify-content: center;
-  transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+  box-shadow: 0 3px 0 #070b14, inset 0 1px 0 rgba(255,255,255,0.1);
+  transition: all 0.1s ease;
 }}
-.z-btn:active {{ transform: scale(0.95); background: #1e293b; }}
+.z-btn:active {{ transform: translateY(2px); box-shadow: 0 1px 0 #070b14; background: #1e293b; }}
+.btn-buy {{
+  background: linear-gradient(180deg, #22c55e 0%, #16a34a 100%) !important;
+  color: #052e16 !important; font-weight: 800 !important;
+  border: 1px solid rgba(134,239,172,0.45) !important;
+  box-shadow: 0 4px 0 #14532d, 0 10px 24px rgba(34,197,94,0.34), inset 0 1px 0 rgba(255,255,255,0.35) !important;
+  transition: transform 0.1s ease, box-shadow 0.1s ease !important;
+}}
+.btn-buy:active {{
+  transform: translateY(3px) !important;
+  box-shadow: 0 1px 0 #14532d, 0 4px 10px rgba(34,197,94,0.25) !important;
+}}
 .z-btn.act {{ background: rgba(56,189,248,0.16); color: #7dd3fc; border-color: rgba(56,189,248,0.48); }}
 .z-lvl {{ font-size: 11.5px; font-weight: 700; color: #7dd3fc; min-width: 38px; text-align: center; }}
 .chart-box {{ position: relative; width: 100%; touch-action: pan-y; user-select: none; -webkit-user-select: none; overflow: hidden; border-radius: 8px; }}
@@ -1504,6 +1658,7 @@ def render_history_page(
     <div class="sec-head">
       <div class="sec-t" style="margin:0;white-space:nowrap">📉 Price History</div>
       <div class="ranges" id="ranges">
+        <button class="r-btn" data-d="1">1D</button>
         <button class="r-btn" data-d="7">7D</button>
         <button class="r-btn" data-d="30">30D</button>
         <button class="r-btn" data-d="90">90D</button>
@@ -1668,7 +1823,9 @@ function setRangeDays(days) {{
     }}
     if (prevPt) {{
       const dCut = new Date(cut);
-      const lblCut = dCut.toLocaleDateString("en-IN", {{day: "2-digit", month: "short"}});
+      const lblCut = days === 1
+        ? dCut.toLocaleTimeString("en-IN", {{hour: "2-digit", minute: "2-digit", hour12: true}})
+        : dCut.toLocaleDateString("en-IN", {{day: "2-digit", month: "short"}});
       pts = [{{...prevPt, t: cut, lbl: lblCut}}, ...inside];
     }} else if (inside.length >= 1) {{
       pts = inside;
@@ -1843,6 +2000,9 @@ function drawChart() {{
 
   const fmtD = ms => {{
     const d = new Date(ms);
+    if (curDays === 1 || span <= 129600000) {{
+      return d.toLocaleTimeString("en-IN", {{hour: "2-digit", minute: "2-digit", hour12: true}});
+    }}
     return d.toLocaleDateString("en-IN", {{day: "2-digit", month: "short"}});
   }};
   const firstLbl = span > 0 ? fmtD(winT0) : visPts[0].lbl.split(",")[0];
