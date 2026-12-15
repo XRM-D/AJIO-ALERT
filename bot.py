@@ -4899,12 +4899,11 @@ def _fmt_dur_hm(seconds: float) -> str:
     return " ".join(parts) or "<1m"
 
 
-def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, scope: str = "auto") -> Tuple[str, str, InlineKeyboardMarkup]:
-    """Super-readable per-product/per-alert tracking analytics inside a single Telegram blockquote."""
+def _collect_product_analytics_data(db, product_id: int, alert_id: int = 0, scope: str = "auto") -> Optional[Dict[str, Any]]:
+    """Shared analytics engine used by both Summary Analytics and Detail Analytics."""
     p = db.query(Product).filter(Product.id == product_id).first()
     if not p:
-        kb_nf = InlineKeyboardMarkup([[styled_btn("🏠 Home", callback_data="menu:home", style="primary")]])
-        return "", "<b>⚠️ Product not found.</b>", kb_nf
+        return None
 
     now = datetime.now(timezone.utc)
     pm = get_platform_meta(getattr(p, "platform", "") or "ajio")
@@ -5001,7 +5000,7 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
     )
     tail_end_dt = now if (has_active_alert or (now - last_snap_dt).total_seconds() <= 1800) else last_snap_dt
 
-    # Credits & checks from ActivityLog matching this product (filtered by since_dt in Alert scope!)
+    # Credits & checks from ActivityLog matching this product (filtered by cutoff_dt)
     title_key = (p.title or "")[:36].strip()
     url_key = (p.url or "").split("?")[0].strip()
     log_q = db.query(ActivityLog).filter(
@@ -5029,7 +5028,7 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
         except Exception:
             return False
 
-    # --- PRICE MOVEMENT (Strictly IN-STOCK only — ignores fake OOS MRP spikes on Ajio/Myntra/Flipkart/Amazon!) ---
+    # --- PRICE MOVEMENT (Strictly IN-STOCK only — ignores fake OOS MRP spikes!) ---
     in_stock_snaps = [s for s in snaps if int(s.selling_price or 0) > 0 and _has_stock_snap(s)]
     oos_snap_cnt = sum(1 for s in snaps if not _has_stock_snap(s))
     valid_snaps = [(s, int(s.selling_price or 0), _aware(s.recorded_at)) for s in in_stock_snaps]
@@ -5083,11 +5082,16 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
             cpn_runs[-1][5] = ts
             cpn_runs.append([c_code, c_sav, sp_v, fp_v, ts, tail_end_dt])
 
-    # --- PER-SIZE STOCK & STAY ---
+    # --- PER-SIZE STOCK, INTERVALS & CHRONOLOGICAL RESTOCK/REMOVED EVENTS ---
     sz_total_sec: Dict[str, float] = {}
     sz_restocks: Dict[str, int] = {}
+    sz_removals: Dict[str, int] = {}
     sz_last_in_dt: Dict[str, datetime] = {}
     sz_live: Dict[str, bool] = {}
+    sz_intervals: Dict[str, List[Dict[str, Any]]] = {}  # sz -> list of {start, end, dur, is_live, is_initial}
+    open_sz_win: Dict[str, Dict[str, Any]] = {}
+    open_sz_in_event: Dict[str, Dict[str, Any]] = {}
+    size_events: List[Dict[str, Any]] = []  # chronological IN (restock) & OUT (removed) events
     prev_sz_set = None
 
     for idx_s, s in enumerate(snaps):
@@ -5098,17 +5102,70 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
             cur_sz_set = {str(x).strip() for x in json.loads(s.in_stock_sizes or "[]") if str(x).strip()}
         except Exception:
             cur_sz_set = set()
-        for sz_n in cur_sz_set:
+
+        for sz_n in sorted(cur_sz_set):
             sz_total_sec[sz_n] = sz_total_sec.get(sz_n, 0.0) + seg_sec
             if prev_sz_set is None:
                 sz_last_in_dt.setdefault(sz_n, ts)
+                win = {"start": ts, "end": tail_end_dt, "dur": 0.0, "is_live": True, "is_initial": True}
+                sz_intervals.setdefault(sz_n, []).append(win)
+                open_sz_win[sz_n] = win
             elif sz_n not in prev_sz_set:
                 sz_restocks[sz_n] = sz_restocks.get(sz_n, 0) + 1
                 sz_last_in_dt[sz_n] = ts
+                win = {"start": ts, "end": tail_end_dt, "dur": 0.0, "is_live": True, "is_initial": False}
+                sz_intervals.setdefault(sz_n, []).append(win)
+                open_sz_win[sz_n] = win
+                ev_in = {
+                    "type": "IN",
+                    "size": sz_n,
+                    "time": ts,
+                    "end": tail_end_dt,
+                    "dur": 0.0,
+                    "is_live": True,
+                }
+                size_events.append(ev_in)
+                open_sz_in_event[sz_n] = ev_in
+
+        if prev_sz_set is not None:
+            for sz_out in sorted(prev_sz_set - cur_sz_set):
+                sz_removals[sz_out] = sz_removals.get(sz_out, 0) + 1
+                win = open_sz_win.pop(sz_out, None)
+                stayed_sec = 0.0
+                was_initial = False
+                if win is not None:
+                    win["end"] = ts
+                    win["is_live"] = False
+                    stayed_sec = max(0.0, (ts - win["start"]).total_seconds())
+                    win["dur"] = stayed_sec
+                    was_initial = bool(win.get("is_initial"))
+                ev_in = open_sz_in_event.pop(sz_out, None)
+                if ev_in is not None:
+                    ev_in["end"] = ts
+                    ev_in["is_live"] = False
+                    ev_in["dur"] = max(0.0, (ts - ev_in["time"]).total_seconds())
+                size_events.append({
+                    "type": "OUT",
+                    "size": sz_out,
+                    "time": ts,
+                    "stayed_sec": stayed_sec,
+                    "was_initial": was_initial,
+                })
+
         if idx_s == len(snaps) - 1:
             for sz_n in set(sz_total_sec.keys()) | cur_sz_set:
                 sz_live[sz_n] = (sz_n in cur_sz_set)
         prev_sz_set = cur_sz_set
+
+    # Finalize any still-open in-stock windows & IN events
+    for sz_n, win in open_sz_win.items():
+        win["end"] = tail_end_dt
+        win["is_live"] = True
+        win["dur"] = max(0.0, (tail_end_dt - win["start"]).total_seconds())
+    for sz_n, ev_in in open_sz_in_event.items():
+        ev_in["end"] = tail_end_dt
+        ev_in["is_live"] = True
+        ev_in["dur"] = max(0.0, (tail_end_dt - ev_in["time"]).total_seconds())
 
     cur_live_sizes = []
     cur_oos_sizes = []
@@ -5124,50 +5181,123 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
     except Exception:
         pass
 
-    # --- CLEAN MULTI-CARD ANALYTICS UI (4 SEPARATE SCANNABLE CARDS) ---
+    target_sizes_set = set()
+    if al_obj and al_obj.target_size and str(al_obj.target_size).strip().upper() not in ("", "ALL", "ANY"):
+        for tok in str(al_obj.target_size).split(","):
+            t = tok.strip().upper()
+            if t:
+                target_sizes_set.add(t)
+
+    raw_title = _clean_display_title(p.brand, p.title, max_len=46)
+    pname = f"{(p.brand or pm['name']).upper()} · {raw_title}" if (p.brand and p.brand.lower() not in raw_title.lower()) else raw_title
+    scope_badge = f"🔔 Alert #{alert_id}" if use_alert_scope else "📅 All-Time"
+    cur_scope_arg = "alert" if use_alert_scope else "all"
+    refreshed_ist = now_ist.strftime("%I:%M:%S %p IST").lstrip("0")
+
+    return {
+        "p": p,
+        "pm": pm,
+        "al_obj": al_obj,
+        "alert_id": alert_id,
+        "use_alert_scope": use_alert_scope,
+        "cur_scope_arg": cur_scope_arg,
+        "scope_badge": scope_badge,
+        "pname": pname,
+        "refreshed_ist": refreshed_ist,
+        "now": now,
+        "now_ist": now_ist,
+        "tail_end_dt": tail_end_dt,
+        "is_cleared_baseline": is_cleared_baseline,
+        "snaps": snaps,
+        "in_stock_snaps": in_stock_snaps,
+        "valid_snaps": valid_snaps,
+        "oos_snap_cnt": oos_snap_cnt,
+        "started_str": started_str,
+        "last_chk_str": last_chk_str,
+        "tracked_sec": tracked_sec,
+        "total_checks": total_checks,
+        "total_credits": total_credits,
+        "cur_p": cur_p,
+        "min_p": min_p,
+        "max_p": max_p,
+        "last_instock_p": last_instock_p,
+        "price_runs": price_runs,
+        "drops_cnt": drops_cnt,
+        "hikes_cnt": hikes_cnt,
+        "flicks": flicks,
+        "cpn_runs": cpn_runs,
+        "sz_total_sec": sz_total_sec,
+        "sz_restocks": sz_restocks,
+        "sz_removals": sz_removals,
+        "sz_live": sz_live,
+        "sz_intervals": sz_intervals,
+        "size_events": size_events,
+        "cur_live_sizes": cur_live_sizes,
+        "cur_oos_sizes": cur_oos_sizes,
+        "target_sizes_set": target_sizes_set,
+        "_ist_hm": _ist_hm,
+        "_ist_date_hm": _ist_date_hm,
+        "_exact_dur": _exact_dur,
+    }
+
+
+def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, scope: str = "auto") -> Tuple[str, str, InlineKeyboardMarkup]:
+    """Super-readable per-product/per-alert tracking analytics inside clean Telegram blockquotes."""
+    d = _collect_product_analytics_data(db, product_id, alert_id=alert_id, scope=scope)
+    if not d:
+        kb_nf = InlineKeyboardMarkup([[styled_btn("🏠 Home", callback_data="menu:home", style="primary")]])
+        return "", "<b>⚠️ Product not found.</b>", kb_nf
+
+    p = d["p"]
+    pm = d["pm"]
+    al_obj = d["al_obj"]
+    use_alert_scope = d["use_alert_scope"]
+    cur_scope_arg = d["cur_scope_arg"]
+    _ist_hm = d["_ist_hm"]
+    _exact_dur = d["_exact_dur"]
+
     def _card(title_html: str, lines: List[str]) -> str:
         return f"<blockquote><b>{title_html}</b>\n" + "\n".join(lines) + "</blockquote>"
 
-    refreshed_ist = now_ist.strftime("%I:%M:%S %p IST").lstrip("0")
-
     # Card 1: Overview
     s1 = [
-        f"Started: <b>{html.escape(started_str)}</b>",
-        f"Tracked: <b>{_exact_dur(tracked_sec)}</b>  ·  Last: <b>{html.escape(last_chk_str)}</b>",
-        f"Checks: <b>{total_checks:,}</b>  ·  Credits: <b>{total_credits:,} cr</b>",
+        f"Started: <b>{html.escape(d['started_str'])}</b>",
+        f"Tracked: <b>{_exact_dur(d['tracked_sec'])}</b>  ·  Last: <b>{html.escape(d['last_chk_str'])}</b>",
+        f"Checks: <b>{d['total_checks']:,}</b>  ·  Credits: <b>{d['total_credits']:,} cr</b>",
     ]
 
     # Card 2: Price History (In-Stock Verified)
-    if cur_live_sizes:
-        live_lbl = f"<b>₹{cur_p:,}</b>"
-    elif valid_snaps:
-        live_lbl = f"<b>⛔ OOS</b> (Last In-Stock ₹{last_instock_p:,})"
+    if d["cur_live_sizes"]:
+        live_lbl = f"<b>₹{d['cur_p']:,}</b>"
+    elif d["valid_snaps"]:
+        live_lbl = f"<b>⛔ OOS</b> (Last In-Stock ₹{d['last_instock_p']:,})"
     else:
         live_lbl = "<b>⛔ Out of Stock</b>"
-    range_lbl = f"<b>₹{min_p:,} – ₹{max_p:,}</b>" if valid_snaps else "<b>No in-stock data yet</b>"
+    range_lbl = f"<b>₹{d['min_p']:,} – ₹{d['max_p']:,}</b>" if d["valid_snaps"] else "<b>No in-stock data yet</b>"
     s2 = [
         f"Live: {live_lbl}  ·  Range: {range_lbl}",
     ]
-    if flicks:
-        s2.append(f"Moves: <b>{drops_cnt} Drop{'s' if drops_cnt != 1 else ''} · {hikes_cnt} Hike{'s' if hikes_cnt != 1 else ''}</b>")
-        for new_p, diff_r, f_st, f_en, f_dur, f_live in reversed(flicks[-3:]):
+    if d["flicks"]:
+        s2.append(f"Moves: <b>{d['drops_cnt']} Drop{'s' if d['drops_cnt'] != 1 else ''} · {d['hikes_cnt']} Hike{'s' if d['hikes_cnt'] != 1 else ''}</b>")
+        for new_p, diff_r, f_st, f_en, f_dur, f_live in reversed(d["flicks"][-3:]):
             arrow = "▼" if diff_r < 0 else "▲"
             sign = "-" if diff_r < 0 else "+"
             en_s = "Now" if f_live else _ist_hm(f_en)
             s2.append(f"{arrow} <b>₹{new_p:,}</b> ({sign}₹{abs(diff_r):,}) · <code>{_ist_hm(f_st)} → {en_s} ({_exact_dur(f_dur)})</code>")
-    elif is_cleared_baseline and not snaps:
+    elif d["is_cleared_baseline"] and not d["snaps"]:
         s2.append("Status: <b>🧹 Freshly cleared — tracking from now</b>")
-    elif not valid_snaps and oos_snap_cnt > 0:
+    elif not d["valid_snaps"] and d["oos_snap_cnt"] > 0:
         s2.append("Status: <b>⛔ Product was Out of Stock (fake MRP ignored)</b>")
     else:
         s2.append("Status: <b>Stable (no in-stock price change)</b>")
-    if oos_snap_cnt > 0:
-        s2.append(f"<i>🛡️ Ignored {oos_snap_cnt} Out-of-Stock check{'s' if oos_snap_cnt != 1 else ''}</i>")
+    if d["oos_snap_cnt"] > 0:
+        s2.append(f"<i>🛡️ Ignored {d['oos_snap_cnt']} Out-of-Stock check{'s' if d['oos_snap_cnt'] != 1 else ''}</i>")
 
     # Card 3: Coupons
     s3 = []
     cur_c_code = (getattr(p, "best_coupon_code", "") or "").strip().upper()
     cur_c_sav = int(getattr(p, "best_coupon_savings", 0) or 0)
+    cpn_runs = d["cpn_runs"]
     if cpn_runs:
         last_r = cpn_runs[-1]
         cur_dur = _exact_dur(max(0.0, (last_r[5] - last_r[4]).total_seconds()))
@@ -5193,34 +5323,30 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
             s3.append("History: <b>No coupon detected yet</b>")
     elif cur_c_code and cur_c_sav > 0:
         s3.append(f"Now: 🟢 <b>{html.escape(cur_c_code)} (-₹{cur_c_sav:,})</b>")
-        if is_cleared_baseline:
+        if d["is_cleared_baseline"]:
             s3.append("History: <b>Tracking fresh from now</b>")
     else:
         s3.append("Now: ⚪ <b>No coupon detected yet</b>")
 
     # Card 4: Sizes
     s4 = []
-    restocked_list = [k for k, v in sz_restocks.items() if v > 0]
+    restocked_list = [k for k, v in d["sz_restocks"].items() if v > 0]
     for rsz in restocked_list[:4]:
-        rc = sz_restocks[rsz]
-        dur_s = _exact_dur(sz_total_sec.get(rsz, 0.0))
-        st_lbl = "Live" if sz_live.get(rsz, False) else "Sold Out"
+        rc = d["sz_restocks"][rsz]
+        dur_s = _exact_dur(d["sz_total_sec"].get(rsz, 0.0))
+        st_lbl = "Live" if d["sz_live"].get(rsz, False) else "Sold Out"
         s4.append(f"★ <b>{html.escape(rsz)}</b> (Restocked {rc}×) · {st_lbl} {dur_s}")
-    if cur_live_sizes:
-        s4.append(f"🟢 Live: <b>{html.escape(', '.join(cur_live_sizes[:10]))}</b>")
+    if d["cur_live_sizes"]:
+        s4.append(f"🟢 Live: <b>{html.escape(', '.join(d['cur_live_sizes'][:10]))}</b>")
     else:
         s4.append("🔴 Live: <b>None (All OOS)</b>")
-    if cur_oos_sizes:
-        s4.append(f"⛔ OOS: <b>{html.escape(', '.join(cur_oos_sizes[:10]))}</b>")
-
-    raw_title = _clean_display_title(p.brand, p.title, max_len=46)
-    pname = f"{(p.brand or pm['name']).upper()} · {raw_title}" if (p.brand and p.brand.lower() not in raw_title.lower()) else raw_title
-    scope_badge = f"🔔 Alert #{alert_id}" if use_alert_scope else "📅 All-Time"
+    if d["cur_oos_sizes"]:
+        s4.append(f"⛔ OOS: <b>{html.escape(', '.join(d['cur_oos_sizes'][:10]))}</b>")
 
     fb = (
-        f"<b>📊 ANALYTICS · {scope_badge}</b>\n"
-        f"<b>{pm['icon']} {html.escape(pname)}</b>\n"
-        f"<i>🇮🇳 Delhi IST · Updated {refreshed_ist}</i>\n\n"
+        f"<b>📊 ANALYTICS · {d['scope_badge']}</b>\n"
+        f"<b>{pm['icon']} {html.escape(d['pname'])}</b>\n"
+        f"<i>🇮🇳 Delhi IST · Updated {d['refreshed_ist']}</i>\n\n"
         + "\n\n".join([
             _card("⏱️ OVERVIEW", s1),
             _card("💰 PRICE HISTORY", s2),
@@ -5236,7 +5362,7 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
         if alert_id > 0
         else styled_btn("← Back to Product", callback_data=f"open:{p.id}", style="primary")
     )
-    cur_scope_arg = "alert" if use_alert_scope else "all"
+    row_det = [styled_btn("📋 Detail Analytics", callback_data=f"p_stats_det:{p.id}:{alert_id}:{cur_scope_arg}:all:0", style="primary")]
     row_top = [styled_btn("🔄 Refresh", callback_data=f"p_stats:{p.id}:{alert_id}:{cur_scope_arg}", style="success")]
     if hist_url:
         row_top.append(styled_btn("📈 Chart", web_app_url=hist_url, style="primary"))
@@ -5245,12 +5371,267 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
         row_mid.append(styled_btn("📅 All-Time" if use_alert_scope else "🔔 Since Alert", callback_data=f"p_stats:{p.id}:{alert_id}:{'all' if use_alert_scope else 'alert'}", style="primary"))
     row_mid.append(styled_btn("🧹 Clear Stats", callback_data=f"p_stats_clr:{p.id}:{alert_id}:{cur_scope_arg}", style="danger"))
     kb_rows = [
+        row_det,
         row_top,
         row_mid,
         [back_btn, styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
     ]
     return rich, fb, InlineKeyboardMarkup(kb_rows)
 
+
+def _render_product_detail_analytics_bundle(
+    db,
+    product_id: int,
+    alert_id: int = 0,
+    scope: str = "auto",
+    tab: str = "all",
+    page: int = 0,
+) -> Tuple[str, str, InlineKeyboardMarkup]:
+    """Deep timestamped Detail Analytics: exact size restock/removal times + durations, coupon active/removed windows, and in-stock price history."""
+    d = _collect_product_analytics_data(db, product_id, alert_id=alert_id, scope=scope)
+    if not d:
+        kb_nf = InlineKeyboardMarkup([[styled_btn("🏠 Home", callback_data="menu:home", style="primary")]])
+        return "", "<b>⚠️ Product not found.</b>", kb_nf
+
+    p = d["p"]
+    pm = d["pm"]
+    al_obj = d["al_obj"]
+    use_alert_scope = d["use_alert_scope"]
+    cur_scope_arg = d["cur_scope_arg"]
+    _ist_hm = d["_ist_hm"]
+    _exact_dur = d["_exact_dur"]
+
+    tab = (tab or "all").lower()
+    if tab not in ("all", "sizes", "coupons", "price"):
+        tab = "all"
+    page = max(0, int(page or 0))
+
+    def _card(title_html: str, lines: List[str]) -> str:
+        return f"<blockquote><b>{title_html}</b>\n" + "\n".join(lines) + "</blockquote>"
+
+    def _fmt_size_ev(ev: Dict[str, Any]) -> str:
+        sz = html.escape(ev["size"])
+        star = "🎯 " if ev["size"].upper() in d["target_sizes_set"] else ""
+        if ev["type"] == "IN":
+            en_s = "Now" if ev.get("is_live") else _ist_hm(ev["end"])
+            dur_s = _exact_dur(ev.get("dur", 0.0))
+            st_word = "Live" if ev.get("is_live") else "Stayed"
+            return f"🟢 {star}<b>{sz} Restocked</b> · <code>{_ist_hm(ev['time'])} → {en_s}</code> ({st_word} <b>{dur_s}</b>)"
+        else:
+            stayed_s = _exact_dur(ev.get("stayed_sec", 0.0))
+            return f"⛔ {star}<b>{sz} Removed (OOS)</b> · <code>{_ist_hm(ev['time'])}</code> (Was live <b>{stayed_s}</b>)"
+
+    def _fmt_cpn_run(cr: List[Any], is_latest: bool) -> str:
+        r_code, r_sav, r_sp, r_fp, r_st, r_en = cr
+        r_dur = _exact_dur(max(0.0, (r_en - r_st).total_seconds()))
+        en_s = "Now" if is_latest else _ist_hm(r_en)
+        if r_code:
+            sav_txt = f" (-₹{r_sav:,})" if r_sav > 0 else ""
+            pay_txt = f" · ₹{r_fp:,}" if r_fp > 0 else ""
+            if is_latest:
+                return f"🟢 <b>{html.escape(r_code)}</b>{sav_txt}{pay_txt}\n   <code>{_ist_hm(r_st)} → Now</code> (Active <b>{r_dur}</b>)"
+            return f"🟡 <b>{html.escape(r_code)}</b>{sav_txt}{pay_txt}\n   <code>{_ist_hm(r_st)} → {en_s}</code> (Removed · lasted <b>{r_dur}</b>)"
+        else:
+            if is_latest:
+                return f"🔴 <b>No Coupon / Removed</b> @ ₹{r_sp:,}\n   <code>{_ist_hm(r_st)} → Now</code> (<b>{r_dur}</b>)"
+            return f"🔴 <b>No Coupon / Removed</b> @ ₹{r_sp:,}\n   <code>{_ist_hm(r_st)} → {en_s}</code> (<b>{r_dur}</b>)"
+
+    def _fmt_price_run(pr: List[Any], is_latest: bool) -> str:
+        rp, r_st, r_en, prev_rp = pr
+        r_dur = _exact_dur(max(0.0, (r_en - r_st).total_seconds()))
+        en_s = "Now" if is_latest else _ist_hm(r_en)
+        if prev_rp is None:
+            return f"🏷️ <b>₹{rp:,}</b> (Start) · <code>{_ist_hm(r_st)} → {en_s}</code> (<b>{r_dur}</b>)"
+        diff_r = rp - prev_rp
+        arrow = "▼" if diff_r < 0 else "▲"
+        sign = "-" if diff_r < 0 else "+"
+        return f"{arrow} <b>₹{rp:,}</b> ({sign}₹{abs(diff_r):,}) · <code>{_ist_hm(r_st)} → {en_s}</code> (<b>{r_dur}</b>)"
+
+    # Prepare newest-first lists
+    size_events_rev = list(reversed(d["size_events"]))
+    cpn_runs_rev = [(cr, idx == len(d["cpn_runs"]) - 1) for idx, cr in enumerate(d["cpn_runs"])]
+    cpn_runs_rev.reverse()
+    price_runs_rev = [(pr, idx == len(d["price_runs"]) - 1) for idx, pr in enumerate(d["price_runs"])]
+    price_runs_rev.reverse()
+
+    # Per-size summary lines (sizes that restocked or got removed, or target sizes)
+    changed_sizes = []
+    all_tracked_sz = list(dict.fromkeys(list(d["sz_restocks"].keys()) + list(d["sz_removals"].keys()) + list(d["sz_intervals"].keys())))
+    # Prioritize: target sizes first, then restocked, then removed, then others
+    def _sz_sort_key(sz_n: str):
+        return (
+            0 if sz_n.upper() in d["target_sizes_set"] else 1,
+            -d["sz_restocks"].get(sz_n, 0),
+            -d["sz_removals"].get(sz_n, 0),
+            sz_n,
+        )
+    all_tracked_sz.sort(key=_sz_sort_key)
+    for sz_n in all_tracked_sz:
+        rc = d["sz_restocks"].get(sz_n, 0)
+        rm = d["sz_removals"].get(sz_n, 0)
+        if rc > 0 or rm > 0 or sz_n.upper() in d["target_sizes_set"]:
+            changed_sizes.append(sz_n)
+
+    cards: List[str] = []
+    total_pages = 1
+
+    if tab == "all":
+        # Card 1: Per-Size Stock & Restock Summary + Recent Size Events
+        sz_lines: List[str] = []
+        if changed_sizes:
+            for sz_n in changed_sizes[:4]:
+                star = "🎯" if sz_n.upper() in d["target_sizes_set"] else "★"
+                rc = d["sz_restocks"].get(sz_n, 0)
+                rm = d["sz_removals"].get(sz_n, 0)
+                tot_d = _exact_dur(d["sz_total_sec"].get(sz_n, 0.0))
+                now_st = "🟢 Live" if d["sz_live"].get(sz_n, False) else "⛔ OOS"
+                meta_parts = []
+                if rc:
+                    meta_parts.append(f"Restocked {rc}×")
+                if rm:
+                    meta_parts.append(f"Removed {rm}×")
+                if not meta_parts:
+                    meta_parts.append("No change")
+                sz_lines.append(f"{star} <b>{html.escape(sz_n)}</b> ({', '.join(meta_parts)}) · Total: <b>{tot_d}</b> · {now_st}")
+                # Show latest 2 intervals for this size
+                wins = d["sz_intervals"].get(sz_n, [])
+                for w in reversed(wins[-2:]):
+                    en_w = "Now" if w["is_live"] else _ist_hm(w["end"])
+                    tag_w = "Start" if w["is_initial"] else "Restock"
+                    sz_lines.append(f"   └ {tag_w}: <code>{_ist_hm(w['start'])} → {en_w}</code> (<b>{_exact_dur(w['dur'])}</b>)")
+        if size_events_rev:
+            if sz_lines:
+                sz_lines.append("")
+            sz_lines.append("<b>Recent Stock Events:</b>")
+            for ev in size_events_rev[:6]:
+                sz_lines.append(_fmt_size_ev(ev))
+            if len(size_events_rev) > 6:
+                sz_lines.append(f"<i>+{len(size_events_rev) - 6} more events → tap 📦 Sizes</i>")
+        elif not sz_lines:
+            live_txt = ", ".join(d["cur_live_sizes"][:10]) if d["cur_live_sizes"] else "None"
+            sz_lines.append(f"No size restock/removal yet. Live: <b>{html.escape(live_txt)}</b>")
+        cards.append(_card(f"📦 SIZE STOCK TIMELINE ({len(size_events_rev)} events)", sz_lines))
+
+        # Card 2: Coupons Timeline
+        cpn_lines: List[str] = []
+        if cpn_runs_rev:
+            for cr, is_lat in cpn_runs_rev[:5]:
+                cpn_lines.append(_fmt_cpn_run(cr, is_lat))
+            if len(cpn_runs_rev) > 5:
+                cpn_lines.append(f"<i>+{len(cpn_runs_rev) - 5} older coupon windows → tap 🎟️ Coupons</i>")
+        else:
+            cpn_lines.append("No coupon timeline recorded yet.")
+        cards.append(_card(f"🎟️ COUPON TIMELINE ({len(cpn_runs_rev)} windows)", cpn_lines))
+
+        # Card 3: Price Timeline
+        pr_lines: List[str] = []
+        if price_runs_rev:
+            for pr, is_lat in price_runs_rev[:5]:
+                pr_lines.append(_fmt_price_run(pr, is_lat))
+            if len(price_runs_rev) > 5:
+                pr_lines.append(f"<i>+{len(price_runs_rev) - 5} older price levels → tap 💰 Price</i>")
+        else:
+            pr_lines.append("No verified in-stock price data yet.")
+        if d["oos_snap_cnt"] > 0:
+            pr_lines.append(f"<i>🛡️ Ignored {d['oos_snap_cnt']} Out-of-Stock check{'s' if d['oos_snap_cnt'] != 1 else ''}</i>")
+        cards.append(_card(f"💰 PRICE TIMELINE ({len(price_runs_rev)} levels)", pr_lines))
+
+    elif tab == "sizes":
+        per_page = 12
+        total_pages = max(1, (len(size_events_rev) + per_page - 1) // per_page)
+        page = min(page, total_pages - 1)
+        # Per-size breakdown card on page 0
+        if page == 0:
+            sum_lines: List[str] = []
+            show_sz = changed_sizes if changed_sizes else all_tracked_sz[:8]
+            for sz_n in show_sz[:8]:
+                star = "🎯" if sz_n.upper() in d["target_sizes_set"] else ("★" if d["sz_restocks"].get(sz_n, 0) else "•")
+                rc = d["sz_restocks"].get(sz_n, 0)
+                rm = d["sz_removals"].get(sz_n, 0)
+                tot_d = _exact_dur(d["sz_total_sec"].get(sz_n, 0.0))
+                now_st = "🟢 Live" if d["sz_live"].get(sz_n, False) else "⛔ OOS"
+                sum_lines.append(f"{star} <b>{html.escape(sz_n)}</b> · +{rc} in / -{rm} out · Stayed <b>{tot_d}</b> · {now_st}")
+            if not sum_lines:
+                sum_lines.append("No size tracking data recorded yet.")
+            cards.append(_card("📦 PER-SIZE SUMMARY", sum_lines))
+
+        ev_slice = size_events_rev[page * per_page : (page + 1) * per_page]
+        ev_lines = [_fmt_size_ev(ev) for ev in ev_slice] if ev_slice else ["No size restock or removal events recorded in this period."]
+        pg_lbl = f" · Page {page + 1}/{total_pages}" if total_pages > 1 else ""
+        cards.append(_card(f"🕒 SIZE EVENTS LOG ({len(size_events_rev)} total{pg_lbl})", ev_lines))
+
+    elif tab == "coupons":
+        per_page = 10
+        total_pages = max(1, (len(cpn_runs_rev) + per_page - 1) // per_page)
+        page = min(page, total_pages - 1)
+        cpn_slice = cpn_runs_rev[page * per_page : (page + 1) * per_page]
+        cpn_lines = [_fmt_cpn_run(cr, is_lat) for cr, is_lat in cpn_slice] if cpn_slice else ["No coupon history recorded in this period."]
+        pg_lbl = f" · Page {page + 1}/{total_pages}" if total_pages > 1 else ""
+        cards.append(_card(f"🎟️ FULL COUPON TIMELINE ({len(cpn_runs_rev)} windows{pg_lbl})", cpn_lines))
+
+    elif tab == "price":
+        per_page = 12
+        total_pages = max(1, (len(price_runs_rev) + per_page - 1) // per_page)
+        page = min(page, total_pages - 1)
+        pr_slice = price_runs_rev[page * per_page : (page + 1) * per_page]
+        pr_lines = [_fmt_price_run(pr, is_lat) for pr, is_lat in pr_slice] if pr_slice else ["No verified in-stock price history in this period."]
+        if d["oos_snap_cnt"] > 0:
+            pr_lines.append(f"<i>🛡️ Ignored {d['oos_snap_cnt']} Out-of-Stock check{'s' if d['oos_snap_cnt'] != 1 else ''}</i>")
+        pg_lbl = f" · Page {page + 1}/{total_pages}" if total_pages > 1 else ""
+        cards.append(_card(f"💰 FULL PRICE TIMELINE ({len(price_runs_rev)} levels{pg_lbl})", pr_lines))
+
+    tab_titles = {"all": "ALL", "sizes": "SIZES", "coupons": "COUPONS", "price": "PRICE"}
+    header = (
+        f"<b>📋 DETAIL ANALYTICS · {tab_titles[tab]} · {d['scope_badge']}</b>\n"
+        f"<b>{pm['icon']} {html.escape(d['pname'])}</b>\n"
+        f"<i>🇮🇳 Delhi IST · Since {html.escape(d['started_str'])} · Updated {d['refreshed_ist']}</i>\n\n"
+    )
+    fb = header + "\n\n".join(cards)
+    # Telegram hard limit safety (4096 chars)
+    if len(fb) > 3980:
+        fb = fb[:3940].rsplit("\n", 1)[0] + "\n<i>…more in individual tabs</i></blockquote>"
+
+    # Tabs row
+    def _tab_btn(key: str, label: str):
+        is_cur = (tab == key)
+        return styled_btn(
+            f"✓ {label}" if is_cur else label,
+            callback_data=f"p_stats_det:{p.id}:{alert_id}:{cur_scope_arg}:{key}:0",
+            style="success" if is_cur else "primary",
+        )
+
+    kb_rows = [
+        [_tab_btn("all", "All"), _tab_btn("sizes", "📦 Sizes"), _tab_btn("coupons", "🎟️ Coupons"), _tab_btn("price", "💰 Price")],
+    ]
+    if total_pages > 1:
+        pg_row = []
+        if page > 0:
+            pg_row.append(styled_btn("◀ Prev", callback_data=f"p_stats_det:{p.id}:{alert_id}:{cur_scope_arg}:{tab}:{page - 1}", style="primary"))
+        pg_row.append(styled_btn(f"Page {page + 1}/{total_pages}", callback_data=f"p_stats_det:{p.id}:{alert_id}:{cur_scope_arg}:{tab}:{page}", style="primary"))
+        if page + 1 < total_pages:
+            pg_row.append(styled_btn("Next ▶", callback_data=f"p_stats_det:{p.id}:{alert_id}:{cur_scope_arg}:{tab}:{page + 1}", style="primary"))
+        kb_rows.append(pg_row)
+
+    ctrl_row = [styled_btn("🔄 Refresh", callback_data=f"p_stats_det:{p.id}:{alert_id}:{cur_scope_arg}:{tab}:{page}", style="success")]
+    if al_obj is not None:
+        ctrl_row.append(
+            styled_btn(
+                "📅 All-Time" if use_alert_scope else "🔔 Since Alert",
+                callback_data=f"p_stats_det:{p.id}:{alert_id}:{'all' if use_alert_scope else 'alert'}:{tab}:0",
+                style="primary",
+            )
+        )
+    ctrl_row.append(styled_btn("← Summary", callback_data=f"p_stats:{p.id}:{alert_id}:{cur_scope_arg}", style="primary"))
+    kb_rows.append(ctrl_row)
+
+    back_btn = (
+        styled_btn("← Back to Alert", callback_data=f"al_mg:{alert_id}", style="primary")
+        if alert_id > 0
+        else styled_btn("← Back to Product", callback_data=f"open:{p.id}", style="primary")
+    )
+    kb_rows.append([back_btn, styled_btn("🏠 Home", callback_data="menu:home", style="primary")])
+
+    return "", fb, InlineKeyboardMarkup(kb_rows)
 
 def _render_single_alert_manager(a: Alert) -> Tuple[str, InlineKeyboardMarkup]:
     _, fb, kb = _render_single_alert_manager_bundle(a)
@@ -7719,6 +8100,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             aid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
             sc_arg = parts[3] if len(parts) > 3 else "auto"
             rich_h, fb_h, kb = _render_product_analytics_bundle(db, pid, alert_id=aid, scope=sc_arg)
+            await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
+
+        elif action == "p_stats_det":
+            pid = int(parts[1])
+            aid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+            sc_arg = parts[3] if len(parts) > 3 else "auto"
+            tab_arg = parts[4] if len(parts) > 4 else "all"
+            pg_arg = int(parts[5]) if len(parts) > 5 and parts[5].isdigit() else 0
+            rich_h, fb_h, kb = _render_product_detail_analytics_bundle(
+                db, pid, alert_id=aid, scope=sc_arg, tab=tab_arg, page=pg_arg
+            )
             await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
 
         elif action == "p_stats_clr":
