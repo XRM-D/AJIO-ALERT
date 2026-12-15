@@ -697,11 +697,15 @@ def _parse_buyhatke_html(raw_html: str) -> Dict[str, object]:
             pr_val = _parse_price_int(float(m.group(3)))
             if not pr_val:
                 continue
-            for d_str in (m.group(1), m.group(2)):
-                ts_ms = _parse_bh_dt_ms(d_str)
-                if ts_ms:
-                    pts_map[ts_ms] = pr_val
-                    matched_pd += 1
+            t_from = _parse_bh_dt_ms(m.group(1))
+            t_to = _parse_bh_dt_ms(m.group(2))
+            if t_from:
+                pts_map[t_from] = pr_val
+                matched_pd += 1
+            if t_to:
+                t_end = (t_to - 1000) if (t_from and t_to > t_from + 2000) else t_to
+                pts_map[t_end] = pr_val
+                matched_pd += 1
 
         # Fallback if keys inside history object are reordered or have extra fields
         if matched_pd == 0:
@@ -730,24 +734,26 @@ def _parse_buyhatke_html(raw_html: str) -> Dict[str, object]:
                 if pv:
                     stats[key_out] = pv
 
-    # 1) Compact tilde-delimited price history strings inside HTML/scripts
-    for tm in re.finditer(r'["\']((?:\d{4}-\d{2}-\d{2}~\d{2,7}~?){2,})["\']', raw_html):
-        _parse_tilde_series(tm.group(1), pts_map)
-    for tm2 in re.finditer(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})~(\d{2,7}(?:\.\d+)?)~", raw_html):
-        try:
-            dt_t = datetime.strptime(tm2.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
-            pr_t = _parse_price_int(float(tm2.group(2)))
-            if pr_t:
-                pts_map[int(dt_t.timestamp() * 1000)] = pr_t
-        except Exception:
-            continue
+    # 1) Compact tilde-delimited price history strings (ONLY if predictedData.history did not already extract clean points!)
+    if len(pts_map) < 2:
+        for tm in re.finditer(r'["\']((?:\d{4}-\d{2}-\d{2}~\d{2,7}~?){2,})["\']', raw_html):
+            _parse_tilde_series(tm.group(1), pts_map)
+        for tm2 in re.finditer(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})~(\d{2,7}(?:\.\d+)?)~", raw_html):
+            try:
+                dt_t = datetime.strptime(tm2.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
+                pr_t = _parse_price_int(float(tm2.group(2)))
+                if pr_t:
+                    pts_map[int(dt_t.timestamp() * 1000)] = pr_t
+            except Exception:
+                continue
 
-    # 2) Extract [timestamp, price] pairs (Highcharts / SvelteKit price series)
-    for m in re.finditer(r"\[\s*(\d{10,13})\s*,\s*(\d{2,7}(?:\.\d+)?)\s*\]", raw_html):
-        ts_ms = _parse_ts_ms(int(m.group(1)))
-        pr_val = _parse_price_int(float(m.group(2)))
-        if ts_ms and pr_val:
-            pts_map[ts_ms] = pr_val
+    # 2) Extract [timestamp, price] pairs (ONLY if still no clean series — prevents mixing unrelated Similar/Compare widgets!)
+    if len(pts_map) < 2:
+        for m in re.finditer(r"\[\s*(\d{10,13})\s*,\s*(\d{2,7}(?:\.\d+)?)\s*\]", raw_html):
+            ts_ms = _parse_ts_ms(int(m.group(1)))
+            pr_val = _parse_price_int(float(m.group(2)))
+            if ts_ms and pr_val:
+                pts_map[ts_ms] = pr_val
 
     # 3) Extract ISO-date price objects e.g. {"date":"2026-10-12","price":2847}
     if len(pts_map) < 3:
@@ -1293,14 +1299,24 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
     bh_pts = list(bh_data.get("points") or [])
     bh_compare = list(bh_data.get("compare") or [])
     has_bh = (len(bh_pts) >= 2) or (int(bh_data.get("atl") or 0) > 0 and int(bh_data.get("ath") or 0) > 0)
-    if has_bh:
-        first_dmrx_t = points[0]["t"] if points else 10**15
-        points = [bp for bp in bh_pts if bp["t"] < first_dmrx_t] + points
+    if has_bh and bh_pts:
+        # Keep BuyHatke's FULL clean timeline intact; ONLY append verified in-stock local points NEWER than BuyHatke's last timestamp!
+        last_bh_t = bh_pts[-1]["t"]
+        newer_local = [lp for lp in points if lp["t"] > last_bh_t and int(lp.get("sz") or 0) > 0]
+        points = bh_pts + newer_local
     points = _downsample_snapshots(points, max_points=260)
 
     cur = int(prod.current_price or 0)
-    _is_sp = [int(pt["sp"]) for pt in points if int(pt.get("sp") or 0) > 0 and int(pt.get("sz") or 0) > 0]
-    if _is_sp:
+    bh_atl = int(bh_data.get("atl") or 0)
+    bh_ath = int(bh_data.get("ath") or 0)
+    bh_avg = int(bh_data.get("avg") or 0)
+    _is_sp = [int(pt["sp"]) for pt in points if int(pt.get("sp") or 0) > 0]
+    if has_bh and (bh_atl > 0 or bh_ath > 0):
+        # Trust BuyHatke's clean historical ATL/ATH/Avg first so stale/glitched local DB values never corrupt it!
+        atl = bh_atl if bh_atl > 0 else (min(_is_sp) if _is_sp else cur)
+        ath = bh_ath if bh_ath > 0 else (max(_is_sp) if _is_sp else cur)
+        avg = bh_avg if bh_avg > 0 else (int(round(sum(_is_sp) / len(_is_sp))) if _is_sp else cur)
+    elif _is_sp:
         atl = min(_is_sp)
         ath = max(_is_sp)
         avg = int(round(sum(_is_sp) / len(_is_sp)))
@@ -1308,15 +1324,6 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
         atl = int(prod.all_time_low or 0) or cur
         ath = int(prod.all_time_high or 0) or cur
         avg = int(prod.avg_price or 0) or cur
-    bh_atl = int(bh_data.get("atl") or 0)
-    bh_ath = int(bh_data.get("ath") or 0)
-    bh_avg = int(bh_data.get("avg") or 0)
-    if bh_atl > 0 and (atl <= 0 or bh_atl < atl):
-        atl = bh_atl
-    if bh_ath > 0 and bh_ath > ath:
-        ath = bh_ath
-    if bh_avg > 0 and (has_bh or avg <= 0):
-        avg = bh_avg
     return {
         "points": points,
         "atl": atl,
@@ -1402,11 +1409,11 @@ def render_history_page(
     bh_pts = list(bh_data.get("points") or [])
     bh_compare = list(bh_data.get("compare") or [])
     has_bh = (len(bh_pts) >= 2) or (int(bh_data.get('atl') or 0) > 0 and int(bh_data.get('ath') or 0) > 0)
-    if has_bh:
-        # Merge BuyHatke historical timeline + DMRX live snapshots chronologically
-        first_dmrx_t = points[0]["t"] if points else 10**15
-        merged_pts = [bp for bp in bh_pts if bp["t"] < first_dmrx_t] + points
-        points = merged_pts
+    if has_bh and bh_pts:
+        # Keep BuyHatke's FULL clean timeline intact; ONLY append verified in-stock local points NEWER than BuyHatke's last timestamp!
+        last_bh_t = bh_pts[-1]["t"]
+        newer_local = [lp for lp in points if lp["t"] > last_bh_t and int(lp.get("sz") or 0) > 0]
+        points = bh_pts + newer_local
 
     points = _downsample_snapshots(points, max_points=260)
 
@@ -1417,8 +1424,15 @@ def render_history_page(
     cur = int(prod.current_price or 0)
     mrp = int(prod.mrp or 0)
     disc = int(prod.discount_pct or 0)
-    _is_sp2 = [int(pt["sp"]) for pt in points if int(pt.get("sp") or 0) > 0 and int(pt.get("sz") or 0) > 0]
-    if _is_sp2:
+    bh_atl = int(bh_data.get("atl") or 0)
+    bh_ath = int(bh_data.get("ath") or 0)
+    bh_avg = int(bh_data.get("avg") or 0)
+    _is_sp2 = [int(pt["sp"]) for pt in points if int(pt.get("sp") or 0) > 0]
+    if has_bh and (bh_atl > 0 or bh_ath > 0):
+        atl = bh_atl if bh_atl > 0 else (min(_is_sp2) if _is_sp2 else cur)
+        ath = bh_ath if bh_ath > 0 else (max(_is_sp2) if _is_sp2 else cur)
+        avg = bh_avg if bh_avg > 0 else (int(round(sum(_is_sp2) / len(_is_sp2))) if _is_sp2 else cur)
+    elif _is_sp2:
         atl = min(_is_sp2)
         ath = max(_is_sp2)
         avg = int(round(sum(_is_sp2) / len(_is_sp2)))
@@ -1426,15 +1440,6 @@ def render_history_page(
         atl = int(prod.all_time_low or 0) or cur
         ath = int(prod.all_time_high or 0) or cur
         avg = int(prod.avg_price or 0) or cur
-    bh_atl = int(bh_data.get("atl") or 0)
-    bh_ath = int(bh_data.get("ath") or 0)
-    bh_avg = int(bh_data.get("avg") or 0)
-    if bh_atl > 0 and (atl <= 0 or bh_atl < atl):
-        atl = bh_atl
-    if bh_ath > 0 and bh_ath > ath:
-        ath = bh_ath
-    if bh_avg > 0 and (has_bh or avg <= 0):
-        avg = bh_avg
     raw_cur_fp = int(prod.final_payable or 0)
     fp = raw_cur_fp if (raw_cur_fp >= int(cur * 0.25)) else cur
     best_code = (prod.best_coupon_code or "").strip()

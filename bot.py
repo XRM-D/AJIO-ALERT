@@ -1116,6 +1116,46 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
             credits_used=0,
         )
         raise
+    # --- ANTI-GLITCH DOUBLE-VERIFY GUARD (Prevents ScraperAPI stale/cached/wrong-price false alerts & chart corruption!) ---
+    if (
+        str(trigger or "").startswith("AUTO_")
+        and _prev_p_obj is not None
+        and _prev_price_v
+        and _prev_price_v > 0
+    ):
+        _new_p_raw = int(scraped.get("current_price") or 0)
+        _pct_jump = abs(_new_p_raw - _prev_price_v) / float(_prev_price_v) if _new_p_raw > 0 else 1.0
+        _new_in_stk = [s for s in (scraped.get("sizes") or []) if s.get("in_stock")]
+        _prev_sz_raw = []
+        try:
+            _prev_sz_raw = [s for s in json.loads(_prev_p_obj.sizes_json or "[]") if s.get("in_stock")]
+        except Exception:
+            pass
+        _sudden_anom = (_pct_jump >= 0.18) or (bool(_prev_sz_raw) and not _new_in_stk)
+        if _sudden_anom:
+            try:
+                _recheck = await fetch_any_product(
+                    url,
+                    scraperapi_keys=sapi_keys,
+                    proxies=_get_proxies(db),
+                    title_hint=title_hint,
+                    verify_coupons=True,
+                    prev_price=_prev_price_v,
+                    prev_coupons=_prev_cpns_v,
+                    force_refresh=True,
+                )
+                _rc_p = int(_recheck.get("current_price") or 0)
+                if _rc_p > 0:
+                    # Trust the fresh force_refresh recheck so a single glitched/cached proxy read NEVER saves wrong data!
+                    if abs(_rc_p - _new_p_raw) > max(15, int(_prev_price_v * 0.05)):
+                        logger.warning(
+                            "Anti-glitch guard caught mismatch for %s: first=₹%s vs fresh=₹%s (prev=₹%s) — using fresh",
+                            url[:60], _new_p_raw, _rc_p, _prev_price_v,
+                        )
+                    scraped = _recheck
+            except Exception as _ag_exc:
+                logger.debug("Anti-glitch recheck skipped: %s", _ag_exc)
+
     final_url = scraped.get("resolved_url") or url
     sku = scraped.get("sku") or extract_ajio_sku(final_url)
     now = datetime.now(timezone.utc)
