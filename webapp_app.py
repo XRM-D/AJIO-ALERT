@@ -73,7 +73,9 @@ class ApiError(Exception):
 # ---------- per-user Web View ON/OFF ----------
 def is_webview_on(db, chat_id: int) -> bool:
     row = db.query(BotSetting).filter(BotSetting.key == f"webapp_mode:{chat_id}").first()
-    return bool(row and row.value == "1")
+    if row is None:
+        return True
+    return row.value != "0"
 
 
 def set_webview(db, chat_id: int, on: bool) -> None:
@@ -1626,7 +1628,8 @@ const S = {
   lrange: 'today', ldate: '', lflt: 'all', lq: '', lpage: 1, luid: 0, luidName: '',
   ldata: null, lloading: false,
   admSub: 'keys',
-  rflt: 'all', rq: '', rdata: null, rloading: false
+  rflt: 'all', rq: '', rdata: null, rloading: false,
+  selCpn: {}
 };
 
 let _toastT = null;
@@ -1651,17 +1654,28 @@ function liveSizes(p) {
 function oosSizes(p) {
   return (p.sizes || []).map(s => (typeof s === 'string' ? { size: s, in: true } : s)).filter(s => s && !s.in && s.size).map(s => String(s.size));
 }
+function _copyFallback(txt) {
+  const ta = document.createElement('textarea');
+  ta.value = txt;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  try { document.execCommand('copy'); } catch(_) {}
+  ta.remove();
+}
 function copyText(txt, msg) {
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(txt);
+      navigator.clipboard.writeText(txt).catch(() => _copyFallback(txt));
     } else {
-      const ta = document.createElement('textarea');
-      ta.value = txt; document.body.appendChild(ta); ta.select();
-      document.execCommand('copy'); ta.remove();
+      _copyFallback(txt);
     }
     toast(msg || 'Copied!');
-  } catch(e) { toast('Copy failed'); }
+  } catch(e) {
+    try { _copyFallback(txt); toast(msg || 'Copied!'); } catch(_) { toast('Copy failed'); }
+  }
 }
 function openExt(url) {
   if (!url) return;
@@ -1918,6 +1932,28 @@ function bindChartScrub() {
   box.ontouchmove = (e) => { if (e.touches && e.touches[0]) upd(e.touches[0].clientX); };
 }
 
+function calcCustomBill(p) {
+  const sel = S.selCpn[p.id];
+  if (!sel) {
+    return { code: p.coupon || '', sav: Number(p.coupon_sav || 0), deliv: Number(p.deliv || 0), pfee: Number(p.pfee || 0), pay: Number(p.pay || p.price || 0) };
+  }
+  if (sel === '__NONE__') {
+    const deliv = Number(p.deliv || 0), pfee = Number(p.pfee || 0);
+    return { code: '', sav: 0, deliv, pfee, pay: Number(p.price || 0) + deliv + pfee };
+  }
+  const c = (p.coupons || []).find(x => x.code === sel);
+  if (!c) {
+    return { code: p.coupon || '', sav: Number(p.coupon_sav || 0), deliv: Number(p.deliv || 0), pfee: Number(p.pfee || 0), pay: Number(p.pay || p.price || 0) };
+  }
+  const pfee = Number(p.pfee || 0);
+  if (c.note === 'Free Delivery') {
+    return { code: c.code, sav: 0, deliv: 0, pfee, pay: Number(p.price || 0) + pfee, freeDeliv: true };
+  }
+  const sav = Number(c.sav || 0);
+  const deliv = Number(p.deliv || 0);
+  return { code: c.code, sav, deliv, pfee, pay: Math.max(0, Number(p.price || 0) - sav) + deliv + pfee };
+}
+
 function renderDetailSheet(resetScroll = false) {
   const sh = document.getElementById('detailSheet');
   const prevShScroll = resetScroll ? 0 : sh.scrollTop;
@@ -2049,19 +2085,23 @@ function renderDetailSheet(resetScroll = false) {
         </div>
       </div>
 
+      ${(() => {
+        const b = calcCustomBill(p);
+        return `
       <div class="card">
         <div class="chead">
           <span class="ctitle">🧾 ${esc(p.store.toUpperCase())} Order Bill</span>
-          ${p.coupon ? `<button class="mpill" style="border:none;cursor:pointer" data-copy="${esc(p.coupon)}">${esc(p.coupon)} 📋</button>` : '<span class="mpill">No Coupon</span>'}
+          ${b.code ? `<button class="mpill" style="border:none;cursor:pointer" data-copy="${esc(b.code)}">${esc(b.code)} 📋</button>` : '<span class="mpill">No Coupon</span>'}
         </div>
         <div class="bill">
           <div class="bline"><span>Selling Price</span><b>${inr(p.price)}</b></div>
-          ${p.coupon_sav > 0 ? `<div class="bline ok"><span>Coupon (${esc(p.coupon)})</span><b>-${inr(p.coupon_sav)}</b></div>` : ''}
-          <div class="bline"><span>Delivery Fee</span><b>${p.deliv > 0 ? inr(p.deliv) : 'FREE'}</b></div>
-          <div class="bline"><span>Platform Fee</span><b>${p.pfee > 0 ? inr(p.pfee) : 'FREE'}</b></div>
-          <div class="btot"><span>FINAL PAYABLE</span><span>${inr(p.pay)}</span></div>
+          ${b.sav > 0 ? `<div class="bline ok"><span>Coupon (${esc(b.code)})</span><b>-${inr(b.sav)}</b></div>` : (b.freeDeliv ? `<div class="bline ok"><span>Coupon (${esc(b.code)})</span><b>FREE DELIVERY</b></div>` : '')}
+          <div class="bline"><span>Delivery Fee</span><b>${b.deliv > 0 ? inr(b.deliv) : 'FREE'}</b></div>
+          <div class="bline"><span>Platform Fee</span><b>${b.pfee > 0 ? inr(b.pfee) : 'FREE'}</b></div>
+          <div class="btot"><span>FINAL PAYABLE</span><span>${inr(b.pay)}</span></div>
         </div>
-      </div>
+      </div>`;
+      })()}
 
       <div class="card">
         <div class="chead">
@@ -2525,11 +2565,12 @@ document.getElementById('thBtn').onclick = () => {
 };
 document.getElementById('crPill').onclick = () => {
   closeDeal();
+  const isAdm = !!(S.data && S.data.is_admin);
   S.tab = 'admin';
-  S.admSub = 'keys';
+  if (isAdm) S.admSub = 'keys';
   renderDock();
   renderMain();
-  toast('Credit Store opened');
+  toast(isAdm ? 'Credit Store opened' : 'My Credits & Settings');
 };
 document.getElementById('refAllBtn').onclick = () => { loadData(); if (S.tab === 'logs') loadLogs(); toast('Synced!'); };
 document.getElementById('modalClose').onclick = closeModal;
@@ -2631,7 +2672,7 @@ document.addEventListener('click', async (e) => {
 
   try {
     if (act === 'closeDeal') { closeDeal(); return; }
-    if (act === 'buyProd') { openExt(actEl.dataset.url); return; }
+    if (act === 'buyProd') { if (actEl._holdCopied) { actEl._holdCopied = false; return; } openExt(actEl.dataset.url); return; }
 
     if (act === 'previewSearchItem') {
       const it = S.sres && S.sres.items && S.sres.items[Number(actEl.dataset.sidx)];
@@ -2770,18 +2811,41 @@ document.addEventListener('click', async (e) => {
       const p = (S.data.products || []).find(x => x.id === Number(actEl.dataset.pid));
       if (!p) return;
       const list = p.coupons || [];
+      const curB = calcCustomBill(p);
       openModal(`🎟️ Coupons (${list.length})`, !list.length
         ? '<div class="empty">Is product pe koi active coupon nahi mila.</div>'
-        : list.map(c => `
-          <div class="card" style="background:var(--surface2)">
+        : list.map(c => {
+            const isApplied = curB.code && curB.code === c.code;
+            const canApply = c.sav > 0 || c.note === 'Free Delivery';
+            return `
+          <div class="card" style="background:var(--surface2);${isApplied ? 'border-color:var(--accent)' : ''}">
             <div class="chead">
               <strong style="font-size:13.5px">${esc(c.code)}</strong>
-              <button class="btn sm pri" style="width:74px" data-copy="${esc(c.code)}">Copy</button>
+              <div style="display:flex;gap:6px;flex-shrink:0">
+                ${canApply ? `<button class="btn sm ${isApplied ? 'pri' : ''}" style="width:76px" data-act="applyCoupon" data-pid="${p.id}" data-code="${esc(c.code)}">${isApplied ? '✓ Applied' : 'Apply'}</button>` : ''}
+                <button class="btn sm ${canApply ? '' : 'pri'}" style="width:64px" data-copy="${esc(c.code)}">Copy</button>
+              </div>
             </div>
             <div style="font-size:12px;color:${c.sav > 0 ? 'var(--ok)' : (c.note === 'Free Delivery' ? 'var(--ok)' : 'var(--warn)')}">${c.sav > 0 ? 'Save ' + inr(c.sav) : (c.note ? esc(c.note) : 'Applicable at checkout')}</div>
             ${c.desc ? `<div style="font-size:11px;color:var(--muted)">${esc(c.desc)}</div>` : ''}
-          </div>
-        `).join(''));
+          </div>`;
+          }).join('') + `
+          <button class="btn sm ${S.selCpn[p.id] === '__NONE__' ? 'pri' : ''}" data-act="applyCoupon" data-pid="${p.id}" data-code="__NONE__">🚫 No Coupon (Remove)</button>
+        `);
+      return;
+    }
+    if (act === 'applyCoupon') {
+      const pid = Number(actEl.dataset.pid);
+      const code = actEl.dataset.code || '';
+      const p = (S.data.products || []).find(x => x.id === pid);
+      if (!p) return;
+      S.selCpn[pid] = code;
+      closeModal();
+      if (S.detailPid === pid) renderDetailSheet();
+      const b = calcCustomBill(p);
+      if (code === '__NONE__') toast('Coupon removed · Bill: ' + inr(b.pay));
+      else if (b.freeDeliv) toast('Applied ' + code + ' (Free Delivery)');
+      else toast('Applied ' + code + ' (-' + inr(b.sav) + ') · Bill: ' + inr(b.pay));
       return;
     }
 
@@ -3107,6 +3171,37 @@ async function loadRenderHealth() {
     if (S.tab === 'admin' && S.admSub === 'render') renderMain();
   }
 }
+
+let _buyHoldT = null, _buyHoldBtn = null, _buyHoldX = 0, _buyHoldY = 0;
+function _clearBuyHold() {
+  if (_buyHoldT) { clearTimeout(_buyHoldT); _buyHoldT = null; }
+  _buyHoldBtn = null;
+}
+document.addEventListener('pointerdown', (e) => {
+  const btn = e.target.closest('[data-act="buyProd"]');
+  if (!btn || !btn.dataset.url) return;
+  _clearBuyHold();
+  btn._holdCopied = false;
+  _buyHoldBtn = btn;
+  _buyHoldX = e.clientX || 0;
+  _buyHoldY = e.clientY || 0;
+  _buyHoldT = setTimeout(() => {
+    if (_buyHoldBtn !== btn) return;
+    btn._holdCopied = true;
+    _buyHoldT = null;
+    try { if (tg && tg.HapticFeedback && tg.HapticFeedback.notificationOccurred) tg.HapticFeedback.notificationOccurred('success'); } catch(_){}
+    copyText(btn.dataset.url, '📋 Product link copied!');
+  }, 450);
+});
+document.addEventListener('pointermove', (e) => {
+  if (!_buyHoldT) return;
+  if (Math.abs((e.clientX || 0) - _buyHoldX) > 12 || Math.abs((e.clientY || 0) - _buyHoldY) > 12) _clearBuyHold();
+});
+document.addEventListener('pointerup', _clearBuyHold);
+document.addEventListener('pointercancel', _clearBuyHold);
+document.addEventListener('contextmenu', (e) => {
+  if (e.target.closest('[data-act="buyProd"]')) e.preventDefault();
+});
 
 loadData();
 </script>

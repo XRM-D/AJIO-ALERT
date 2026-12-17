@@ -1555,52 +1555,42 @@ def main_menu_keyboard(chat_id: int = 0, pending_count: int = 0, webview_on: boo
         adm_lbl = f"👑 Admin ({pending_count})" if pending_count > 0 else "👑 Admin"
         rows = []
         if app_u and webview_on:
-            rows.append([styled_btn("📱 Open DMRX Mini-App", web_app_url=app_u, style="success")])
+            rows.append([
+                styled_btn("🖥️ WEB", web_app_url=app_u, style="success"),
+                styled_btn("➕ Track Product", callback_data="menu:add", style="success"),
+            ])
+        else:
+            rows.append([styled_btn("➕ Track Product", callback_data="menu:add", style="success")])
         rows.extend([
-            [styled_btn("➕ Track Product", callback_data="menu:add", style="success"),
-             styled_btn("🛍️ Ajio Live Search", callback_data="exp:store:ajio", style="primary")],
             [styled_btn("📦 Watchlist", callback_data="menu:list", style="primary"),
              styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
-            [styled_btn(adm_lbl, callback_data="adm:dash", style="success" if pending_count > 0 else "primary"),
-             styled_btn("📜 Logs & Analytics", callback_data="menu:logs", style="primary")],
-            [styled_btn("⚙️ Settings", callback_data="menu:settings", style="primary"),
+            [styled_btn("🛍️ Ajio Live Search", callback_data="exp:store:ajio", style="primary"),
              styled_btn("⚡ Refresh All", callback_data="menu:checknow", style="primary")],
-            [styled_btn("📡 Live Status", callback_data="menu:status", style="primary"),
+            [styled_btn("📜 Logs & Analytics", callback_data="menu:logs", style="primary"),
+             styled_btn(adm_lbl, callback_data="adm:dash", style="success" if pending_count > 0 else "primary")],
+            [styled_btn("⚙️ Settings", callback_data="menu:settings", style="primary"),
              styled_btn("❓ Help", callback_data="menu:help", style="primary")],
         ])
-        if app_u:
-            rows.append([
-                styled_btn(
-                    "📱 Mini-App: ON" if webview_on else "📱 Mini-App: OFF",
-                    callback_data=f"wv:{0 if webview_on else 1}",
-                    style="success" if webview_on else "primary",
-                )
-            ])
     else:
         rows = []
         if app_u and webview_on:
-            rows.append([styled_btn("📱 Open DMRX Mini-App", web_app_url=app_u, style="success")])
-        elif dash_u:
-            rows.append([styled_btn("🔥 Deals Dashboard", web_app_url=dash_u, style="success")])
-        rows.extend([
-            [styled_btn("➕ Track Product", callback_data="menu:add", style="success")],
-            [styled_btn("📦 Watchlist", callback_data="menu:list", style="primary"),
-             styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
-        ])
-        if app_u:
             rows.append([
-                styled_btn(
-                    "📱 Mini-App: ON" if webview_on else "📱 Mini-App: OFF",
-                    callback_data=f"wv:{0 if webview_on else 1}",
-                    style="success" if webview_on else "primary",
-                ),
-                styled_btn("❓ Help", callback_data="menu:help", style="primary"),
+                styled_btn("🖥️ WEB", web_app_url=app_u, style="success"),
+                styled_btn("➕ Track Product", callback_data="menu:add", style="success"),
+            ])
+        elif dash_u:
+            rows.append([
+                styled_btn("🖥️ WEB", web_app_url=dash_u, style="success"),
+                styled_btn("➕ Track Product", callback_data="menu:add", style="success"),
             ])
         else:
-            rows.append([styled_btn("❓ Help", callback_data="menu:help", style="primary")])
-
+            rows.append([styled_btn("➕ Track Product", callback_data="menu:add", style="success")])
+        rows.extend([
+            [styled_btn("📦 Watchlist", callback_data="menu:list", style="primary"),
+             styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
+            [styled_btn("❓ Help", callback_data="menu:help", style="primary")],
+        ])
     return InlineKeyboardMarkup(rows)
-
 
 
 
@@ -2467,7 +2457,9 @@ def _render_admin_dashboard_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
          styled_btn(pend_lbl, callback_data="adm:pending", style="success" if pending_users > 0 else "primary")],
         [styled_btn("📊 Usage", callback_data="adm:usage", style="primary"),
          styled_btn("📜 Logs", callback_data="menu:logs", style="primary")],
-        [styled_btn("⚙️ API Keys & Settings", callback_data="menu:settings", style="primary"),
+        [styled_btn("🖥️ Render Health", callback_data="cfg:render_health", style="primary"),
+         styled_btn("📡 Live Status", callback_data="menu:status", style="primary")],
+        [styled_btn("⚙️ Settings", callback_data="menu:settings", style="primary"),
          styled_btn("⬅️ Back", callback_data="menu:home", style="primary")],
     ])
     return rich, fb, kb
@@ -2744,7 +2736,7 @@ def _render_admin_user_logs_bundle(
     return "", fb, kb
 
 
-def settings_menu_rich_bundle() -> Tuple[str, str, InlineKeyboardMarkup]:
+def settings_menu_rich_bundle(chat_id: int = 0) -> Tuple[str, str, InlineKeyboardMarkup]:
     db = SessionLocal()
     try:
         sapi_keys = _get_scraperapi_keys(db)
@@ -2757,6 +2749,7 @@ def settings_menu_rich_bundle() -> Tuple[str, str, InlineKeyboardMarkup]:
         loot_on = get_setting_str(db, "loot_enabled", "0") == "1"
         loot_ch = get_setting_str(db, "loot_channel_id", "")
         loot_md = get_setting_int(db, "loot_min_discount", 60)
+        wv_on = webapp_app.is_webview_on(db, chat_id or ADMIN_TELEGRAM_ID or 0)
     finally:
         db.close()
 
@@ -2796,7 +2789,7 @@ def settings_menu_rich_bundle() -> Tuple[str, str, InlineKeyboardMarkup]:
         f"Affiliate: {html.escape(aff_val)} · Loot: {html.escape(loot_val)}"
         f"</b></blockquote>"
     )
-    return rich, fb, settings_menu_keyboard(qh_on=qh_on, aff_on=aff_on, loot_on=loot_on)
+    return rich, fb, settings_menu_keyboard(qh_on=qh_on, aff_on=aff_on, loot_on=loot_on, wv_on=wv_on)
 
 
 def settings_menu_text() -> str:
@@ -2807,7 +2800,7 @@ def settings_menu_text() -> str:
 SCRAPERAPI_DASHBOARD_URL = "https://dashboard.scraperapi.com"
 
 
-def settings_menu_keyboard(qh_on: bool = False, aff_on: bool = False, loot_on: bool = False) -> InlineKeyboardMarkup:
+def settings_menu_keyboard(qh_on: bool = False, aff_on: bool = False, loot_on: bool = False, wv_on: bool = True) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [styled_btn("🚀 API Keys & Credits", callback_data="cfg:api_menu", style="success"),
@@ -2816,9 +2809,9 @@ def settings_menu_keyboard(qh_on: bool = False, aff_on: bool = False, loot_on: b
              styled_btn("🍪 Ajio Cookies", callback_data="cfg:cookie_menu", style="primary")],
             [styled_btn("⏱️ Check Speed", callback_data="menu:speed", style="primary"),
              styled_btn("🎨 Store Logos", callback_data="cfg:logos", style="primary")],
-            [styled_btn("🌙 Quiet 1–7 AM: ON" if qh_on else "☀️ Quiet 1–7 AM: OFF", callback_data="cfg:quiet_toggle", style="success" if qh_on else "primary")],
-            [styled_btn("💰 Affiliate Links: ON" if aff_on else "💰 Affiliate Links · Setup", callback_data="cfg:aff_menu", style="success" if aff_on else "primary"),
-             styled_btn("🖥️ Render Health", callback_data="cfg:render_health", style="primary")],
+            [styled_btn("🌙 Quiet 1–7 AM: ON" if qh_on else "☀️ Quiet 1–7 AM: OFF", callback_data="cfg:quiet_toggle", style="success" if qh_on else "primary"),
+             styled_btn("📱 Mini-App: ON" if wv_on else "📱 Mini-App: OFF", callback_data="cfg:wv_toggle", style="success" if wv_on else "primary")],
+            [styled_btn("💰 Affiliate Links: ON" if aff_on else "💰 Affiliate Links · Setup", callback_data="cfg:aff_menu", style="success" if aff_on else "primary")],
             [styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ]
     )
@@ -6178,7 +6171,7 @@ async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _is_admin(update.effective_chat.id):
         await update.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
         return
-    rich_h, fb_h, kb = settings_menu_rich_bundle()
+    rich_h, fb_h, kb = settings_menu_rich_bundle(update.effective_chat.id)
     await _send_rich_html(context.bot, update.effective_chat.id, rich_h, fb_h, reply_markup=kb)
 
 
@@ -7669,6 +7662,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     caption=f"<b>📄 Render Deploy #{html.escape(str(d['deploy_num']))} Logs ({d.get('total_buffered', 0)} lines · secrets scrubbed)</b>",
                     parse_mode=ParseMode.HTML,
                 )
+            elif sub == "wv_toggle":
+                cur_wv = webapp_app.is_webview_on(db, chat_id)
+                webapp_app.set_webview(db, chat_id, not cur_wv)
+                if ADMIN_TELEGRAM_ID and ADMIN_TELEGRAM_ID != chat_id:
+                    webapp_app.set_webview(db, ADMIN_TELEGRAM_ID, not cur_wv)
+                add_activity_log(db, event_type="SETTINGS", status="INFO", details=f"Mini-App {'OFF' if cur_wv else 'ON'}", credits_used=0, chat_id=chat_id)
+                rich_h, fb_h, kb = settings_menu_rich_bundle(chat_id)
+                await _edit_rich_html(query.message, rich_h, fb_h, reply_markup=kb)
             elif sub == "quiet_toggle":
                 new_val = "0" if _is_quiet_hours_enabled(db) else "1"
                 set_setting(db, "quiet_hours_enabled", new_val)
@@ -8969,7 +8970,7 @@ async def _run_scheduled_checks_inner(context: ContextTypes.DEFAULT_TYPE, force_
         cooldown_min = _get_alert_cooldown_min(db)
         coupon_min_delta = _get_coupon_drop_min_delta(db)
         global_interval = _get_interval_minutes(db)
-        adaptive_on = get_setting_str(db, "adaptive_polling", "1") == "1"
+        adaptive_on = get_setting_str(db, "adaptive_polling", "0") == "1"
         products = db.query(Product).all()
         for prod in products:
             if prod.id in _IN_FLIGHT_PIDS:
@@ -8985,16 +8986,17 @@ async def _run_scheduled_checks_inner(context: ContextTypes.DEFAULT_TYPE, force_
                     continue
                 intervals = [a.check_interval_min for a in active_alerts if a.check_interval_min and a.check_interval_min > 0]
                 due_min = min(intervals) if intervals else global_interval
-                # Adaptive Smart Polling: if product price is >15% above target & unchanged, save credits by doubling interval (capped at 60m)
-                if adaptive_on and prod.current_price and prod.avg_price and due_min < 30:
+                # Adaptive Smart Polling (only when explicitly enabled & no custom alert interval / Any-Drop alert)
+                if adaptive_on and not intervals and prod.current_price and prod.avg_price and due_min < 30:
                     _has_near_target = any(
-                        a.target_price and a.target_price > 0 and prod.current_price <= int(a.target_price * 1.12)
+                        (not a.target_price or a.target_price <= 0) or prod.current_price <= int(a.target_price * 1.12)
                         for a in active_alerts
                     )
                     if not _has_near_target and prod.current_price >= prod.avg_price and not getattr(prod, "pre_sale_hike", False):
                         due_min = min(60, due_min * 2)
                 last_chk = _as_utc(prod.last_checked_at)
-                if last_chk and (now - last_chk) < timedelta(minutes=due_min):
+                # 15s ticker grace so a 5-min alert fires right at 5m00s instead of drifting to 6m
+                if last_chk and (now - last_chk) < timedelta(seconds=max(30, due_min * 60 - 15)):
                     continue
             due_urls.append((prod.id, prod.url))
     finally:
@@ -9733,7 +9735,7 @@ def _format_render_health_bot(db, flt: str = "all") -> Tuple[str, InlineKeyboard
         [styled_btn("🔄 Refresh", callback_data="cfg:render_health", style="success"),
          styled_btn("⚠️ Errors Only", callback_data="cfg:render_err", style="danger" if d["err_count"] else "primary")],
         [styled_btn("📄 Download Logs (.txt)", callback_data="cfg:render_txt", style="primary")],
-        [styled_btn("⬅️ Settings", callback_data="menu:settings", style="primary")],
+        [styled_btn("⬅️ Admin", callback_data="adm:dash", style="primary")],
     ])
     return txt, kb
 
