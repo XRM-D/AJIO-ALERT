@@ -82,6 +82,35 @@ from scraper import (
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
 logger = logging.getLogger("ajiopulse-bot")
 
+from collections import deque as _deque
+
+_RENDER_DEPLOY_START = datetime.now(timezone.utc)
+_RENDER_LOG_BUF = _deque(maxlen=600)
+_RENDER_LOG_LOCK = threading.Lock()
+
+
+class _RenderLogRingHandler(logging.Handler):
+    """Captures live Render stdout/logger lines for the current deploy in a bounded ring buffer."""
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+            ts_utc = datetime.fromtimestamp(record.created, tz=timezone.utc)
+            with _RENDER_LOG_LOCK:
+                _RENDER_LOG_BUF.append({
+                    "epoch": float(record.created),
+                    "t": ts_utc.astimezone(IST).strftime("%d %b · %I:%M:%S %p").lstrip("0"),
+                    "lvl": str(record.levelname or "INFO").upper(),
+                    "name": str(record.name or "bot")[:26],
+                    "msg": str(msg)[:420],
+                })
+        except Exception:
+            pass
+
+
+_ring_h = _RenderLogRingHandler()
+_ring_h.setFormatter(logging.Formatter("%(message)s"))
+logging.getLogger().addHandler(_ring_h)
+
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_TELEGRAM_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0") or "0")
 DEFAULT_CHECK_INTERVAL_MINUTES = int(os.getenv("CHECK_INTERVAL_MINUTES", "5"))
@@ -9269,6 +9298,154 @@ async def _run_scheduled_checks_inner(context: ContextTypes.DEFAULT_TYPE, force_
     return checked
 
 
+
+def _scrub_render_secrets(text: str) -> str:
+    s = str(text or "")
+    if TELEGRAM_BOT_TOKEN:
+        s = s.replace(TELEGRAM_BOT_TOKEN, "[BOT_TOKEN]")
+    s = re.sub(r"(api_key=)[^&\s]+", r"\1[REDACTED]", s, flags=re.I)
+    s = re.sub(r"(postgres(?:ql)?://)[^\s]+", r"\1[DB_URL_REDACTED]", s, flags=re.I)
+    return s
+
+
+def _read_ram_mb() -> float:
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as sf:
+            for line in sf:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return round(int(parts[1]) / 1024.0, 1)
+    except Exception:
+        pass
+    try:
+        import resource
+        return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
+    except Exception:
+        return 0.0
+
+
+def _collect_render_health(db, flt: str = "all", q: str = "") -> dict:
+    """Live Render health diagnostics + current-deploy log extractor (secret-scrubbed)."""
+    now_utc = datetime.now(timezone.utc)
+    up_sec = max(0, int((now_utc - _RENDER_DEPLOY_START).total_seconds()))
+    d_n, rem = divmod(up_sec, 86400)
+    h_n, rem = divmod(rem, 3600)
+    m_n = rem // 60
+    uptime_s = f"{d_n}d {h_n}h {m_n}m" if d_n else (f"{h_n}h {m_n}m" if h_n else f"{m_n}m {rem % 60}s")
+
+    ram_mb = _read_ram_mb()
+    ram_limit = 512.0
+    ram_pct = min(100, int(round((ram_mb / ram_limit) * 100))) if ram_mb > 0 else 0
+
+    db_mode = "PostgreSQL" if os.getenv("DATABASE_URL", "").startswith(("postgres://", "postgresql://")) else "SQLite"
+    db_ok, db_ms, db_err = True, 0, ""
+    t0 = time.monotonic()
+    try:
+        db.query(Product.id).first()
+        db_ms = int(round((time.monotonic() - t0) * 1000))
+    except Exception as exc:
+        db_ok = False
+        db_err = str(exc)[:120]
+
+    deploy_num = get_setting_str(db, "deploy_count", "1")
+    commit = (os.getenv("RENDER_GIT_COMMIT") or "").strip()
+    deploy_id = (os.getenv("RENDER_DEPLOY_ID") or "").strip()
+    short_build = commit[:7] if commit else (deploy_id[:10] if deploy_id else "Local/Live")
+
+    last_run_dt = MONITOR_STATS.get("last_run_at")
+    mon_ok = True
+    mon_ago = "Starting..."
+    if last_run_dt:
+        if last_run_dt.tzinfo is None:
+            last_run_dt = last_run_dt.replace(tzinfo=timezone.utc)
+        ago_s = max(0, int((now_utc - last_run_dt).total_seconds()))
+        mon_ago = f"{ago_s}s ago" if ago_s < 60 else (f"{ago_s // 60}m ago" if ago_s < 3600 else f"{ago_s // 3600}h ago")
+        if ago_s > 1800:
+            mon_ok = False
+
+    with _RENDER_LOG_LOCK:
+        snap = list(_RENDER_LOG_BUF)
+
+    err_cnt = sum(1 for r in snap if r["lvl"] in ("ERROR", "CRITICAL"))
+    warn_cnt = sum(1 for r in snap if r["lvl"] == "WARNING")
+
+    problems = []
+    if not db_ok:
+        problems.append(f"Database unreachable: {db_err}")
+    elif db_ms > 1500:
+        problems.append(f"Database slow response: {db_ms} ms")
+    if ram_mb >= 430:
+        problems.append(f"Critical RAM usage: {ram_mb} MB / 512 MB (OOM risk)")
+    elif ram_mb >= 360:
+        problems.append(f"High RAM usage: {ram_mb} MB / 512 MB")
+    if not mon_ok:
+        problems.append(f"Monitor loop delayed (last run {mon_ago})")
+    if MONITOR_STATS.get("last_error"):
+        problems.append(f"Last monitor error: {_scrub_render_secrets(str(MONITOR_STATS['last_error'])[:120])}")
+    if err_cnt > 0:
+        problems.append(f"{err_cnt} ERROR log(s) detected in current deploy")
+    if warn_cnt >= 10:
+        problems.append(f"{warn_cnt} WARNING log(s) in current deploy")
+
+    keys_now = _get_scraperapi_keys(db)
+    if not keys_now:
+        problems.append("No ScraperAPI keys configured")
+    else:
+        known_rem = [int(_KEY_LAST_REMAINING[k]) for k in keys_now if isinstance(_KEY_LAST_REMAINING.get(k), int)]
+        if known_rem and sum(known_rem) <= 0:
+            problems.append("All checked ScraperAPI keys have 0 credits left")
+
+    status = "CRITICAL" if (not db_ok or ram_mb >= 430 or err_cnt >= 5) else ("WARN" if problems else "HEALTHY")
+
+    # Filter logs by requested window / level / search keyword
+    flt_u = str(flt or "all").strip().lower()
+    q_low = str(q or "").strip().lower()
+    now_ep = time.time()
+    out_logs = []
+    for r in reversed(snap):
+        if flt_u == "err" and r["lvl"] not in ("ERROR", "CRITICAL", "WARNING"):
+            continue
+        if flt_u == "1h" and (now_ep - r["epoch"]) > 3600:
+            continue
+        if flt_u == "6h" and (now_ep - r["epoch"]) > 21600:
+            continue
+        clean_msg = _scrub_render_secrets(r["msg"])
+        if q_low and q_low not in clean_msg.lower() and q_low not in r["name"].lower() and q_low not in r["lvl"].lower():
+            continue
+        out_logs.append({"t": r["t"], "lvl": r["lvl"], "name": r["name"], "msg": clean_msg})
+        if len(out_logs) >= 180:
+            break
+
+    raw_lines = [f"[{x['t']}] [{x['lvl']}] [{x['name']}] {x['msg']}" for x in reversed(out_logs)]
+    header_txt = (
+        f"=== DMRX ALERT RENDER LOGS ===\n"
+        f"Deploy: #{deploy_num} ({short_build}) | Uptime: {uptime_s} | Status: {status}\n"
+        f"RAM: {ram_mb} MB / 512 MB ({ram_pct}%) | DB: {db_mode} ({db_ms}ms)\n"
+        f"Errors: {err_cnt} | Warnings: {warn_cnt} | Filter: {flt_u}\n"
+        f"==============================\n"
+    )
+    return {
+        "status": status,
+        "problems": problems,
+        "deploy_num": deploy_num,
+        "build": short_build,
+        "started_at": _RENDER_DEPLOY_START.astimezone(IST).strftime("%d %b · %I:%M %p IST").lstrip("0"),
+        "uptime": uptime_s,
+        "ram_mb": ram_mb,
+        "ram_pct": ram_pct,
+        "db_mode": db_mode,
+        "db_ok": db_ok,
+        "db_ms": db_ms,
+        "monitor_ago": mon_ago,
+        "monitor_ok": mon_ok,
+        "err_count": err_cnt,
+        "warn_count": warn_cnt,
+        "total_buffered": len(snap),
+        "logs": out_logs,
+        "raw_text": header_txt + ("\n".join(raw_lines) if raw_lines else "No matching Render logs in this deploy."),
+    }
+
 async def _notify_new_deploy(bot) -> None:
     """Sends a clean Telegram notification with persistent Deploy Counter whenever a new Render deploy goes live."""
     commit = (os.getenv("RENDER_GIT_COMMIT") or "").strip()
@@ -9417,6 +9594,7 @@ async def post_init(app: Application) -> None:
         plat_fees=_plat_fees,
         calc_bill=calculate_final_bill,
         history_json=get_history_data_json,
+        render_health=_collect_render_health,
     )
     logger.info("Registered Telegram bot slash commands & Mini App bridge.")
     await _notify_new_deploy(app.bot)

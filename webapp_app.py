@@ -322,6 +322,7 @@ def _serialize_log_row(lg, u_map=None) -> dict:
         "det": (lg.details or "")[:140],
         "cr": int(lg.credits_used or 0),
         "user": (u_map or {}).get(rcid, "") if rcid else "",
+        "url": lg.site_url or "",
     }
 
 
@@ -504,13 +505,13 @@ def _query_filtered_logs(db, params: dict, chat_id: int, is_adm: bool) -> dict:
     for r in all_rows:
         et = (r.event_type or "").upper()
         st = (r.status or "").upper()
-        if flt == "alerts" and not ("ALERT" in et or et in ("NOTIFY", "COUPON_ALERT")):
+        if flt == "alerts" and not ("ALERT" in et or et in ("NOTIFY", "COUPON_ALERT", "PRICE_DROP", "RESTOCK") or st == "ALERT"):
             continue
         if flt == "errors" and not (st in ("ERR", "ERROR", "FAIL") or et == "ERROR"):
             continue
-        if flt == "auto" and et not in ("AUTO_CHECK", "MONITOR", "CRON", "PRICE_CHECK"):
+        if flt == "auto" and et not in ("AUTO_CHECK", "CHECK_ALL", "MONITOR", "CRON", "PRICE_CHECK"):
             continue
-        if flt == "manual" and et in ("AUTO_CHECK", "MONITOR", "CRON", "PRICE_CHECK"):
+        if flt == "manual" and et in ("AUTO_CHECK", "CHECK_ALL", "MONITOR", "CRON", "PRICE_CHECK"):
             continue
         if q_kw:
             blob = f"{r.product_title or ''} {r.details or ''} {r.event_type or ''} {r.site_url or ''}".lower()
@@ -591,6 +592,7 @@ def _admin_payload(db) -> dict:
         "keys": key_rows,
         "pool_rem": total_rem,
         "proxies_count": len(proxies),
+        "proxies": [str(px) for px in proxies[:30]],
         "users": user_rows,
         "logs": log_rows,
         "log_stats": _compute_accurate_log_stats(db),
@@ -702,7 +704,7 @@ def _run_bg_scrape(chat_id: int, url: str, hint: str = "", trigger: str = "TRACK
 
 
 def _add(chat_id: int, body: dict) -> dict:
-    text = str(body.get("text") or "")[:2000]
+    text = str(body.get("text") or body.get("url") or "")[:2000]
     urls = extract_all_supported_urls(text)
     if not urls:
         raise ApiError("Valid Ajio / Myntra / Flipkart / Amazon link nahi mila.")
@@ -970,6 +972,8 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                     al.check_interval_min = _int(body, "mins", 1, 1440)
                 if "active" in body:
                     al.is_active = bool(body["active"])
+                    if al.is_active:
+                        al.snoozed_until = None
                 if "cpn_new" in body:
                     al.coupon_alert = bool(body["cpn_new"])
                 if "cpn_rem" in body:
@@ -984,9 +988,12 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 return 200, {"ok": True}
             if name == "alert/bulk":
                 op = str(body.get("op") or "").strip().lower()
-                if op not in ("pause", "resume"):
+                if op not in ("pause", "resume", "delete"):
                     raise ApiError("Invalid bulk op.")
-                db.query(Alert).filter(Alert.chat_id == chat_id).update({"is_active": op == "resume"})
+                if op == "delete":
+                    db.query(Alert).filter(Alert.chat_id == chat_id).delete()
+                else:
+                    db.query(Alert).filter(Alert.chat_id == chat_id).update({"is_active": op == "resume"})
                 db.commit()
                 add_activity_log(db, event_type="ALERT_BULK", status="INFO", details=f"{'▶️ Resumed' if op == 'resume' else '⏸️ Paused'} all alerts from Mini App", credits_used=0, chat_id=chat_id)
                 return 200, {"ok": True}
@@ -1074,11 +1081,16 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 save_fn = _CTX.get("save_keys")
                 if not chk_fn or not save_fn:
                     raise ApiError("Key prune unavailable.", 503)
+                db.close()
                 details = _run_coro(chk_fn(keys_now), timeout=45)
                 active_keys = [k_s for k_s, d_i in zip(keys_now, details) if bool(d_i.get("ok") and int(d_i.get("remaining") or 0) > 0)]
                 removed_cnt = len(keys_now) - len(active_keys)
                 if removed_cnt > 0:
-                    save_fn(db, active_keys)
+                    ldb = SessionLocal()
+                    try:
+                        save_fn(ldb, active_keys)
+                    finally:
+                        ldb.close()
                 return 200, {"ok": True, "removed": removed_cnt, "kept": len(active_keys)}
             if name == "admin/proxies/add":
                 _require_admin(chat_id)
@@ -1220,7 +1232,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                         "sav": int(it.get("coupon_savings") or max(0, p_val - pay_val)),
                         "sizes": sz_list[:10],
                         "img": str(it.get("image_url") or it.get("img") or ""),
-                        "url": str(it.get("url") or ""),
+                        "url": (lambda u, sk: ("https://www.ajio.com" + u) if u.startswith("/") else (u if u.startswith("http") else (f"https://www.ajio.com/p/{sk}" if sk else "")))(str(it.get("url") or it.get("pdp_url") or "").strip(), str(it.get("sku") or "").strip()),
                     })
 
                 cr_used = int(res.get("credits_used") or 0)
@@ -1251,6 +1263,14 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                     "next_page": int(res.get("next_page") or (start_page + 1)),
                     "has_more": bool(res.get("has_more")),
                 }
+            if name == "admin/render/health":
+                _require_admin(chat_id)
+                rh_fn = _CTX.get("render_health")
+                if not rh_fn:
+                    raise ApiError("Render health monitor unavailable.", 503)
+                flt = str(body.get("filter") or "all").strip().lower()
+                q_s = str(body.get("q") or "").strip()[:120]
+                return 200, rh_fn(db, flt=flt, q=q_s)
             if name == "admin/logs/clear":
                 _require_admin(chat_id)
                 db.query(ActivityLog).delete()
@@ -1282,145 +1302,148 @@ APP_HTML = r"""<!DOCTYPE html>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
 :root,body[data-theme="quant"]{
   --bg:#0b0e11;--header:#0f1318;--surface:#131722;--surface2:#1a1f2e;
-  --border:#262d3d;--text:#eaecef;--muted:#848e9c;
-  --accent:#00c853;--accent-fg:#031f0d;--pill-bg:rgba(0,200,83,.13);
-  --ok:#00c853;--warn:#f0b90b;--err:#f6465d;--thumb:#1a1f2e;
-  --r:8px;--rs:5px;--font:ui-monospace,SFMono-Regular,"JetBrains Mono",Menlo,Consolas,monospace;
+  --border:#262d3d;--text:#f1f5f9;--muted:#94a3b8;
+  --accent:#00c853;--accent-fg:#031f0d;--pill-bg:rgba(0,200,83,.15);
+  --ok:#00e676;--warn:#f59e0b;--err:#ff5252;--thumb:#1a1f2e;
+  --r:10px;--rs:7px;--font:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;
 }
 body[data-theme="swiss"]{
   --bg:#f4f4f5;--header:#ffffff;--surface:#ffffff;--surface2:#f8fafc;
-  --border:#e4e4e7;--text:#09090b;--muted:#71717a;
-  --accent:#09090b;--accent-fg:#ffffff;--pill-bg:#f4f4f5;
+  --border:#d4d4d8;--text:#09090b;--muted:#52525b;
+  --accent:#09090b;--accent-fg:#ffffff;--pill-bg:#e4e4e7;
   --ok:#15803d;--warn:#b45309;--err:#dc2626;--thumb:#f4f4f5;
-  --r:10px;--rs:7px;--font:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",sans-serif;
+  --r:10px;--rs:7px;--font:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;
 }
 body[data-theme="paper"]{
   --bg:#f7f5f0;--header:#fdfcf9;--surface:#ffffff;--surface2:#f5f3ee;
-  --border:#e5e0d8;--text:#1c1917;--muted:#78716c;
-  --accent:#ea580c;--accent-fg:#ffffff;--pill-bg:rgba(234,88,12,.11);
+  --border:#dfd9ce;--text:#1c1917;--muted:#57534e;
+  --accent:#ea580c;--accent-fg:#ffffff;--pill-bg:rgba(234,88,12,.13);
   --ok:#15803d;--warn:#c2410c;--err:#b91c1c;--thumb:#f5f3ee;
-  --r:12px;--rs:8px;--font:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",sans-serif;
+  --r:12px;--rs:8px;--font:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;
 }
-html,body{height:100%;background:var(--bg);color:var(--text);font-family:var(--font);font-size:13px;-webkit-font-smoothing:antialiased;overflow:hidden}
+html,body{height:100%;background:var(--bg);color:var(--text);font-family:var(--font);font-size:13px;font-weight:700;-webkit-font-smoothing:antialiased;overflow:hidden}
 .app{display:flex;flex-direction:column;height:100dvh;max-width:520px;margin:0 auto;background:var(--bg);position:relative;overflow:hidden}
 
 /* Sticky 1-Line Header */
-.hdr{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:9px 12px;background:var(--header);border-bottom:1px solid var(--border);flex-shrink:0}
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:9px 11px;background:var(--header);border-bottom:1px solid var(--border);flex-shrink:0}
 .hdr-l{display:flex;align-items:center;gap:7px;min-width:0}
-.logo{width:24px;height:24px;border-radius:var(--rs);background:var(--accent);color:var(--accent-fg);display:grid;place-items:center;font-weight:800;font-size:12px;flex-shrink:0}
-.brand{font-size:13.5px;font-weight:800;letter-spacing:-.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.logo{width:24px;height:24px;border-radius:var(--rs);background:var(--accent);color:var(--accent-fg);display:grid;place-items:center;font-weight:900;font-size:13px;flex-shrink:0}
+.brand{font-size:13.5px;font-weight:900;letter-spacing:-.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hdr-r{display:flex;align-items:center;gap:5px;flex-shrink:0}
-.cr-pill{font-size:10.5px;font-weight:700;font-variant-numeric:tabular-nums;padding:3px 7px;border-radius:999px;background:var(--pill-bg);color:var(--accent);border:1px solid var(--border);white-space:nowrap}
-.th-btn,.ic-btn{height:27px;padding:0 8px;border-radius:var(--rs);border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:10.5px;font-weight:700;cursor:pointer;white-space:nowrap;font-family:inherit}
-.ic-btn{width:27px;padding:0;display:grid;place-items:center;font-size:13px}
+.cr-pill{font-size:11px;font-weight:800;font-variant-numeric:tabular-nums;padding:4px 8px;border-radius:999px;background:var(--pill-bg);color:var(--accent);border:1px solid var(--border);white-space:nowrap;cursor:pointer;font-family:inherit}
+.th-btn,.ic-btn{height:28px;padding:0 8px;border-radius:var(--rs);border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:11px;font-weight:800;cursor:pointer;white-space:nowrap;font-family:inherit;display:inline-flex;align-items:center;justify-content:center}
+.ic-btn{width:28px;padding:0;font-size:14px}
 
-/* Main Scroll Area */
-.main{flex:1;overflow-y:auto;overflow-x:hidden;padding:10px 11px 16px;display:flex;flex-direction:column;gap:9px}
-.main::-webkit-scrollbar{width:3px}
-.main::-webkit-scrollbar-thumb{background:var(--border);border-radius:3px}
+/* Main Scroll Area — CRITICAL: every child flex-shrink:0 so NOTHING collapses/hides */
+.main,.sbody{flex:1;overflow-y:auto;overflow-x:hidden;padding:10px 11px 18px;display:flex;flex-direction:column;gap:9px}
+.main>*,.sbody>*{flex-shrink:0}
+.main::-webkit-scrollbar,.sbody::-webkit-scrollbar{width:3px}
+.main::-webkit-scrollbar-thumb,.sbody::-webkit-scrollbar-thumb{background:var(--border);border-radius:3px}
 
 /* Strict Single-Line Button Grids */
 .brow{display:grid;gap:6px;width:100%}
+.brow.c1{grid-template-columns:1fr}
 .brow.c2{grid-template-columns:repeat(2,minmax(0,1fr))}
 .brow.c3{grid-template-columns:repeat(3,minmax(0,1fr))}
 .brow.c4{grid-template-columns:repeat(4,minmax(0,1fr))}
 .brow.c5{grid-template-columns:repeat(5,minmax(0,1fr))}
-.btn{height:34px;border-radius:var(--rs);border:1px solid var(--border);background:var(--surface2);color:var(--text);font-size:11.5px;font-weight:700;padding:0 8px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:inline-flex;align-items:center;justify-content:center;gap:4px;font-family:inherit;transition:opacity .12s}
-.btn:active{opacity:.75}
-.btn.sm{height:29px;font-size:11px;padding:0 6px}
+.btn{height:35px;border-radius:var(--rs);border:1px solid var(--border);background:var(--surface2);color:var(--text);font-size:11.5px;font-weight:800;padding:0 8px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:inline-flex;align-items:center;justify-content:center;gap:4px;font-family:inherit;transition:opacity .12s}
+.btn:active{opacity:.72}
+.btn.sm{height:30px;font-size:11px;padding:0 6px}
 .btn.pri{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}
-.btn.ok{color:var(--ok);border-color:rgba(0,200,83,.35)}
-.btn.err{color:var(--err);border-color:rgba(246,70,93,.35)}
+.btn.ok{color:var(--ok);border-color:var(--ok)}
+.btn.err{color:var(--err);border-color:var(--err)}
 .btn:disabled{opacity:.45;cursor:not-allowed}
 
-/* Inputs & Chips */
-.irow{display:flex;gap:6px;width:100%}
-.inp,.sel,.ta{width:100%;min-width:0;height:35px;border-radius:var(--rs);border:1px solid var(--border);background:var(--surface);color:var(--text);padding:0 10px;font-size:12px;outline:none;font-family:inherit}
-.ta{height:76px;padding:8px 10px;resize:vertical}
-.inp::placeholder,.ta::placeholder{color:var(--muted)}
-.chips{display:flex;gap:5px;overflow-x:auto;scrollbar-width:none;padding-bottom:1px}
+/* Inputs & Horizontal Chips */
+.irow{display:flex;gap:6px;width:100%;align-items:center}
+.inp,.sel,.ta{width:100%;min-width:0;height:36px;border-radius:var(--rs);border:1px solid var(--border);background:var(--surface);color:var(--text);padding:0 10px;font-size:12px;font-weight:700;outline:none;font-family:inherit}
+.ta{height:78px;padding:8px 10px;resize:vertical}
+.inp::placeholder,.ta::placeholder{color:var(--muted);font-weight:600}
+.chips{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;padding:2px 0;min-height:32px;align-items:center}
 .chips::-webkit-scrollbar{display:none}
-.chip{flex:0 0 auto;height:27px;padding:0 10px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--muted);font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap;font-family:inherit}
+.chip{flex:0 0 auto;height:28px;padding:0 11px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:11px;font-weight:800;cursor:pointer;white-space:nowrap;font-family:inherit}
 .chip.on{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}
 
 /* Clean Tap-to-Open Product Card */
 .dcard{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:10px;display:flex;gap:10px;cursor:pointer;transition:border-color .12s}
 .dcard:active{border-color:var(--accent)}
-.dthumb{width:64px;height:78px;border-radius:var(--rs);background:var(--thumb);border:1px solid var(--border);flex-shrink:0;position:relative;overflow:hidden;display:grid;place-items:center}
+.dthumb{width:66px;height:80px;border-radius:var(--rs);background:var(--thumb);border:1px solid var(--border);flex-shrink:0;position:relative;overflow:hidden;display:grid;place-items:center}
 .dthumb img{width:100%;height:100%;object-fit:cover;display:block}
-.dplat{position:absolute;bottom:3px;left:3px;right:3px;text-align:center;font-size:8.5px;font-weight:800;letter-spacing:.04em;padding:1px 3px;border-radius:3px;background:rgba(0,0,0,.72);color:#fff;text-transform:uppercase}
+.dplat{position:absolute;bottom:3px;left:3px;right:3px;text-align:center;font-size:8.5px;font-weight:900;letter-spacing:.04em;padding:1px 3px;border-radius:3px;background:rgba(0,0,0,.78);color:#fff;text-transform:uppercase}
 .dinfo{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:space-between;gap:3px}
 .dtop{display:flex;align-items:center;justify-content:space-between;gap:6px}
-.dbrand{font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.fresh{font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;color:var(--ok);white-space:nowrap;flex-shrink:0}
+.dbrand{font-size:10.5px;font-weight:900;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fresh{font-size:10px;font-weight:800;font-variant-numeric:tabular-nums;color:var(--ok);white-space:nowrap;flex-shrink:0}
 .fresh.stale{color:var(--warn)}
-.dtitle{font-size:12.5px;font-weight:700;line-height:1.28;color:var(--text);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.dtitle{font-size:12.5px;font-weight:800;line-height:1.28;color:var(--text);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .dprow{display:flex;align-items:baseline;justify-content:space-between;gap:6px}
 .dprices{display:flex;align-items:baseline;gap:5px;font-variant-numeric:tabular-nums;white-space:nowrap}
-.pnow{font-size:14.5px;font-weight:800;color:var(--text)}
-.pmrp{font-size:10.5px;color:var(--muted);text-decoration:line-through}
-.poff{font-size:10.5px;font-weight:700;color:var(--ok)}
-.netpill{font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;background:var(--pill-bg);color:var(--accent);white-space:nowrap;font-variant-numeric:tabular-nums}
+.pnow{font-size:15px;font-weight:900;color:var(--text)}
+.pmrp{font-size:11px;font-weight:700;color:var(--muted);text-decoration:line-through}
+.poff{font-size:11px;font-weight:800;color:var(--ok)}
+.netpill{font-size:10.5px;font-weight:800;padding:2px 7px;border-radius:5px;background:var(--pill-bg);color:var(--accent);white-space:nowrap;font-variant-numeric:tabular-nums}
 .dfoot{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:1px}
-.szmini{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.taphint{font-size:10.5px;font-weight:700;color:var(--accent);white-space:nowrap;flex-shrink:0}
+.szmini{font-size:11px;font-weight:700;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.taphint{font-size:11px;font-weight:800;color:var(--accent);white-space:nowrap;flex-shrink:0}
 
 /* Cards, Stats, Bill, Timeline */
 .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:11px;display:flex;flex-direction:column;gap:8px}
 .chead{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.ctitle{font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
-.mpill{font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;padding:2px 7px;border-radius:999px;background:var(--pill-bg);color:var(--accent);white-space:nowrap}
+.ctitle{font-size:11.5px;font-weight:900;text-transform:uppercase;letter-spacing:.04em;color:var(--text)}
+.mpill{font-size:10.5px;font-weight:800;font-variant-numeric:tabular-nums;padding:2px 8px;border-radius:999px;background:var(--pill-bg);color:var(--accent);white-space:nowrap}
 .sgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
 .sgrid.c4{grid-template-columns:repeat(4,minmax(0,1fr))}
 .sbox{background:var(--surface2);border:1px solid var(--border);border-radius:var(--rs);padding:6px 7px}
-.slbl{font-size:9.5px;color:var(--muted);text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.sval{font-size:12.5px;font-weight:800;font-variant-numeric:tabular-nums;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.bill{display:flex;flex-direction:column;gap:5px;font-size:12px;font-variant-numeric:tabular-nums}
+.slbl{font-size:9.5px;font-weight:800;color:var(--muted);text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sval{font-size:13px;font-weight:900;font-variant-numeric:tabular-nums;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bill{display:flex;flex-direction:column;gap:5px;font-size:12px;font-weight:700;font-variant-numeric:tabular-nums}
 .bline{display:flex;justify-content:space-between;gap:8px;color:var(--muted)}
-.bline b{color:var(--text)}
+.bline b{color:var(--text);font-weight:800}
 .bline.ok b{color:var(--ok)}
-.btot{border-top:1px dashed var(--border);padding-top:6px;margin-top:2px;display:flex;justify-content:space-between;font-size:13.5px;font-weight:800;color:var(--text)}
+.btot{border-top:1px dashed var(--border);padding-top:7px;margin-top:2px;display:flex;justify-content:space-between;font-size:14px;font-weight:900;color:var(--text)}
 
-/* Inline SVG Price History Chart */
-.cwrap{width:100%;height:152px;background:var(--surface2);border:1px solid var(--border);border-radius:var(--rs);padding:8px;position:relative;touch-action:none}
-.csvg{width:100%;height:100%;display:block}
-.ctip{position:absolute;top:6px;right:8px;font-size:10.5px;font-weight:700;font-variant-numeric:tabular-nums;background:var(--surface);border:1px solid var(--border);padding:2px 7px;border-radius:4px;color:var(--text);pointer-events:none}
+/* Inline Interactive Price History Chart with Vertical Crosshair Line */
+.cwrap{width:100%;height:164px;background:var(--surface2);border:1px solid var(--border);border-radius:var(--rs);padding:26px 8px 8px;position:relative;touch-action:none;user-select:none}
+.csvg{width:100%;height:100%;display:block;overflow:visible}
+.ctip{position:absolute;top:5px;left:8px;right:8px;display:flex;justify-content:space-between;align-items:center;font-size:11px;font-weight:900;font-variant-numeric:tabular-nums;color:var(--text);pointer-events:none}
+.ctip-pill{background:var(--surface);border:1px solid var(--accent);padding:2px 8px;border-radius:5px;color:var(--text)}
 
 /* Timeline & Log Items */
-.tli{border-left:2px solid var(--border);padding:2px 0 2px 9px;display:flex;flex-direction:column;gap:2px}
+.tli{border-left:3px solid var(--border);padding:3px 0 3px 9px;display:flex;flex-direction:column;gap:2px}
 .tli.live{border-left-color:var(--ok)}
 .tli.oos{border-left-color:var(--err)}
 .tli.warn{border-left-color:var(--warn)}
-.tli-top{display:flex;justify-content:space-between;gap:6px;font-size:11.5px;font-weight:700}
-.tli-sub{font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums;line-height:1.35;word-break:break-word}
-.log-row{cursor:pointer;padding:6px 8px;border-radius:var(--rs);background:var(--surface2);border:1px solid var(--border);border-left:3px solid var(--ok);display:flex;flex-direction:column;gap:2px}
+.tli-top{display:flex;justify-content:space-between;gap:6px;font-size:12px;font-weight:800}
+.tli-sub{font-size:11px;font-weight:700;color:var(--muted);font-variant-numeric:tabular-nums;line-height:1.35;word-break:break-word}
+.log-row{cursor:pointer;padding:8px 9px;border-radius:var(--rs);background:var(--surface2);border:1px solid var(--border);border-left:3px solid var(--ok);display:flex;flex-direction:column;gap:3px}
 .log-row.err{border-left-color:var(--err)}
 .log-row.warn{border-left-color:var(--warn)}
 
 /* Full-Screen Detail Sheet & Modal */
 .sheet{position:absolute;inset:0;background:var(--bg);z-index:30;display:flex;flex-direction:column}
 .shead{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 11px;background:var(--header);border-bottom:1px solid var(--border);flex-shrink:0}
-.stitle{font-size:12.5px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;text-align:center}
-.sbody{flex:1;overflow-y:auto;overflow-x:hidden;padding:11px;display:flex;flex-direction:column;gap:10px}
-.mback{position:absolute;inset:0;background:rgba(0,0,0,.62);z-index:45;display:flex;align-items:flex-end;justify-content:center}
-.mcard{width:100%;max-height:84dvh;background:var(--surface);border-top:1px solid var(--border);border-radius:16px 16px 0 0;display:flex;flex-direction:column;overflow:hidden}
-.mhead{display:flex;align-items:center;justify-content:space-between;padding:11px 13px;border-bottom:1px solid var(--border)}
-.mbody{padding:12px 13px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:9px}
+.stitle{font-size:13px;font-weight:900;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;text-align:center}
+.mback{position:absolute;inset:0;background:rgba(0,0,0,.66);z-index:45;display:flex;align-items:flex-end;justify-content:center}
+.mcard{width:100%;max-height:86dvh;background:var(--surface);border-top:1px solid var(--border);border-radius:16px 16px 0 0;display:flex;flex-direction:column;overflow:hidden}
+.mhead{display:flex;align-items:center;justify-content:space-between;padding:11px 13px;border-bottom:1px solid var(--border);flex-shrink:0}
+.mbody{padding:12px 13px 20px;overflow-y:auto;display:flex;flex-direction:column;gap:9px}
+.mbody>*{flex-shrink:0}
 
 /* Bottom Single-Line Dock */
 .dock{display:grid;background:var(--header);border-top:1px solid var(--border);padding:5px 6px calc(6px + env(safe-area-inset-bottom,0px));gap:4px;flex-shrink:0}
 .dock.c5{grid-template-columns:repeat(5,minmax(0,1fr))}
 .dock.c4{grid-template-columns:repeat(4,minmax(0,1fr))}
-.dbtn{border:none;background:transparent;color:var(--muted);border-radius:var(--rs);padding:5px 2px;display:flex;flex-direction:column;align-items:center;gap:2px;cursor:pointer;font-size:10px;font-weight:700;white-space:nowrap;font-family:inherit}
+.dbtn{border:none;background:transparent;color:var(--muted);border-radius:var(--rs);padding:5px 2px;display:flex;flex-direction:column;align-items:center;gap:2px;cursor:pointer;font-size:10.5px;font-weight:800;white-space:nowrap;font-family:inherit}
 .dbtn .di{font-size:15px;line-height:1}
 .dbtn.on{background:var(--pill-bg);color:var(--accent)}
 
-.empty{text-align:center;color:var(--muted);padding:26px 12px;font-size:12px}
-.toast{position:absolute;bottom:64px;left:50%;transform:translateX(-50%);background:#111318;color:#fff;border:1px solid var(--accent);padding:7px 13px;border-radius:999px;font-size:11.5px;font-weight:700;white-space:nowrap;z-index:60;opacity:0;pointer-events:none;transition:opacity .16s;max-width:92%;overflow:hidden;text-overflow:ellipsis}
+.empty{text-align:center;color:var(--muted);padding:22px 12px;font-size:12px;font-weight:700}
+.toast{position:absolute;bottom:64px;left:50%;transform:translateX(-50%);background:#111318;color:#fff;border:1px solid var(--accent);padding:8px 14px;border-radius:999px;font-size:12px;font-weight:800;white-space:nowrap;z-index:60;opacity:0;pointer-events:none;transition:opacity .16s;max-width:92%;overflow:hidden;text-overflow:ellipsis}
 .toast.show{opacity:1}
 .hide{display:none!important}
-.lbl{font-size:10.5px;font-weight:700;color:var(--muted);text-transform:uppercase;margin-bottom:3px;display:block}
-.chkrow{display:flex;align-items:center;justify-content:space-between;padding:7px 9px;background:var(--surface2);border:1px solid var(--border);border-radius:var(--rs);font-size:12px;font-weight:600}
+.lbl{font-size:10.5px;font-weight:800;color:var(--muted);text-transform:uppercase;margin-bottom:3px;display:block}
+.chkrow{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;background:var(--surface2);border:1px solid var(--border);border-radius:var(--rs);font-size:12px;font-weight:800}
 </style>
 </head>
 <body data-theme="quant">
@@ -1431,8 +1454,9 @@ html,body{height:100%;background:var(--bg);color:var(--text);font-family:var(--f
       <div class="brand">DMRX ALERT</div>
     </div>
     <div class="hdr-r">
-      <span class="cr-pill" id="crPill">...</span>
-      <button class="th-btn" id="thBtn">Quant</button>
+      <button class="cr-pill" id="crPill" title="Open Credit Store">...</button>
+      <button class="ic-btn" id="darkToggle" title="Dark / Light Mode">☀️</button>
+      <button class="th-btn" id="thBtn" title="Switch Style">Quant</button>
       <button class="ic-btn" id="refAllBtn" title="Sync">↻</button>
     </div>
   </header>
@@ -1443,14 +1467,12 @@ html,body{height:100%;background:var(--bg);color:var(--text);font-family:var(--f
 
   <nav class="dock c4" id="dock"></nav>
 
-  <!-- Product Detail Full Sheet -->
   <section class="sheet hide" id="detailSheet"></section>
 
-  <!-- Bottom Modal (Alert Editor / Coupons / Colours / Log Detail / User Links / Add Keys) -->
   <div class="mback hide" id="modalBack">
     <div class="mcard">
       <div class="mhead">
-        <strong id="modalTitle" style="font-size:13px">Details</strong>
+        <strong id="modalTitle" style="font-size:13.5px;font-weight:900">Details</strong>
         <button class="btn sm" id="modalClose" style="width:auto;padding:0 10px">✕</button>
       </div>
       <div class="mbody" id="modalBody"></div>
@@ -1465,11 +1487,12 @@ const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : 
 if (tg) { try { tg.ready(); tg.expand(); } catch(e){} }
 
 const THEMES = [
-  { id: 'quant', label: 'Quant' },
-  { id: 'swiss', label: 'Swiss' },
-  { id: 'paper', label: 'Paper' }
+  { id: 'quant', label: 'Quant', dark: true },
+  { id: 'paper', label: 'Paper', dark: false },
+  { id: 'swiss', label: 'Swiss', dark: false }
 ];
 let themeIdx = 0;
+let lastLightIdx = 1;
 try {
   const saved = localStorage.getItem('dmrx_theme');
   const idx = THEMES.findIndex(t => t.id === saved);
@@ -1478,9 +1501,12 @@ try {
 
 function applyTheme() {
   const t = THEMES[themeIdx];
+  if (!t.dark) lastLightIdx = themeIdx;
   document.body.setAttribute('data-theme', t.id);
   const b = document.getElementById('thBtn');
   if (b) b.textContent = t.label;
+  const dm = document.getElementById('darkToggle');
+  if (dm) dm.textContent = t.dark ? '☀️' : '🌙';
   try { localStorage.setItem('dmrx_theme', t.id); } catch(e){}
 }
 applyTheme();
@@ -1498,14 +1524,12 @@ const S = {
   detailAnLoading: false,
   detailAnScope: 'auto',
   detailAnTab: 'all',
-  // Ajio search state
   sq: '', smin: '', smax: '', ssz: '', ssort: 'prce-asc', scpn: false, sbrand: '',
   sres: null, sloading: false,
-  // Logs state
   lrange: 'today', ldate: '', lflt: 'all', lq: '', lpage: 1, luid: 0, luidName: '',
   ldata: null, lloading: false,
-  // Admin subtab
-  admSub: 'keys'
+  admSub: 'keys',
+  rflt: 'all', rq: '', rdata: null, rloading: false
 };
 
 let _toastT = null;
@@ -1515,15 +1539,20 @@ function toast(msg) {
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(_toastT);
-  _toastT = setTimeout(() => el.classList.remove('show'), 2200);
+  _toastT = setTimeout(() => el.classList.remove('show'), 2300);
 }
-
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 function inr(n) {
   const v = Number(n || 0);
   return '₹' + Math.round(v).toLocaleString('en-IN');
+}
+function liveSizes(p) {
+  return (p.sizes || []).map(s => (typeof s === 'string' ? { size: s, in: true } : s)).filter(s => s && s.in && s.size).map(s => String(s.size));
+}
+function oosSizes(p) {
+  return (p.sizes || []).map(s => (typeof s === 'string' ? { size: s, in: true } : s)).filter(s => s && !s.in && s.size).map(s => String(s.size));
 }
 function copyText(txt, msg) {
   try {
@@ -1582,13 +1611,13 @@ async function loadData(silent = false) {
 
 function updateHeader() {
   const d = S.data || {};
-  const u = d.user || {};
+  const cr = d.credits || {};
   const pill = document.getElementById('crPill');
   if (d.is_admin && d.admin) {
-    const rem = (d.admin.keys || []).reduce((a, k) => a + (Number(k.rem) || 0), 0);
-    pill.textContent = rem > 0 ? rem.toLocaleString('en-IN') + ' cr' : (u.cr_today || 0) + ' cr';
+    const rem = Number(d.admin.pool_rem || 0) || (d.admin.keys || []).reduce((a, k) => a + (Number(k.rem) || 0), 0);
+    pill.textContent = rem > 0 ? rem.toLocaleString('en-IN') + ' cr' : (cr.used || 0) + ' cr';
   } else {
-    pill.textContent = (u.cr_today || 0) + ' cr today';
+    pill.textContent = (cr.used || 0) + (cr.limit > 0 ? '/' + cr.limit : '') + ' cr';
   }
 }
 
@@ -1617,7 +1646,7 @@ function renderMain() {
 }
 
 /* ==================== 1. DEALS TAB ==================== */
-function viewDeals() {
+function renderDealsCards() {
   const prods = (S.data.products || []).filter(p => {
     if (S.plat !== 'all' && p.store !== S.plat) return false;
     if (S.q) {
@@ -1626,17 +1655,9 @@ function viewDeals() {
     }
     return true;
   });
-  return `
-    <div class="irow">
-      <input class="inp" id="dealSearch" placeholder="Search deals or paste URL to track..." value="${esc(S.q)}">
-      <button class="btn pri" style="width:74px;flex-shrink:0" data-act="openTrackModal">+ Track</button>
-    </div>
-    <div class="chips">
-      ${[['all','All'],['ajio','Ajio'],['myntra','Myntra'],['flipkart','Flipkart'],['amazon','Amazon']].map(([k,lbl]) => `
-        <button class="chip ${S.plat === k ? 'on' : ''}" data-plat="${k}">${lbl}</button>
-      `).join('')}
-    </div>
-    ${!prods.length ? `<div class="empty">Koi tracked product nahi mila. Upar <b>+ Track</b> dabake link add karo.</div>` : prods.map(p => `
+  return !prods.length ? `<div class="empty">Koi tracked product nahi mila. Upar <b>+ Track</b> dabake link add karo.</div>` : prods.map(p => {
+    const lsz = liveSizes(p);
+    return `
       <div class="dcard" data-open-deal="${p.id}">
         <div class="dthumb">
           ${p.img ? `<img src="${esc(p.img)}" loading="lazy" alt="">` : '<span style="font-size:22px">🛍️</span>'}
@@ -1657,16 +1678,31 @@ function viewDeals() {
             <span class="netpill">Net ${inr(p.pay)}</span>
           </div>
           <div class="dfoot">
-            <span class="szmini">${p.oos ? '⛔ Out of Stock' : ('Sizes: ' + ((p.sizes || []).slice(0, 5).join(', ') || 'In Stock'))}${p.low > 0 && p.price <= p.low ? ' · 🏆 ATL' : ''}</span>
+            <span class="szmini">${p.oos ? '⛔ Out of Stock' : ('Sizes: ' + (lsz.slice(0, 5).join(', ') || 'In Stock'))}${p.low > 0 && p.price <= p.low ? ' · 🏆 ATL' : ''}</span>
             <span class="taphint">Details ›</span>
           </div>
         </div>
       </div>
-    `).join('')}
+    `;
+  }).join('');
+}
+
+function viewDeals() {
+  return `
+    <div class="irow">
+      <input class="inp" id="dealSearch" placeholder="Search deals or paste URL..." value="${esc(S.q)}">
+      <button class="btn pri" style="width:76px;flex-shrink:0" data-act="openTrackModal">+ Track</button>
+    </div>
+    <div class="chips">
+      ${[['all','All'],['ajio','Ajio'],['myntra','Myntra'],['flipkart','Flipkart'],['amazon','Amazon']].map(([k,lbl]) => `
+        <button class="chip ${S.plat === k ? 'on' : ''}" data-plat="${k}">${lbl}</button>
+      `).join('')}
+    </div>
+    <div id="dealsList" style="display:flex;flex-direction:column;gap:9px">${renderDealsCards()}</div>
   `;
 }
 
-/* ==================== PRODUCT DETAIL SHEET (INLINE CHART + WORKING BUTTONS) ==================== */
+/* ==================== PRODUCT DETAIL SHEET (INLINE SCRUBBABLE CHART + ALL WORKING BUTTONS) ==================== */
 async function openDeal(pid, scrollToAnalytics = false) {
   S.detailPid = pid;
   S.detailHist = null;
@@ -1676,7 +1712,6 @@ async function openDeal(pid, scrollToAnalytics = false) {
   document.getElementById('detailSheet').classList.remove('hide');
   renderDetailSheet();
 
-  // Fetch Inline Price History & Detail Analytics in parallel!
   const al = (S.data.alerts || []).find(a => a.pid === pid);
   const aid = al ? al.id : 0;
   Promise.allSettled([
@@ -1705,69 +1740,81 @@ function filterHistoryPoints(pts, range) {
   if (range === 'All') return pts;
   const nowMs = Date.now();
   const winMap = { '24H': 86400e3, '7D': 7 * 86400e3, '30D': 30 * 86400e3, '90D': 90 * 86400e3 };
-  const ms = winMap[range] || 30 * 86400e3;
-  const cut = nowMs - ms;
+  const cut = nowMs - (winMap[range] || 30 * 86400e3);
   const sub = pts.filter(pt => (Number(pt.t) < 1e12 ? Number(pt.t) * 1000 : Number(pt.t)) >= cut);
   return sub.length >= 2 ? sub : pts.slice(-Math.min(pts.length, range === '24H' ? 12 : 30));
 }
 
 function fmtPtDate(t) {
   const ms = Number(t) < 1e12 ? Number(t) * 1000 : Number(t);
-  const d = new Date(ms);
-  return d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true });
+  return new Date(ms).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true });
 }
 
+let _chartCoords = [];
 function buildInlineChart(pts) {
+  _chartCoords = [];
   if (!pts || !pts.length) {
     return '<div class="empty" style="padding:18px 8px">Price history points abhi collect ho rahe hain.</div>';
   }
-  const w = 320, h = 128, pad = 10;
+  const w = 320, h = 124, pad = 10;
   const vals = pts.map(p => Number(p.sp || 0)).filter(v => v > 0);
   if (!vals.length) return '<div class="empty" style="padding:18px 8px">No valid price points yet.</div>';
   const min = Math.min(...vals);
   const max = Math.max(...vals);
+  const flat = (max === min);
   const span = Math.max(1, max - min);
   const coords = pts.map((p, i) => {
     const x = pad + (i / Math.max(1, pts.length - 1)) * (w - pad * 2);
-    const y = h - pad - ((Number(p.sp) - min) / span) * (h - pad * 2.5);
+    const y = flat ? (h / 2) : (h - pad - ((Number(p.sp) - min) / span) * (h - pad * 2.2));
     return { x, y, sp: Number(p.sp), t: p.t };
   });
+  _chartCoords = coords;
   const line = coords.map((c, i) => (i === 0 ? 'M' : 'L') + c.x.toFixed(1) + ',' + c.y.toFixed(1)).join(' ');
   const area = line + ` L${coords[coords.length - 1].x.toFixed(1)},${h - pad} L${coords[0].x.toFixed(1)},${h - pad} Z`;
   const last = coords[coords.length - 1];
   const accent = getComputedStyle(document.body).getPropertyValue('--accent').trim() || '#00c853';
   return `
     <div class="cwrap" id="chartBox">
-      <span class="ctip" id="chartTip">${inr(last.sp)} · ${esc(fmtPtDate(last.t))}</span>
+      <div class="ctip">
+        <span style="color:var(--muted);font-size:10px">← Slide Graph →</span>
+        <span class="ctip-pill" id="chartTip">${inr(last.sp)} · ${esc(fmtPtDate(last.t))}</span>
+      </div>
       <svg class="csvg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
         <defs>
           <linearGradient id="dmrxG" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="${accent}" stop-opacity="0.28"/>
+            <stop offset="0%" stop-color="${accent}" stop-opacity="0.30"/>
             <stop offset="100%" stop-color="${accent}" stop-opacity="0"/>
           </linearGradient>
         </defs>
-        <line x1="${pad}" y1="${pad}" x2="${w-pad}" y2="${pad}" stroke="currentColor" stroke-opacity="0.09" stroke-dasharray="3 3"/>
-        <line x1="${pad}" y1="${(h/2).toFixed(0)}" x2="${w-pad}" y2="${(h/2).toFixed(0)}" stroke="currentColor" stroke-opacity="0.09" stroke-dasharray="3 3"/>
+        <line x1="${pad}" y1="${pad}" x2="${w-pad}" y2="${pad}" stroke="currentColor" stroke-opacity="0.1" stroke-dasharray="3 3"/>
+        <line x1="${pad}" y1="${(h/2).toFixed(0)}" x2="${w-pad}" y2="${(h/2).toFixed(0)}" stroke="currentColor" stroke-opacity="0.1" stroke-dasharray="3 3"/>
         <path d="${area}" fill="url(#dmrxG)"/>
-        <path d="${line}" fill="none" stroke="${accent}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
-        <circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="4.2" fill="${accent}"/>
+        <path d="${line}" fill="none" stroke="${accent}" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+        <line id="scrubLine" x1="${last.x.toFixed(1)}" y1="${pad}" x2="${last.x.toFixed(1)}" y2="${h - pad}" stroke="${accent}" stroke-width="1.5" stroke-dasharray="3 3" opacity="0.9"/>
+        <circle id="scrubDot" cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="5" fill="${accent}" stroke="var(--surface)" stroke-width="2"/>
       </svg>
     </div>
   `;
 }
 
-function bindChartScrub(pts) {
+function bindChartScrub() {
   const box = document.getElementById('chartBox');
   const tip = document.getElementById('chartTip');
-  if (!box || !tip || !pts || !pts.length) return;
+  const sLine = document.getElementById('scrubLine');
+  const sDot = document.getElementById('scrubDot');
+  if (!box || !tip || !_chartCoords.length) return;
   const upd = (clientX) => {
     const r = box.getBoundingClientRect();
     const pct = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
-    const idx = Math.min(pts.length - 1, Math.round(pct * (pts.length - 1)));
-    const pt = pts[idx];
+    const idx = Math.min(_chartCoords.length - 1, Math.round(pct * (_chartCoords.length - 1)));
+    const pt = _chartCoords[idx];
     tip.textContent = `${inr(pt.sp)} · ${fmtPtDate(pt.t)}`;
+    if (sLine) { sLine.setAttribute('x1', pt.x.toFixed(1)); sLine.setAttribute('x2', pt.x.toFixed(1)); }
+    if (sDot) { sDot.setAttribute('cx', pt.x.toFixed(1)); sDot.setAttribute('cy', pt.y.toFixed(1)); }
   };
-  box.onpointermove = (e) => upd(e.clientX);
+  box.onpointerdown = (e) => { upd(e.clientX); };
+  box.onpointermove = (e) => { if (e.buttons > 0 || e.pointerType === 'mouse') upd(e.clientX); };
+  box.ontouchstart = (e) => { if (e.touches && e.touches[0]) upd(e.touches[0].clientX); };
   box.ontouchmove = (e) => { if (e.touches && e.touches[0]) upd(e.touches[0].clientX); };
 }
 
@@ -1776,6 +1823,8 @@ function renderDetailSheet() {
   const p = (S.data && S.data.products || []).find(x => x.id === S.detailPid);
   if (!p) { closeDeal(); return; }
   const al = (S.data.alerts || []).find(a => a.pid === p.id);
+  const lsz = liveSizes(p);
+  const osz = oosSizes(p);
   const h = S.detailHist || {};
   const ptsAll = h.points || [];
   const ptsView = filterHistoryPoints(ptsAll, S.detailHistRange);
@@ -1788,27 +1837,30 @@ function renderDetailSheet() {
   let anHTML = '<div class="empty" style="padding:14px">Loading stock & coupon timelines...</div>';
   if (!S.detailAnLoading && an) {
     const tabs = [['all','All'],['sizes','Sizes'],['coupons','Coupons'],['price','Price']];
+    const szs = an.sizes || [];
+    const cps = an.coupons || [];
+    const prs = an.prices || [];
+    const evs = an.events || [];
     let inner = '';
+
     if (S.detailAnTab === 'all' || S.detailAnTab === 'sizes') {
-      const szs = an.size_timelines || [];
       inner += `<div class="ctitle" style="margin-top:4px">📦 Size Stock Timeline (${szs.length})</div>`;
       inner += !szs.length ? '<div class="tli-sub">Abhi size timeline record nahi hua.</div>' : szs.map(s => `
         <div class="tli ${s.live ? 'live' : 'oos'}">
           <div class="tli-top">
             <span>${s.target ? '🎯 ' : ''}Size ${esc(s.size)} · ${s.live ? '🟢 LIVE' : '⛔ OOS'}</span>
-            <span style="font-size:10px;color:var(--muted)">${s.in_cnt}× in · ${s.out_cnt}× out</span>
+            <span style="font-size:10.5px;color:var(--muted)">${s.in_cnt}× in · ${s.out_cnt}× out</span>
           </div>
-          <div class="tli-sub">Live total: <b>${esc(s.total || '0m')}</b></div>
-          ${(s.wins || []).slice(0, S.detailAnTab === 'sizes' ? 12 : 2).map(w => `
+          <div class="tli-sub">Status: <b style="color:var(--text)">${esc(s.status || '')}</b> · Live total: <b style="color:var(--text)">${esc(s.total || '0m')}</b></div>
+          ${(s.wins || []).slice(0, S.detailAnTab === 'sizes' ? 12 : 3).map(w => `
             <div class="tli-sub">↳ ${esc(w.start)} → ${esc(w.end)} (${esc(w.dur)})</div>
           `).join('')}
         </div>
       `).join('');
     }
     if (S.detailAnTab === 'all' || S.detailAnTab === 'coupons') {
-      const cps = an.coupons || [];
       inner += `<div class="ctitle" style="margin-top:6px">🎟️ Coupon Timeline (${cps.length})</div>`;
-      inner += !cps.length ? '<div class="tli-sub">No coupon history yet.</div>' : cps.slice(0, S.detailAnTab === 'coupons' ? 15 : 3).map(c => `
+      inner += !cps.length ? '<div class="tli-sub">No coupon history yet.</div>' : cps.slice(0, S.detailAnTab === 'coupons' ? 15 : 4).map(c => `
         <div class="tli ${c.active ? 'live' : 'warn'}">
           <div class="tli-top">
             <span>${esc(c.code)} · -${inr(c.sav)} (${inr(c.pay)})</span>
@@ -1819,21 +1871,26 @@ function renderDetailSheet() {
       `).join('');
     }
     if (S.detailAnTab === 'all' || S.detailAnTab === 'price') {
-      const prs = an.price_levels || [];
       inner += `<div class="ctitle" style="margin-top:6px">💰 Price Levels (${prs.length})</div>`;
-      inner += !prs.length ? '<div class="tli-sub">No price changes recorded yet.</div>' : prs.slice(0, S.detailAnTab === 'price' ? 15 : 4).map(pr => `
+      inner += !prs.length ? '<div class="tli-sub">No price changes recorded yet.</div>' : prs.slice(0, S.detailAnTab === 'price' ? 15 : 5).map(pr => `
         <div class="tli">
-          <div class="tli-top"><span>${inr(pr.price)}</span><span style="font-size:10px;color:var(--muted)">${esc(pr.dur)}</span></div>
+          <div class="tli-top"><span>${inr(pr.price)}${pr.diff ? (pr.diff < 0 ? ' (↓' + inr(Math.abs(pr.diff)) + ')' : ' (↑' + inr(pr.diff) + ')') : (pr.initial ? ' (start)' : '')}</span><span style="font-size:10.5px;color:var(--muted)">${esc(pr.dur)}</span></div>
           <div class="tli-sub">${esc(pr.start)} → ${esc(pr.end)}</div>
         </div>
       `).join('');
     }
-    if (S.detailAnTab === 'all' && (an.events || []).length) {
-      inner += `<div class="ctitle" style="margin-top:6px">⚡ Recent Stock Events</div>` + (an.events || []).slice(0, 6).map(ev => `
-        <div class="tli ${ev.type === 'in' ? 'live' : 'oos'}">
-          <div class="tli-top"><span>${ev.type === 'in' ? '🟢' : '⛔'} ${esc(ev.text)}</span><span style="font-size:10px;color:var(--muted)">${esc(ev.time)}</span></div>
-        </div>
-      `).join('');
+    if (S.detailAnTab === 'all' && evs.length) {
+      inner += `<div class="ctitle" style="margin-top:6px">⚡ Recent Stock Events (${evs.length})</div>` + evs.slice(0, 8).map(ev => {
+        const isIn = (ev.type || '').toUpperCase() === 'IN';
+        const txt = isIn
+          ? `Size ${ev.size} restocked · ${ev.live ? 'Live now' : ('was live ' + ev.dur)}`
+          : `Size ${ev.size} removed · was live ${ev.dur || '0m'}`;
+        return `
+          <div class="tli ${isIn ? 'live' : 'oos'}">
+            <div class="tli-top"><span>${isIn ? '🟢' : '⛔'} ${esc(txt)}</span><span style="font-size:10px;color:var(--muted)">${esc(ev.time)}</span></div>
+          </div>
+        `;
+      }).join('');
     }
     anHTML = `
       <div class="sgrid">
@@ -1861,19 +1918,20 @@ function renderDetailSheet() {
     <div class="sbody">
       <div class="card">
         <div style="display:flex;gap:10px;align-items:flex-start">
-          <div class="dthumb" style="width:68px;height:82px">
+          <div class="dthumb" style="width:70px;height:86px">
             ${p.img ? `<img src="${esc(p.img)}" alt="">` : '<span style="font-size:24px">🛍️</span>'}
             <span class="dplat">${esc(p.store)}</span>
           </div>
           <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px">
-            <div style="font-size:13.5px;font-weight:800;line-height:1.28">${esc(p.title)}</div>
+            <div style="font-size:13.5px;font-weight:900;line-height:1.28">${esc(p.title)}</div>
             <div style="font-size:10.5px;color:var(--muted)">${p.color ? esc(p.color) + ' · ' : ''}Scraped: <b style="color:var(--text)">${esc(p.checked_at)}</b></div>
             <div class="dprices">
               <span class="pnow" style="font-size:18px">${inr(p.price)}</span>
               ${p.mrp > p.price ? `<span class="pmrp">${inr(p.mrp)}</span>` : ''}
               ${p.off > 0 ? `<span class="poff">${p.off}% OFF</span>` : ''}
             </div>
-            <div style="font-size:10.5px;color:var(--muted)">${p.oos ? '⛔ Out of Stock' : 'Sizes: ' + esc((p.sizes || []).join(', ') || 'In Stock')}</div>
+            <div style="font-size:11px;color:var(--ok)">${lsz.length ? '🟢 In Stock: ' + esc(lsz.join(', ')) : '⛔ Out of Stock'}</div>
+            ${osz.length ? `<div style="font-size:10.5px;color:var(--err)">⛔ OOS: ${esc(osz.join(', '))}</div>` : ''}
           </div>
         </div>
         <div class="brow c4">
@@ -1928,7 +1986,7 @@ function renderDetailSheet() {
       </div>
     </div>
   `;
-  if (!S.detailHistLoading && ptsView.length) bindChartScrub(ptsView);
+  if (!S.detailHistLoading && ptsView.length) bindChartScrub();
 }
 
 /* ==================== 2. AJIO SEARCH TAB ==================== */
@@ -1962,10 +2020,10 @@ function viewSearch() {
         </div>
       ` : ''}
     </div>
-    ${S.sloading ? '<div class="empty">Searching Ajio live catalog...</div>' : !sr ? '<div class="empty">Keyword daalke <b>Search</b> dabao (credits sirf live search pe lagenge).</div>' : !sr.items.length ? '<div class="empty">Koi item match nahi hua. Filter thoda loose karke try karo.</div>' : `
-      ${sr.items.map(it => `
+    ${S.sloading ? '<div class="empty">Searching Ajio live catalog...</div>' : !sr ? '<div class="empty">Keyword daalke <b>Search</b> dabao.</div>' : !sr.items.length ? '<div class="empty">Koi item match nahi hua. Filter loose karke try karo.</div>' : `
+      ${sr.items.map((it, idx) => `
         <div class="dcard" style="cursor:default">
-          <div class="dthumb">
+          <div class="dthumb" style="cursor:pointer" data-act="previewSearchItem" data-sidx="${idx}">
             ${it.img ? `<img src="${esc(it.img)}" loading="lazy" alt="">` : '<span style="font-size:20px">🛍️</span>'}
             <span class="dplat">AJIO</span>
           </div>
@@ -1974,7 +2032,7 @@ function viewSearch() {
               <span class="dbrand">${esc(it.brand || 'AJIO')}</span>
               ${it.coupon ? `<span class="fresh">🎟️ ${esc(it.coupon)}</span>` : ''}
             </div>
-            <div class="dtitle">${esc(it.title)}</div>
+            <div class="dtitle" style="cursor:pointer" data-act="previewSearchItem" data-sidx="${idx}">${esc(it.title)}</div>
             <div class="dprow">
               <div class="dprices">
                 <span class="pnow">${inr(it.price)}</span>
@@ -1985,7 +2043,7 @@ function viewSearch() {
             </div>
             <div class="brow c2" style="margin-top:4px">
               <button class="btn sm pri" data-act="trackUrl" data-url="${esc(it.url)}">+ Track</button>
-              <button class="btn sm" data-act="buyProd" data-url="${esc(it.url)}">View ›</button>
+              <button class="btn sm" data-act="previewSearchItem" data-sidx="${idx}">👁️ Preview</button>
             </div>
           </div>
         </div>
@@ -1995,7 +2053,7 @@ function viewSearch() {
   `;
 }
 
-/* ==================== 3. ALERTS TAB ==================== */
+/* ==================== 3. ALERTS TAB (WITH PRODUCT PHOTOS & EXACT KEYS) ==================== */
 function viewAlerts() {
   const alerts = S.data.alerts || [];
   const pmap = {};
@@ -2010,15 +2068,23 @@ function viewAlerts() {
       const p = pmap[a.pid] || {};
       return `
         <div class="card">
-          <div class="chead">
-            <span class="ctitle">🔔 Alert #${a.id} · ${a.active ? (a.snoozed ? '😴 Snoozed' : '🟢 Active') : '⏸ Paused'}</span>
-            <span class="mpill">Every ${a.interval}m</span>
-          </div>
-          <div style="font-size:13px;font-weight:700;line-height:1.25">${esc(p.brand ? p.brand + ' ' : '')}${esc(p.title || ('Product #' + a.pid))}</div>
-          <div style="font-size:11px;color:var(--muted)">
-            Size: <b style="color:var(--text)">${esc(a.size || 'Any')}</b> ·
-            Target: <b style="color:var(--text)">${a.target > 0 ? '≤ ' + inr(a.target) : 'Any Drop'}</b>
-            ${a.cpn_alert ? ' · 🎟️ New Cpn' : ''}${a.cpn_rem ? ' · 🚫 Cpn Rem' : ''}
+          <div style="display:flex;gap:10px;align-items:flex-start">
+            <div class="dthumb" style="width:56px;height:68px;cursor:pointer" data-open-deal="${a.pid}">
+              ${p.img ? `<img src="${esc(p.img)}" loading="lazy" alt="">` : '<span style="font-size:20px">🔔</span>'}
+              <span class="dplat">${esc(p.store || 'ALERT')}</span>
+            </div>
+            <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:3px">
+              <div class="chead">
+                <span class="ctitle">🔔 Alert #${a.id} · ${a.active ? (a.snoozed ? '😴 Snoozed' : '🟢 Active') : '⏸ Paused'}</span>
+                <span class="mpill">Every ${a.mins || 5}m</span>
+              </div>
+              <div style="font-size:12.5px;font-weight:900;line-height:1.25">${esc(p.brand ? p.brand + ' ' : '')}${esc(p.title || ('Product #' + a.pid))}</div>
+              <div style="font-size:11px;color:var(--muted)">
+                Size: <b style="color:var(--text)">${esc(a.size || 'ALL')}</b> ·
+                Target: <b style="color:var(--text)">${a.target > 0 ? inr(a.target) : 'Any Drop'}</b>
+                ${a.cpn_new ? ' · 🎟️ New Cpn' : ''}${a.cpn_rem ? ' · 🚫 Cpn Rem' : ''}
+              </div>
+            </div>
           </div>
           <div class="brow c4">
             <button class="btn sm pri" data-act="alertAnalyse" data-pid="${a.pid}">Analyse</button>
@@ -2032,7 +2098,7 @@ function viewAlerts() {
   `;
 }
 
-/* ==================== 4. LOGS & LOGS ANALYSE TAB (DATE FILTERED!) ==================== */
+/* ==================== 4. LOGS & LOGS ANALYSE TAB ==================== */
 async function loadLogs() {
   S.lloading = true;
   if (S.tab === 'logs') renderMain();
@@ -2057,6 +2123,11 @@ function viewLogs() {
   const isAdm = !!(S.data && S.data.is_admin);
   const ld = S.ldata;
   const st = (ld && ld.stats) || {};
+  const wk = st.work || {};
+  const autoA = wk.auto || [0, 0];
+  const trkA = wk.track || [0, 0];
+  const srchA = wk.search || [0, 0];
+  const refA = wk.refresh || [0, 0];
   return `
     ${S.luid ? `
       <div class="card" style="padding:8px 10px">
@@ -2073,7 +2144,7 @@ function viewLogs() {
     </div>
     <div class="irow">
       <input class="inp" type="date" id="logDateInp" value="${esc(S.ldate)}" style="max-width:142px;flex-shrink:0">
-      <input class="inp" id="logQInp" placeholder="Search logs (brand, error)..." value="${esc(S.lq)}">
+      <input class="inp" id="logQInp" placeholder="Search logs..." value="${esc(S.lq)}">
       <button class="btn pri" style="width:52px;flex-shrink:0" data-act="searchLogs">Go</button>
     </div>
     <div class="chips">
@@ -2086,33 +2157,33 @@ function viewLogs() {
       <div class="card">
         <div class="chead">
           <span class="ctitle">📊 Logs Analyse · ${esc(ld.label || 'Today')}</span>
-          <span class="mpill" style="color:${(st.err || 0) > 0 ? 'var(--warn)' : 'var(--ok)'}">${st.health_pct != null ? st.health_pct + '% OK' : 'OK'}</span>
+          <span class="mpill" style="color:${(st.err || 0) > 0 ? 'var(--warn)' : 'var(--ok)'}">${esc(st.ok_pct_str || '100%')} OK</span>
         </div>
         <div class="sgrid c4">
           <div class="sbox"><div class="slbl">OK</div><div class="sval" style="color:var(--ok)">${st.ok || 0}</div></div>
           <div class="sbox"><div class="slbl">Errors</div><div class="sval" style="color:var(--err)">${st.err || 0}</div></div>
           <div class="sbox"><div class="slbl">Credits</div><div class="sval">${(st.credits || 0).toLocaleString('en-IN')}</div></div>
-          <div class="sbox"><div class="slbl">Alerts</div><div class="sval">${st.alerts || 0}</div></div>
+          <div class="sbox"><div class="slbl">Alerts</div><div class="sval">${wk.alerts || 0}</div></div>
         </div>
         <div style="font-size:11px;color:var(--muted);line-height:1.45">
-          Auto: <b style="color:var(--text)">${st.auto || 0}</b> (${st.auto_cr || 0} cr) ·
-          Tracks: <b style="color:var(--text)">${st.tracks || 0}</b> ·
-          Search: <b style="color:var(--text)">${st.searches || 0}</b> ·
-          Refresh: <b style="color:var(--text)">${st.refreshes || 0}</b>
+          Auto: <b style="color:var(--text)">${autoA[0]}</b> (${autoA[1]} cr) ·
+          Tracks: <b style="color:var(--text)">${trkA[0]}</b> ·
+          Search: <b style="color:var(--text)">${srchA[0]}</b> ·
+          Refresh: <b style="color:var(--text)">${refA[0]}</b>
         </div>
         ${(st.stores || []).length ? `
           <div style="font-size:11px;color:var(--muted)">
-            <b style="color:var(--text)">Stores:</b> ${st.stores.map(s => `${esc(s.name)} ${esc(s.pct)} (${s.checks} chk · ${s.cr} cr${s.errs ? ' · ⚠' + s.errs : ''})`).join(' · ')}
+            <b style="color:var(--text)">Stores:</b> ${st.stores.map(s => `${esc(s.name)} ${esc(s.pct)} (${s.checks} chk · ${s.cr} cr${s.err ? ' · ⚠' + s.err : ''})`).join(' · ')}
           </div>
         ` : ''}
-        ${(st.top_spenders || []).length ? `
+        ${(st.spenders || []).length ? `
           <div style="font-size:11px;color:var(--muted)">
-            <b style="color:var(--text)">Top Spenders:</b> ${st.top_spenders.slice(0, 3).map((x, i) => `${i + 1}. ${esc(x.name)} (${x.cr} cr)`).join(' · ')}
+            <b style="color:var(--text)">Top Spenders:</b> ${st.spenders.slice(0, 3).map((x, i) => `${i + 1}. ${esc(x.name)} (${x.cr} cr)`).join(' · ')}
           </div>
         ` : ''}
-        ${(st.recent_errors || []).length ? `
+        ${(st.errors || []).length ? `
           <div style="font-size:10.5px;color:var(--err);line-height:1.35">
-            <b>Recent Errors:</b> ${st.recent_errors.slice(0, 2).map(e => esc(e)).join(' | ')}
+            <b>Recent Errors:</b> ${st.errors.slice(0, 2).map(e => esc(e)).join(' | ')}
           </div>
         ` : ''}
         ${isAdm ? `<div class="brow c2"><button class="btn sm" data-act="reloadLogs">↻ Refresh Logs</button><button class="btn sm err" data-act="clearAllLogs">🗑️ Clear Logs</button></div>` : ''}
@@ -2124,15 +2195,17 @@ function viewLogs() {
           <span class="mpill">Page ${ld.page}/${ld.pages}</span>
         </div>
         ${!(ld.logs || []).length ? '<div class="empty" style="padding:16px">Is date/filter me koi log nahi mila.</div>' : (ld.logs || []).map((lg, idx) => {
-          const isErr = (lg.status || '').toUpperCase() !== 'OK';
+          const stU = String(lg.st || 'OK').toUpperCase();
+          const isErr = stU === 'ERR' || stU === 'ERROR' || stU === 'FAIL' || String(lg.ev || '').toUpperCase() === 'ERROR';
+          const isAlert = stU === 'ALERT' || String(lg.ev || '').toUpperCase().includes('ALERT');
           return `
-            <div class="log-row ${isErr ? 'err' : ''}" data-log-idx="${idx}">
+            <div class="log-row ${isErr ? 'err' : (isAlert ? 'warn' : '')}" data-log-idx="${idx}">
               <div class="tli-top">
-                <span>${isErr ? '🔴' : '🟢'} ${esc(lg.type)} · ${esc(lg.user || 'System')}</span>
-                <span style="font-size:10px;color:var(--muted)">${esc(lg.time)}</span>
+                <span>${isErr ? '🔴' : (isAlert ? '🔔' : '🟢')} ${esc(lg.ev || 'INFO')} · ${esc(lg.user || 'System')}</span>
+                <span style="font-size:10px;color:var(--muted)">${esc(lg.t || '')}</span>
               </div>
-              <div class="tli-sub"><b>${esc(lg.title || 'Event')}</b> · ${lg.cr || 0} cr</div>
-              ${lg.details ? `<div class="tli-sub">${esc(lg.details.slice(0, 95))}</div>` : ''}
+              <div class="tli-sub"><b style="color:var(--text)">${esc(lg.title || 'Event')}</b> · ${lg.cr || 0} cr</div>
+              ${lg.det ? `<div class="tli-sub">${esc(lg.det.slice(0, 100))}</div>` : ''}
             </div>
           `;
         }).join('')}
@@ -2147,15 +2220,16 @@ function viewLogs() {
   `;
 }
 
-/* ==================== 5. ADMIN / SETTINGS TAB ==================== */
+/* ==================== 5. ADMIN / SETTINGS TAB (100% EXACT BACKEND KEYS) ==================== */
 function viewAdmin() {
   const isAdm = !!(S.data && S.data.is_admin);
   const wvOn = !!(S.data && S.data.webview);
   const cards = (S.data && S.data.wallet) || [];
   if (!isAdm) {
+    const cr = (S.data && S.data.credits) || {};
     return `
       <div class="card">
-        <div class="chead"><span class="ctitle">Preferences</span><span class="mpill">User</span></div>
+        <div class="chead"><span class="ctitle">💳 My Credits & Preferences</span><span class="mpill">${cr.used || 0} cr · Limit ${cr.limit > 0 ? cr.limit : '∞'}</span></div>
         <div class="chkrow"><span>📱 Mini-App Mode</span><button class="btn sm ${wvOn ? 'pri' : ''}" style="width:76px" data-act="toggleWebview" data-on="${wvOn ? '0' : '1'}">${wvOn ? 'ON' : 'OFF'}</button></div>
         <div>
           <span class="lbl">Bank Cards (Extra Offers)</span>
@@ -2178,14 +2252,14 @@ function viewAdmin() {
         <button class="btn sm err" data-act="pruneKeys">🧹 Expired</button>
       </div>
       <div class="card">
-        <div class="chead"><span class="ctitle">ScraperAPI Keys (${keys.length})</span><span class="mpill">No Clear All</span></div>
+        <div class="chead"><span class="ctitle">💳 Credit Store · Keys (${keys.length})</span><span class="mpill">${Number(adm.pool_rem || 0).toLocaleString('en-IN')} cr</span></div>
         ${!keys.length ? '<div class="empty" style="padding:12px">No API keys added.</div>' : keys.map((k, i) => `
           <div class="chkrow">
             <div style="min-width:0">
-              <div style="font-size:11.5px;font-weight:700">#${i + 1} ${esc(k.mask)}</div>
-              <div style="font-size:10px;color:var(--muted)">${k.rem != null ? Number(k.rem).toLocaleString('en-IN') + ' cr' : 'Unchecked'}${k.exp ? ' · Exp: ' + esc(k.exp) : ''}</div>
+              <div style="font-size:12px;font-weight:900">#${i + 1} ${esc(k.masked || 'Key')}</div>
+              <div style="font-size:10.5px;color:var(--muted)">${k.rem != null ? Number(k.rem).toLocaleString('en-IN') + ' cr' : 'Unchecked'}${k.exp ? ' · Exp: ' + esc(k.exp) : ''}</div>
             </div>
-            <button class="btn sm err" style="width:58px;flex-shrink:0" data-act="rmKey" data-idx="${i}">Del</button>
+            <button class="btn sm err" style="width:56px;flex-shrink:0" data-act="rmKey" data-idx="${k.idx}">Del</button>
           </div>
         `).join('')}
       </div>
@@ -2195,17 +2269,17 @@ function viewAdmin() {
     subHTML = !users.length ? '<div class="empty">No users found.</div>' : users.map(u => `
       <div class="card">
         <div class="chead">
-          <span class="ctitle">${esc(u.name || u.id)}</span>
+          <span class="ctitle">${esc(u.name || u.cid)}</span>
           <span class="mpill" style="color:${u.status==='allowed'?'var(--ok)':'var(--err)'}">${esc(u.status)}</span>
         </div>
         <div style="font-size:11px;color:var(--muted)">
-          ID: ${u.id} · Links: ${u.links} · Alerts: ${u.alerts} · Today: ${u.cr_today} cr · Limit: ${u.limit > 0 ? u.limit : '∞'}
+          ID: <b style="color:var(--text)">${u.cid}</b> · Links: ${u.links} · Alerts: ${u.alerts} · Today: ${u.cr_today} cr · Limit: ${u.lim > 0 ? u.lim : '∞'}
         </div>
         <div class="brow c4">
-          <button class="btn sm" data-act="userLinks" data-uid="${u.id}" data-name="${esc(u.name || u.id)}">Links</button>
-          <button class="btn sm pri" data-act="userLogs" data-uid="${u.id}" data-name="${esc(u.name || u.id)}">Logs</button>
-          <button class="btn sm" data-act="userLimit" data-uid="${u.id}" data-cur="${u.limit}">Limit</button>
-          <button class="btn sm ${u.status==='allowed'?'err':'ok'}" data-act="userStatus" data-uid="${u.id}" data-st="${u.status==='allowed'?'blocked':'allowed'}">${u.status==='allowed'?'Block':'Allow'}</button>
+          <button class="btn sm" data-act="userLinks" data-cid="${u.cid}" data-name="${esc(u.name || u.cid)}">Links</button>
+          <button class="btn sm pri" data-act="userLogs" data-cid="${u.cid}" data-name="${esc(u.name || u.cid)}">Logs</button>
+          <button class="btn sm" data-act="userLimit" data-cid="${u.cid}" data-cur="${u.lim}">Limit</button>
+          <button class="btn sm ${u.status==='allowed'?'err':'ok'}" data-act="userStatus" data-cid="${u.cid}" data-st="${u.status==='allowed'?'blocked':'allowed'}">${u.status==='allowed'?'Block':'Allow'}</button>
         </div>
       </div>
     `).join('');
@@ -2217,8 +2291,72 @@ function viewAdmin() {
         <button class="btn sm err" data-act="clearProxies">Clear Proxies</button>
       </div>
       <div class="card">
-        <div class="chead"><span class="ctitle">Proxies (${pxs.length})</span></div>
+        <div class="chead"><span class="ctitle">Proxies (${adm.proxies_count || pxs.length})</span></div>
         ${!pxs.length ? '<div class="empty" style="padding:12px">No custom proxies configured.</div>' : pxs.map((px, i) => `<div class="tli-sub">#${i + 1} ${esc(px)}</div>`).join('')}
+      </div>
+    `;
+  } else if (S.admSub === 'render') {
+    const rd = S.rdata;
+    const stCol = !rd ? 'var(--muted)' : (rd.status === 'HEALTHY' ? 'var(--ok)' : (rd.status === 'CRITICAL' ? 'var(--err)' : 'var(--warn)'));
+    subHTML = `
+      <div class="card">
+        <div class="chead">
+          <span class="ctitle">🖥️ Render Server Health</span>
+          <span class="mpill" style="color:${stCol}">${rd ? esc(rd.status) : 'Checking...'}</span>
+        </div>
+        ${S.rloading && !rd ? '<div class="empty" style="padding:14px">Checking Render RAM, DB & live logs...</div>' : !rd ? '<button class="btn pri" data-act="checkRender">↻ Run Health Check</button>' : `
+          <div style="font-size:11px;color:var(--muted)">
+            Deploy: <b style="color:var(--text)">#${esc(rd.deploy_num)} (${esc(rd.build)})</b> · Started: <b style="color:var(--text)">${esc(rd.started_at)}</b>
+          </div>
+          <div class="sgrid c4">
+            <div class="sbox"><div class="slbl">RAM</div><div class="sval" style="color:${rd.ram_mb>=380?'var(--err)':'var(--ok)'}">${rd.ram_mb} MB</div></div>
+            <div class="sbox"><div class="slbl">DB Ping</div><div class="sval" style="color:${rd.db_ok?'var(--ok)':'var(--err)'}">${rd.db_ok ? rd.db_ms + 'ms' : 'ERR'}</div></div>
+            <div class="sbox"><div class="slbl">Uptime</div><div class="sval">${esc(rd.uptime)}</div></div>
+            <div class="sbox"><div class="slbl">Errors</div><div class="sval" style="color:${rd.err_count>0?'var(--err)':'var(--ok)'}">${rd.err_count}</div></div>
+          </div>
+          <div style="font-size:11px;color:var(--muted)">
+            DB: <b style="color:var(--text)">${esc(rd.db_mode)}</b> · Monitor: <b style="color:${rd.monitor_ok?'var(--ok)':'var(--err)'}">${esc(rd.monitor_ago)}</b> · Warns: <b style="color:var(--text)">${rd.warn_count}</b>
+          </div>
+          ${(rd.problems || []).length ? `
+            <div class="card" style="background:var(--surface2);border-color:var(--err);padding:8px 10px;gap:4px">
+              <div class="ctitle" style="color:var(--err)">⚠️ Problems Detected (${rd.problems.length})</div>
+              ${rd.problems.map(pr => `<div class="tli-sub" style="color:var(--text)">• ${esc(pr)}</div>`).join('')}
+            </div>
+          ` : `<div style="font-size:11.5px;color:var(--ok)">✅ Koi server problem detect nahi hui — sab smooth chal raha hai.</div>`}
+          <div class="brow c3">
+            <button class="btn sm pri" data-act="checkRender">↻ Check Now</button>
+            <button class="btn sm" data-act="copyRenderLogs">📋 Copy Logs</button>
+            <button class="btn sm" data-act="dlRenderLogs">⬇️ Save .txt</button>
+          </div>
+        `}
+      </div>
+      <div class="card">
+        <div class="chead">
+          <span class="ctitle">📄 Current Deploy Render Logs</span>
+          <span class="mpill">${rd ? (rd.logs || []).length + '/' + (rd.total_buffered || 0) : '0'}</span>
+        </div>
+        <div class="chips">
+          ${[['all','Since Deploy'],['err','Errors & Warns'],['1h','Last 1h'],['6h','Last 6h']].map(([k,lbl]) => `
+            <button class="chip ${S.rflt === k ? 'on' : ''}" data-rflt="${k}">${lbl}</button>
+          `).join('')}
+        </div>
+        <div class="irow">
+          <input class="inp" id="renderQInp" placeholder="Filter Render logs (error, timeout, ajio)..." value="${esc(S.rq)}">
+          <button class="btn pri" style="width:52px;flex-shrink:0" data-act="searchRenderLogs">Go</button>
+        </div>
+        ${!rd ? '' : !(rd.logs || []).length ? '<div class="empty" style="padding:14px">Is filter me koi Render log nahi mila.</div>' : (rd.logs || []).slice(0, 80).map((lg, i) => {
+          const isE = lg.lvl === 'ERROR' || lg.lvl === 'CRITICAL';
+          const isW = lg.lvl === 'WARNING';
+          return `
+            <div class="log-row ${isE ? 'err' : (isW ? 'warn' : '')}" data-rlog-idx="${i}">
+              <div class="tli-top">
+                <span>${isE ? '🔴' : (isW ? '🟡' : '🟢')} ${esc(lg.lvl)} · ${esc(lg.name)}</span>
+                <span style="font-size:10px;color:var(--muted)">${esc(lg.t)}</span>
+              </div>
+              <div class="tli-sub" style="color:var(--text)">${esc(lg.msg.slice(0, 140))}</div>
+            </div>
+          `;
+        }).join('')}
       </div>
     `;
   } else {
@@ -2226,11 +2364,14 @@ function viewAdmin() {
     subHTML = `
       <div class="card">
         <div class="chead"><span class="ctitle">Bot Controls</span></div>
-        <div class="chkrow"><span>🤖 Auto-Monitor</span><button class="btn sm ${adm.monitor ? 'pri' : ''}" style="width:76px" data-act="toggleMon" data-on="${adm.monitor ? '0' : '1'}">${adm.monitor ? 'ON' : 'OFF'}</button></div>
-        <div class="chkrow"><span>📱 Mini-App Mode</span><button class="btn sm ${wvOn ? 'pri' : ''}" style="width:76px" data-act="toggleWebview" data-on="${wvOn ? '0' : '1'}">${wvOn ? 'ON' : 'OFF'}</button></div>
+        <div class="chkrow"><span>⚡ Adaptive Polling</span><button class="btn sm ${adm.adaptive ? 'pri' : ''}" style="width:74px" data-act="admToggle" data-key="adaptive">${adm.adaptive ? 'ON' : 'OFF'}</button></div>
+        <div class="chkrow"><span>🌙 Quiet Hours</span><button class="btn sm ${adm.quiet ? 'pri' : ''}" style="width:74px" data-act="admToggle" data-key="quiet">${adm.quiet ? 'ON' : 'OFF'}</button></div>
+        <div class="chkrow"><span>🔗 Affiliate Links</span><button class="btn sm ${adm.aff ? 'pri' : ''}" style="width:74px" data-act="admToggle" data-key="aff">${adm.aff ? 'ON' : 'OFF'}</button></div>
+        <div class="chkrow"><span>🔥 Loot Auto-Post</span><button class="btn sm ${adm.loot ? 'pri' : ''}" style="width:74px" data-act="admToggle" data-key="loot">${adm.loot ? 'ON' : 'OFF'}</button></div>
+        <div class="chkrow"><span>📱 Mini-App Mode</span><button class="btn sm ${wvOn ? 'pri' : ''}" style="width:74px" data-act="toggleWebview" data-on="${wvOn ? '0' : '1'}">${wvOn ? 'ON' : 'OFF'}</button></div>
         <div class="irow">
           <input class="inp" id="intInp" type="number" min="1" max="1440" value="${adm.interval || 5}" placeholder="Interval (min)">
-          <button class="btn pri" style="width:110px;flex-shrink:0" data-act="saveInterval">Save Min</button>
+          <button class="btn pri" style="width:108px;flex-shrink:0" data-act="saveInterval">Save Min</button>
         </div>
         <div>
           <span class="lbl">Bank Wallet Cards</span>
@@ -2240,14 +2381,15 @@ function viewAdmin() {
         </div>
       </div>
       <div class="card">
-        <div class="chead"><span class="ctitle">Platform Fees & Affiliate</span></div>
-        <div class="brow c2">
-          <div><span class="lbl">Ajio Platform ₹</span><input class="inp" id="cfgAjioPf" type="number" value="${esc(cfg.ajio_platform_fee ?? 23)}"></div>
-          <div><span class="lbl">Myntra Platform ₹</span><input class="inp" id="cfgMynPf" type="number" value="${esc(cfg.myntra_platform_fee ?? 20)}"></div>
+        <div class="chead"><span class="ctitle">Fees & Affiliate Config</span></div>
+        <div class="brow c3">
+          <div><span class="lbl">Delivery ₹</span><input class="inp" id="cfgDeliv" type="number" value="${esc(cfg.fee_delivery ?? 99)}"></div>
+          <div><span class="lbl">Free Min ₹</span><input class="inp" id="cfgFreeMin" type="number" value="${esc(cfg.fee_free_min ?? 799)}"></div>
+          <div><span class="lbl">Platform ₹</span><input class="inp" id="cfgPlatFee" type="number" value="${esc(cfg.fee_platform ?? 23)}"></div>
         </div>
         <div class="brow c2">
-          <div><span class="lbl">Flipkart Platform ₹</span><input class="inp" id="cfgFkPf" type="number" value="${esc(cfg.flipkart_platform_fee ?? 3)}"></div>
-          <div><span class="lbl">Amazon Tag</span><input class="inp" id="cfgAmzTag" value="${esc(cfg.amazon_tag || '')}"></div>
+          <div><span class="lbl">Amazon Tag</span><input class="inp" id="cfgAmzTag" value="${esc(cfg.aff_amazon_tag || '')}"></div>
+          <div><span class="lbl">Flipkart ID</span><input class="inp" id="cfgFkId" value="${esc(cfg.aff_flipkart_id || '')}"></div>
         </div>
         <button class="btn pri" data-act="saveCfg">Save Config</button>
       </div>
@@ -2255,21 +2397,38 @@ function viewAdmin() {
   }
 
   return `
-    <div class="brow c4">
-      ${[['keys','Keys'],['users','Users'],['proxies','Proxies'],['cfg','Config']].map(([k,l]) => `<button class="btn sm ${S.admSub===k?'pri':''}" data-admsub="${k}">${l}</button>`).join('')}
+    <div class="brow c5">
+      ${[['keys','Keys'],['users','Users'],['proxies','Proxies'],['cfg','Config'],['render','Render']].map(([k,l]) => `<button class="btn sm ${S.admSub===k?'pri':''}" data-admsub="${k}">${l}</button>`).join('')}
     </div>
     ${subHTML}
   `;
 }
 
-/* ==================== ACTION HANDLERS ==================== */
-document.getElementById('thBtn').onclick = () => { themeIdx = (themeIdx + 1) % THEMES.length; applyTheme(); if (S.detailPid) renderDetailSheet(); };
+/* ==================== GLOBAL EVENT HANDLERS ==================== */
+document.getElementById('darkToggle').onclick = () => {
+  themeIdx = THEMES[themeIdx].dark ? lastLightIdx : 0;
+  applyTheme();
+  if (S.detailPid) renderDetailSheet();
+};
+document.getElementById('thBtn').onclick = () => {
+  themeIdx = (themeIdx + 1) % THEMES.length;
+  applyTheme();
+  if (S.detailPid) renderDetailSheet();
+};
+document.getElementById('crPill').onclick = () => {
+  closeDeal();
+  S.tab = 'admin';
+  S.admSub = 'keys';
+  renderDock();
+  renderMain();
+  toast('Credit Store opened');
+};
 document.getElementById('refAllBtn').onclick = () => { loadData(); if (S.tab === 'logs') loadLogs(); toast('Synced!'); };
 document.getElementById('modalClose').onclick = closeModal;
 document.getElementById('modalBack').onclick = (e) => { if (e.target.id === 'modalBack') closeModal(); };
 
 document.addEventListener('input', (e) => {
-  if (e.target.id === 'dealSearch') { S.q = e.target.value; renderMain(); document.getElementById('dealSearch')?.focus(); }
+  if (e.target.id === 'dealSearch') { S.q = e.target.value; const dl = document.getElementById('dealsList'); if (dl) dl.innerHTML = renderDealsCards(); }
   if (e.target.id === 'logDateInp') { S.ldate = e.target.value; S.lpage = 1; loadLogs(); }
 });
 
@@ -2308,7 +2467,32 @@ document.addEventListener('click', async (e) => {
   if (sbrand) { S.sbrand = sbrand.dataset.sbrand; runAjioSearch(0); return; }
 
   const admsub = e.target.closest('[data-admsub]');
-  if (admsub) { S.admSub = admsub.dataset.admsub; renderMain(); return; }
+  if (admsub) {
+    S.admSub = admsub.dataset.admsub;
+    renderMain();
+    if (S.admSub === 'render' && !S.rdata) loadRenderHealth();
+    return;
+  }
+  const rflt = e.target.closest('[data-rflt]');
+  if (rflt) { S.rflt = rflt.dataset.rflt; loadRenderHealth(); return; }
+  const rlog = e.target.closest('[data-rlog-idx]');
+  if (rlog && S.rdata && S.rdata.logs) {
+    const lg = S.rdata.logs[Number(rlog.dataset.rlogIdx)];
+    if (lg) {
+      openModal('🖥️ Render Log Entry', `
+        <div class="bill">
+          <div class="bline"><span>Level</span><b>${esc(lg.lvl)}</b></div>
+          <div class="bline"><span>Logger</span><b>${esc(lg.name)}</b></div>
+          <div class="bline"><span>Time (IST)</span><b>${esc(lg.t)}</b></div>
+        </div>
+        <div class="card" style="background:var(--surface2)">
+          <div style="font-size:11.5px;word-break:break-word;white-space:pre-wrap">${esc(lg.msg)}</div>
+        </div>
+        <button class="btn sm pri" data-copy="${esc(lg.msg)}">📋 Copy Message</button>
+      `);
+    }
+    return;
+  }
 
   const logRow = e.target.closest('[data-log-idx]');
   if (logRow && S.ldata && S.ldata.logs) {
@@ -2316,17 +2500,17 @@ document.addEventListener('click', async (e) => {
     if (lg) {
       openModal('📜 Log Detail', `
         <div class="bill">
-          <div class="bline"><span>Event</span><b>${esc(lg.type)}</b></div>
-          <div class="bline"><span>Status</span><b>${esc(lg.status)}</b></div>
-          <div class="bline"><span>Time (IST)</span><b>${esc(lg.time)}</b></div>
+          <div class="bline"><span>Event</span><b>${esc(lg.ev || 'INFO')}</b></div>
+          <div class="bline"><span>Status</span><b>${esc(lg.st || 'OK')}</b></div>
+          <div class="bline"><span>Time (IST)</span><b>${esc(lg.t || '-')}</b></div>
           <div class="bline"><span>User</span><b>${esc(lg.user || 'System')}</b></div>
           <div class="bline"><span>Credits</span><b>${lg.cr || 0} cr</b></div>
         </div>
         <div class="card" style="background:var(--surface2)">
           <div class="ctitle">Product / Details</div>
-          <div style="font-size:12px;font-weight:700">${esc(lg.title || '-')}</div>
-          <div style="font-size:11.5px;color:var(--muted);word-break:break-word">${esc(lg.details || '-')}</div>
-          ${lg.url ? `<button class="btn sm" data-act="buyProd" data-url="${esc(lg.url)}">Open URL ›</button>` : ''}
+          <div style="font-size:12.5px;font-weight:900">${esc(lg.title || '-')}</div>
+          <div style="font-size:11.5px;color:var(--muted);word-break:break-word">${esc(lg.det || '-')}</div>
+          ${lg.url ? `<button class="btn sm" data-act="buyProd" data-url="${esc(lg.url)}">Open Store URL ›</button>` : ''}
         </div>
       `);
     }
@@ -2340,6 +2524,34 @@ document.addEventListener('click', async (e) => {
   try {
     if (act === 'closeDeal') { closeDeal(); return; }
     if (act === 'buyProd') { openExt(actEl.dataset.url); return; }
+
+    if (act === 'previewSearchItem') {
+      const it = S.sres && S.sres.items && S.sres.items[Number(actEl.dataset.sidx)];
+      if (!it) return;
+      openModal(it.brand ? `${it.brand} · AJIO` : 'Ajio Product Preview', `
+        <div style="display:flex;gap:12px;align-items:flex-start">
+          <div class="dthumb" style="width:92px;height:112px">
+            ${it.img ? `<img src="${esc(it.img)}" alt="">` : '<span style="font-size:28px">🛍️</span>'}
+            <span class="dplat">AJIO</span>
+          </div>
+          <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:5px">
+            <div style="font-size:13.5px;font-weight:900;line-height:1.3">${esc(it.title)}</div>
+            <div class="dprices">
+              <span class="pnow" style="font-size:18px">${inr(it.price)}</span>
+              ${it.mrp > it.price ? `<span class="pmrp">${inr(it.mrp)}</span>` : ''}
+              ${it.off > 0 ? `<span class="poff">${it.off}% OFF</span>` : ''}
+            </div>
+            <div style="font-size:11.5px;color:var(--accent)">Net Payable: ${inr(it.pay)}${it.coupon ? ' · ' + esc(it.coupon) : ''}</div>
+            ${(it.sizes || []).length ? `<div style="font-size:11px;color:var(--muted)">Sizes: ${esc(it.sizes.join(', '))}</div>` : ''}
+          </div>
+        </div>
+        <div class="brow c2">
+          <button class="btn pri" data-act="trackUrl" data-url="${esc(it.url)}">+ Track Now</button>
+          <button class="btn" data-act="buyProd" data-url="${esc(it.url)}">🛒 Open Ajio</button>
+        </div>
+      `);
+      return;
+    }
 
     if (act === 'openTrackModal') {
       openModal('+ Track Product Link(s)', `
@@ -2358,7 +2570,7 @@ document.addEventListener('click', async (e) => {
       if (!links.length) { actEl.disabled = false; actEl.textContent = 'Start Tracking'; return toast('Koi valid store link nahi mila'); }
       let ok = 0;
       for (const u of links.slice(0, 8)) {
-        try { await api('POST', 'add', { url: u }); ok++; } catch(_){}
+        try { await api('POST', 'add', { text: u, url: u }); ok++; } catch(_){}
       }
       closeModal();
       toast(`Tracked ${ok}/${links.length} product(s)!`);
@@ -2395,10 +2607,10 @@ document.addEventListener('click', async (e) => {
         : list.map(c => `
           <div class="card" style="background:var(--surface2)">
             <div class="chead">
-              <strong style="font-size:13px">${esc(c.code)}</strong>
+              <strong style="font-size:13.5px">${esc(c.code)}</strong>
               <button class="btn sm pri" style="width:74px" data-copy="${esc(c.code)}">Copy</button>
             </div>
-            <div style="font-size:11.5px;color:var(--ok)">Save ${inr(c.sav)}</div>
+            <div style="font-size:12px;color:var(--ok)">Save ${inr(c.sav)}</div>
             ${c.desc ? `<div style="font-size:11px;color:var(--muted)">${esc(c.desc)}</div>` : ''}
           </div>
         `).join(''));
@@ -2411,7 +2623,7 @@ document.addEventListener('click', async (e) => {
       openModal(`🎨 Colours (${(p.colors || []).length})`, (p.colors || []).map(c => `
         <div class="chkrow">
           <span>${esc(c.name)}</span>
-          <button class="btn sm pri" style="width:92px" data-act="switchColor" data-url="${esc(c.url)}">Track Colour</button>
+          <button class="btn sm pri" style="width:96px" data-act="switchColor" data-url="${esc(c.url)}">Track Colour</button>
         </div>
       `).join(''));
       return;
@@ -2430,11 +2642,12 @@ document.addEventListener('click', async (e) => {
       const pid = Number(actEl.dataset.pid);
       const p = (S.data.products || []).find(x => x.id === pid) || {};
       const al = (S.data.alerts || []).find(a => a.pid === pid);
+      const lsz = liveSizes(p);
       openModal(al ? `🔔 Edit Alert #${al.id}` : '🔔 Set Price / Stock Alert', `
         <div><span class="lbl">Target Price ₹ (0 = Any Drop)</span><input class="inp" id="alTarget" type="number" value="${al ? al.target : (p.price ? Math.max(0, p.price - 1) : 0)}"></div>
-        <div><span class="lbl">Watch Size(s) (e.g. M or M,L or empty = Any)</span><input class="inp" id="alSize" value="${esc(al ? al.size : '')}" placeholder="${esc((p.sizes || []).slice(0,4).join(', ') || 'Any')}"></div>
-        <div><span class="lbl">Check Interval (minutes)</span><input class="inp" id="alInt" type="number" min="1" max="1440" value="${al ? al.interval : 5}"></div>
-        <label class="chkrow"><span>🎟️ Alert on New Coupon</span><input type="checkbox" id="alCpnNew" ${!al || al.cpn_alert ? 'checked' : ''}></label>
+        <div><span class="lbl">Watch Size(s) (e.g. M or M,L or ALL)</span><input class="inp" id="alSize" value="${esc(al ? al.size : 'ALL')}" placeholder="${esc(lsz.slice(0,4).join(', ') || 'ALL')}"></div>
+        <div><span class="lbl">Check Interval (minutes)</span><input class="inp" id="alInt" type="number" min="1" max="1440" value="${al ? (al.mins || 5) : 5}"></div>
+        <label class="chkrow"><span>🎟️ Alert on New Coupon</span><input type="checkbox" id="alCpnNew" ${!al || al.cpn_new ? 'checked' : ''}></label>
         <label class="chkrow"><span>🚫 Alert on Coupon Removed</span><input type="checkbox" id="alCpnRem" ${al && al.cpn_rem ? 'checked' : ''}></label>
         <button class="btn pri" data-act="saveAlert" data-pid="${pid}" data-aid="${al ? al.id : 0}">Save Alert</button>
         ${al ? `
@@ -2453,12 +2666,12 @@ document.addEventListener('click', async (e) => {
       const aid = Number(actEl.dataset.aid);
       const payload = {
         pid,
-        aid,
+        id: aid,
         target: Number(document.getElementById('alTarget')?.value || 0),
-        size: (document.getElementById('alSize')?.value || '').trim(),
-        interval: Number(document.getElementById('alInt')?.value || 5),
-        coupon_alert: !!document.getElementById('alCpnNew')?.checked,
-        coupon_remove_alert: !!document.getElementById('alCpnRem')?.checked
+        size: (document.getElementById('alSize')?.value || 'ALL').trim(),
+        mins: Number(document.getElementById('alInt')?.value || 5),
+        cpn_new: !!document.getElementById('alCpnNew')?.checked,
+        cpn_rem: !!document.getElementById('alCpnRem')?.checked
       };
       await api('POST', aid > 0 ? 'alert/update' : 'alert', payload);
       closeModal();
@@ -2468,7 +2681,7 @@ document.addEventListener('click', async (e) => {
     }
 
     if (act === 'snoozeAlert') {
-      await api('POST', 'alert/snooze', { aid: Number(actEl.dataset.aid), hours: Number(actEl.dataset.hrs) });
+      await api('POST', 'alert/snooze', { id: Number(actEl.dataset.aid), hours: Number(actEl.dataset.hrs) });
       closeModal();
       toast(`Snoozed ${actEl.dataset.hrs}h`);
       await loadData(true);
@@ -2476,14 +2689,14 @@ document.addEventListener('click', async (e) => {
     }
 
     if (act === 'toggleAlert') {
-      await api('POST', 'alert/update', { aid: Number(actEl.dataset.aid), active: actEl.dataset.on === '1' });
+      await api('POST', 'alert/update', { id: Number(actEl.dataset.aid), active: actEl.dataset.on === '1' });
       toast(actEl.dataset.on === '1' ? 'Alert resumed' : 'Alert paused');
       await loadData(true);
       return;
     }
 
     if (act === 'delAlert') {
-      await api('POST', 'alert/delete', { aid: Number(actEl.dataset.aid) });
+      await api('POST', 'alert/delete', { id: Number(actEl.dataset.aid) });
       closeModal();
       toast('Alert deleted');
       await loadData(true);
@@ -2519,11 +2732,19 @@ document.addEventListener('click', async (e) => {
     if (act === 'runAjioSearch') { S.sbrand = ''; await runAjioSearch(0); return; }
     if (act === 'loadMoreAjio') { await runAjioSearch((S.sres && S.sres.next_page) || 1); return; }
     if (act === 'trackUrl') {
-      actEl.disabled = true; actEl.textContent = '...';
-      await api('POST', 'add', { url: actEl.dataset.url });
-      actEl.textContent = '✓ Tracked';
-      toast('Added to Deals!');
-      loadData(true);
+      const u = actEl.dataset.url || '';
+      if (!u) return toast('Product URL missing');
+      actEl.disabled = true; actEl.textContent = 'Tracking...';
+      try {
+        await api('POST', 'add', { text: u, url: u });
+        actEl.textContent = '✓ Tracked';
+        toast('Added to Deals!');
+        closeModal();
+        loadData(true);
+      } catch (err) {
+        actEl.disabled = false; actEl.textContent = '+ Track';
+        toast(err.message || 'Track failed');
+      }
       return;
     }
 
@@ -2532,6 +2753,29 @@ document.addEventListener('click', async (e) => {
     if (act === 'clearLogUid') { S.luid = 0; S.luidName = ''; S.lpage = 1; loadLogs(); return; }
     if (act === 'logPage') { S.lpage = Math.max(1, Number(actEl.dataset.p || 1)); loadLogs(); return; }
     if (act === 'clearAllLogs') { await api('POST', 'admin/logs/clear', {}); toast('Logs cleared'); loadLogs(); return; }
+    if (act === 'checkRender') { await loadRenderHealth(); toast('Render health updated'); return; }
+    if (act === 'searchRenderLogs') { S.rq = (document.getElementById('renderQInp')?.value || '').trim(); await loadRenderHealth(); return; }
+    if (act === 'copyRenderLogs') {
+      if (!S.rdata || !S.rdata.raw_text) return toast('Pehle Check Now dabao');
+      copyText(S.rdata.raw_text, 'Current deploy Render logs copied!');
+      return;
+    }
+    if (act === 'dlRenderLogs') {
+      if (!S.rdata || !S.rdata.raw_text) return toast('Pehle Check Now dabao');
+      try {
+        const blob = new Blob([S.rdata.raw_text], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `dmrx_render_deploy_${S.rdata.deploy_num || 'live'}.txt`;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+        toast('Log file downloaded!');
+      } catch (e) {
+        copyText(S.rdata.raw_text, 'Copied logs (download blocked in WebView)');
+      }
+      return;
+    }
 
     if (act === 'toggleWebview') { await api('POST', 'mode', { on: actEl.dataset.on === '1' }); toast('Mini-App mode updated'); await loadData(true); return; }
     if (act === 'toggleWallet') {
@@ -2542,14 +2786,16 @@ document.addEventListener('click', async (e) => {
       await loadData(true);
       return;
     }
-    if (act === 'toggleMon') { await api('POST', 'admin/toggle', { on: actEl.dataset.on === '1' }); toast('Monitor toggled'); await loadData(true); return; }
-    if (act === 'saveInterval') { await api('POST', 'admin/interval', { minutes: Number(document.getElementById('intInp')?.value || 5) }); toast('Interval saved'); await loadData(true); return; }
+    if (act === 'admToggle') { await api('POST', 'admin/toggle', { key: actEl.dataset.key }); toast('Setting toggled'); await loadData(true); return; }
+    if (act === 'saveInterval') { await api('POST', 'admin/interval', { mins: Number(document.getElementById('intInp')?.value || 5) }); toast('Interval saved'); await loadData(true); return; }
     if (act === 'saveCfg') {
+      const numVal = (id, fb) => { const v = (document.getElementById(id)?.value ?? '').trim(); return v === '' ? fb : Number(v); };
       await api('POST', 'admin/config', {
-        ajio_platform_fee: Number(document.getElementById('cfgAjioPf')?.value || 23),
-        myntra_platform_fee: Number(document.getElementById('cfgMynPf')?.value || 20),
-        flipkart_platform_fee: Number(document.getElementById('cfgFkPf')?.value || 3),
-        amazon_tag: (document.getElementById('cfgAmzTag')?.value || '').trim()
+        fee_delivery: numVal('cfgDeliv', 99),
+        fee_free_min: numVal('cfgFreeMin', 799),
+        fee_platform: numVal('cfgPlatFee', 23),
+        aff_amazon_tag: (document.getElementById('cfgAmzTag')?.value || '').trim(),
+        aff_flipkart_id: (document.getElementById('cfgFkId')?.value || '').trim()
       });
       toast('Config saved!');
       await loadData(true);
@@ -2592,34 +2838,34 @@ document.addEventListener('click', async (e) => {
     }
 
     if (act === 'userStatus') {
-      await api('POST', 'admin/user', { uid: Number(actEl.dataset.uid), status: actEl.dataset.st });
+      await api('POST', 'admin/user', { cid: Number(actEl.dataset.cid), status: actEl.dataset.st });
       toast('User updated'); await loadData(true); return;
     }
     if (act === 'userLimit') {
       openModal('Set Daily Credit Limit', `
         <span class="lbl">0 = Unlimited</span>
         <input class="inp" id="uLimInp" type="number" min="0" value="${Number(actEl.dataset.cur || 0)}">
-        <button class="btn pri" data-act="saveUserLim" data-uid="${actEl.dataset.uid}">Save Limit</button>
+        <button class="btn pri" data-act="saveUserLim" data-cid="${actEl.dataset.cid}">Save Limit</button>
       `);
       return;
     }
     if (act === 'saveUserLim') {
-      await api('POST', 'admin/user/limit', { uid: Number(actEl.dataset.uid), limit: Number(document.getElementById('uLimInp')?.value || 0) });
+      await api('POST', 'admin/user/limit', { cid: Number(actEl.dataset.cid), limit: Number(document.getElementById('uLimInp')?.value || 0) });
       closeModal(); toast('Limit saved'); await loadData(true); return;
     }
     if (act === 'userLinks') {
-      const r = await api('POST', 'admin/user/links', { uid: Number(actEl.dataset.uid) });
+      const r = await api('POST', 'admin/user/links', { cid: Number(actEl.dataset.cid) });
       const ls = r.links || [];
       openModal(`🔗 ${actEl.dataset.name}'s Links (${ls.length})`, !ls.length ? '<div class="empty">No tracked links.</div>' : ls.map(x => `
         <div class="card" style="background:var(--surface2)">
-          <div style="font-size:12px;font-weight:700">${esc(x.title)}</div>
-          <div class="tli-sub">${esc(x.store.toUpperCase())} · ${inr(x.price)} (Net ${inr(x.pay)})</div>
+          <div style="font-size:12.5px;font-weight:900">${esc(x.name || 'Product')}</div>
+          <div class="tli-sub">${esc((x.store || '').toUpperCase())} · ${inr(x.price)} (Net ${inr(x.pay)})</div>
         </div>
       `).join(''));
       return;
     }
     if (act === 'userLogs') {
-      S.luid = Number(actEl.dataset.uid);
+      S.luid = Number(actEl.dataset.cid);
       S.luidName = actEl.dataset.name;
       S.tab = 'logs';
       S.lpage = 1;
@@ -2673,6 +2919,19 @@ async function runAjioSearch(startPage) {
   } finally {
     S.sloading = false;
     renderMain();
+  }
+}
+
+async function loadRenderHealth() {
+  S.rloading = true;
+  if (S.tab === 'admin' && S.admSub === 'render') renderMain();
+  try {
+    S.rdata = await api('POST', 'admin/render/health', { filter: S.rflt, q: S.rq });
+  } catch (e) {
+    toast(e.message || 'Render health check failed');
+  } finally {
+    S.rloading = false;
+    if (S.tab === 'admin' && S.admSub === 'render') renderMain();
   }
 }
 
