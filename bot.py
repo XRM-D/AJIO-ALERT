@@ -93,6 +93,9 @@ class _RenderLogRingHandler(logging.Handler):
     """Captures live Render stdout/logger lines for the current deploy in a bounded ring buffer."""
     def emit(self, record: logging.LogRecord) -> None:
         try:
+            raw_msg = record.getMessage()
+            if record.name.startswith("httpx") and record.levelno < logging.WARNING and "getUpdates" in raw_msg and "200 OK" in raw_msg:
+                return
             msg = self.format(record)
             ts_utc = datetime.fromtimestamp(record.created, tz=timezone.utc)
             with _RENDER_LOG_LOCK:
@@ -2814,7 +2817,8 @@ def settings_menu_keyboard(qh_on: bool = False, aff_on: bool = False, loot_on: b
             [styled_btn("⏱️ Check Speed", callback_data="menu:speed", style="primary"),
              styled_btn("🎨 Store Logos", callback_data="cfg:logos", style="primary")],
             [styled_btn("🌙 Quiet 1–7 AM: ON" if qh_on else "☀️ Quiet 1–7 AM: OFF", callback_data="cfg:quiet_toggle", style="success" if qh_on else "primary")],
-            [styled_btn("💰 Affiliate Links: ON" if aff_on else "💰 Affiliate Links · Setup", callback_data="cfg:aff_menu", style="success" if aff_on else "primary")],
+            [styled_btn("💰 Affiliate Links: ON" if aff_on else "💰 Affiliate Links · Setup", callback_data="cfg:aff_menu", style="success" if aff_on else "primary"),
+             styled_btn("🖥️ Render Health", callback_data="cfg:render_health", style="primary")],
             [styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ]
     )
@@ -7648,6 +7652,23 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Cancel", callback_data="cfg:cancel", style="danger")]]),
                 )
+            elif sub in ("render_health", "render_err"):
+                txt, kb = _format_render_health_bot(db, flt="errors" if sub == "render_err" else "all")
+                try:
+                    await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
+                except Exception as _re_exc:
+                    if "not modified" not in str(_re_exc).lower():
+                        await context.bot.send_message(chat_id=chat_id, text=txt, parse_mode=ParseMode.HTML, reply_markup=kb)
+            elif sub == "render_txt":
+                d = _collect_render_health(db, flt="all", q="")
+                bio = io.BytesIO((d.get("raw_text") or "No logs captured yet.").encode("utf-8"))
+                bio.name = f"render_logs_deploy_{d['deploy_num']}.txt"
+                await context.bot.send_document(
+                    chat_id=chat_id,
+                    document=bio,
+                    caption=f"<b>📄 Render Deploy #{html.escape(str(d['deploy_num']))} Logs ({d.get('total_buffered', 0)} lines · secrets scrubbed)</b>",
+                    parse_mode=ParseMode.HTML,
+                )
             elif sub == "quiet_toggle":
                 new_val = "0" if _is_quiet_hours_enabled(db) else "1"
                 set_setting(db, "quiet_hours_enabled", new_val)
@@ -9355,7 +9376,7 @@ def _collect_render_health(db, flt: str = "all", q: str = "") -> dict:
 
     last_run_dt = MONITOR_STATS.get("last_run_at")
     mon_ok = True
-    mon_ago = "Starting..."
+    mon_ago = "Active (Idle)" if up_sec > 75 else "Starting..."
     if last_run_dt:
         if last_run_dt.tzinfo is None:
             last_run_dt = last_run_dt.replace(tzinfo=timezone.utc)
@@ -9595,10 +9616,138 @@ async def post_init(app: Application) -> None:
         calc_bill=calculate_final_bill,
         history_json=get_history_data_json,
         render_health=_collect_render_health,
+        live_preview=_preview_product_live,
     )
     logger.info("Registered Telegram bot slash commands & Mini App bridge.")
     await _notify_new_deploy(app.bot)
 
+
+
+async def _preview_product_live(url: str, chat_id: Optional[int] = None) -> dict:
+    """Live-scrape a product URL for Mini-App Search Preview WITHOUT saving to DB or creating alerts."""
+    db = SessionLocal()
+    try:
+        sapi_keys = _get_scraperapi_keys(db)
+        px_list = _get_proxies(db)
+        d_cfg, free_min, p_cfg = _plat_fees(db, "", url)
+    finally:
+        db.close()
+
+    scraped = await fetch_any_product(
+        url,
+        scraperapi_keys=sapi_keys,
+        proxies=px_list,
+        verify_coupons=True,
+        force_refresh=True,
+    )
+    if not scraped or int(scraped.get("current_price") or 0) <= 0:
+        raise ValueError("Live product details fetch nahi ho paya.")
+
+    price = int(scraped.get("current_price") or 0)
+    mrp = int(scraped.get("mrp") or 0)
+    off = int(round((mrp - price) * 100 / mrp)) if (mrp > price > 0) else 0
+    raw_cpns = list(scraped.get("coupons") or [])
+    eff_deliv = int(scraped["scraped_delivery_fee"]) if scraped.get("scraped_delivery_fee") is not None else d_cfg
+    eff_plat = int(scraped["scraped_platform_fee"]) if scraped.get("scraped_platform_fee") is not None else p_cfg
+    bill = calculate_final_bill(
+        selling_price=price,
+        coupons=raw_cpns,
+        delivery_fee_cfg=eff_deliv,
+        free_delivery_min=free_min,
+        platform_fee_cfg=eff_plat,
+    )
+    eval_cpns = bill.get("evaluated_coupons") or raw_cpns
+    raw_sizes = list(scraped.get("sizes") or [])
+    live_sz, oos_sz = [], []
+    for s in raw_sizes:
+        if isinstance(s, dict):
+            nm = str(s.get("size") or s.get("name") or "").strip()
+            if not nm:
+                continue
+            if s.get("in_stock", True):
+                live_sz.append(nm)
+            else:
+                oos_sz.append(nm)
+        else:
+            nm = str(s).strip()
+            if nm:
+                live_sz.append(nm)
+    raw_colors = list(scraped.get("colors") or [])
+    colors = [
+        {"name": str(c.get("name") or c.get("color") or "Variant")[:24], "url": str(c.get("url") or "")}
+        for c in raw_colors[:10] if isinstance(c, dict) and c.get("url")
+    ]
+    return {
+        "title": str(scraped.get("title") or "Product")[:120],
+        "brand": str(scraped.get("brand") or "")[:40],
+        "color": str(scraped.get("color") or "")[:30],
+        "platform": str(scraped.get("platform") or "ajio"),
+        "price": price,
+        "mrp": mrp,
+        "off": off,
+        "pay": int(bill.get("final_payable") or price),
+        "best_coupon": str(bill.get("best_coupon_code") or ""),
+        "coupon_sav": int(bill.get("best_coupon_savings") or 0),
+        "deliv": int(bill.get("delivery_fee") or 0),
+        "pfee": int(bill.get("platform_fee") or 0),
+        "live_sizes": live_sz,
+        "oos_sizes": oos_sz,
+        "coupons_raw": eval_cpns[:15],
+        "colors": colors,
+        "img": str(scraped.get("image_url") or ""),
+        "url": str(scraped.get("resolved_url") or scraped.get("url") or url),
+        "buy": _wrap_affiliate_url(str(scraped.get("resolved_url") or scraped.get("url") or url), str(scraped.get("platform") or "ajio")),
+    }
+
+
+def _format_render_health_bot(db, flt: str = "all") -> Tuple[str, InlineKeyboardMarkup]:
+    d = _collect_render_health(db, flt=flt, q="")
+    st_icon = "🟢" if d["status"] == "HEALTHY" else ("🟡" if d["status"] == "WARNING" else "🔴")
+    probs = d.get("problems") or []
+    prob_lines = "\n".join(f"┃ ⚠️ {html.escape(p)}" for p in probs) if probs else "┃ ✅ Koi server problem detect nahi hui"
+    logs = (d.get("logs") or [])[:8]
+    log_lines = "\n".join(
+        f"┃ <code>{html.escape(str(r.get('t') or ''))}</code> [{html.escape(str(r.get('lvl') or 'INFO'))}] {html.escape(str(r.get('msg') or '')[:85])}"
+        for r in logs
+    ) if logs else "┃ Koi matching log line nahi hai."
+    title_tag = "ERRORS & WARNS" if flt == "errors" else "LIVE HEALTH"
+    txt = (
+        f"<b>🖥️ 𝗥𝗘𝗡𝗗𝗘𝗥 𝗛𝗘𝗔𝗟𝗧𝗛 ✦ {title_tag}</b>\n"
+        f"<b>Deploy #{html.escape(str(d['deploy_num']))} ({html.escape(str(d['build']))})</b>\n\n"
+        f"<b>┏━ 🩺 𝗦𝗘𝗥𝗩𝗘𝗥 𝗦𝗧𝗔𝗧𝗨𝗦</b>\n"
+        f"<b>┃ {st_icon} Status  ▸ {html.escape(d['status'])}</b>\n"
+        f"<b>┃ 🧠 RAM     ▸ {d['ram_mb']} MB / 512 MB ({d['ram_pct']}%)</b>\n"
+        f"<b>┃ 🗄️ DB Ping ▸ {html.escape(d['db_mode'])} · {'OK ' + str(d['db_ms']) + 'ms' if d['db_ok'] else 'ERROR'}</b>\n"
+        f"<b>┃ ⏱️ Uptime  ▸ {html.escape(d['uptime'])}</b>\n"
+        f"<b>┃ 🤖 Monitor ▸ {html.escape(d['monitor_ago'])}</b>\n"
+        f"<b>┃ 🚨 Issues  ▸ {d['err_count']} Err · {d['warn_count']} Warn</b>\n"
+        f"<b>┗━━━━━━━━━━━━━━</b>\n\n"
+        f"<b>┏━ 🔍 𝗣𝗥𝗢𝗕𝗟𝗘𝗠𝗦</b>\n"
+        f"<b>{prob_lines}</b>\n"
+        f"<b>┗━━━━━━━━━━━━━━</b>\n\n"
+        f"<b>┏━ 📜 𝗥𝗘𝗖𝗘𝗡𝗧 𝗟𝗢𝗚𝗦 ({len(d.get('logs') or [])}/{d.get('total_buffered', 0)})</b>\n"
+        f"<b>{log_lines}</b>\n"
+        f"<b>┗━━━━━━━━━━━━━━</b>"
+    )
+    kb = InlineKeyboardMarkup([
+        [styled_btn("🔄 Refresh", callback_data="cfg:render_health", style="success"),
+         styled_btn("⚠️ Errors Only", callback_data="cfg:render_err", style="danger" if d["err_count"] else "primary")],
+        [styled_btn("📄 Download Logs (.txt)", callback_data="cfg:render_txt", style="primary")],
+        [styled_btn("⬅️ Settings", callback_data="menu:settings", style="primary")],
+    ])
+    return txt, kb
+
+
+async def cmd_render(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update.effective_chat.id):
+        await update.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+        return
+    db = SessionLocal()
+    try:
+        txt, kb = _format_render_health_bot(db, flt="all")
+    finally:
+        db.close()
+    await update.message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 def main():
     if not TELEGRAM_BOT_TOKEN:
@@ -9626,6 +9775,7 @@ def main():
     app.add_handler(CommandHandler("status", cmd_status, block=False))
     app.add_handler(CommandHandler("logs", cmd_logs, block=False))
     app.add_handler(CommandHandler("settings", cmd_settings, block=False))
+    app.add_handler(CommandHandler("render", cmd_render, block=False))
     app.add_handler(CommandHandler("setkey", cmd_setkey, block=False))
     app.add_handler(CommandHandler("credits", cmd_credits, block=False))
     app.add_handler(CommandHandler("proxies", cmd_proxies, block=False))

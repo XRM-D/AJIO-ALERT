@@ -177,20 +177,76 @@ def _deal_score(price: int, mrp: int, avg_p: int, low_p: int, hike: bool, oos: b
     return max(10, min(99, score))
 
 
+def _calc_coupon_savings(c: dict, price: int) -> tuple:
+    """Compute exact rupee savings + status note for a coupon dict given selling price."""
+    desc = str(c.get("description") or c.get("label") or "").strip()
+    code = str(c.get("code") or "").strip().upper()
+    sav = int(c.get("savings") or c.get("discount_amount") or c.get("discount") or 0)
+    if c.get("is_free_deliv") or "freedel" in code.lower() or "free delivery" in desc.lower() or "free shipping" in desc.lower():
+        return sav, "Free Delivery"
+    if sav > 0 and c.get("eligible", True):
+        return sav, ""
+    if c.get("eligible") is False and int(c.get("min_cart") or 0) > 0:
+        return 0, f"Min order ₹{int(c['min_cart']):,}"
+    if price <= 0 or not desc:
+        return 0, ""
+
+    min_ord = 0
+    m_min = re.search(r'(?:min(?:imum)?\s*(?:purchase|order|cart|spend|value)\s*(?:of)?|above|on)\s*(?:rs\.?|₹|inr)?\s*([0-9,]{3,7})', desc, re.I)
+    if m_min:
+        try:
+            min_ord = int(m_min.group(1).replace(",", ""))
+        except Exception:
+            min_ord = 0
+    if min_ord > 0 and price < min_ord:
+        return 0, f"Min order ₹{min_ord:,}"
+
+    m_pct = re.search(r'(\d{1,2}(?:\.\d+)?)\s*%', desc)
+    if m_pct:
+        pct = float(m_pct.group(1))
+        calc = int(round(price * pct / 100.0))
+        m_cap = re.search(r'(?:up\s*to|upto|max(?:imum)?)\s*(?:rs\.?|₹|inr)?\s*([0-9,]{2,7})', desc, re.I)
+        if m_cap:
+            try:
+                cap = int(m_cap.group(1).replace(",", ""))
+                if cap > 0:
+                    calc = min(calc, cap)
+            except Exception:
+                pass
+        return max(0, calc), ""
+
+    m_flat = re.search(r'(?:flat|save|get|extra)?\s*(?:rs\.?|₹|inr)\s*([0-9,]{2,7})\s*(?:off|discount)?', desc, re.I)
+    if m_flat:
+        try:
+            flat_v = int(m_flat.group(1).replace(",", ""))
+            if 0 < flat_v < price:
+                return flat_v, ""
+        except Exception:
+            pass
+    return 0, ""
+
+
+def _format_coupons_with_savings(raw_cpns, price: int) -> list:
+    out = []
+    for c in (raw_cpns if isinstance(raw_cpns, list) else [])[:15]:
+        if not isinstance(c, dict):
+            continue
+        code = str(c.get("code") or "").strip()
+        if not code:
+            continue
+        desc = str(c.get("description") or c.get("label") or "")[:110]
+        sav, note = _calc_coupon_savings(c, int(price or 0))
+        out.append({"code": code, "sav": sav, "note": note, "desc": desc})
+    out.sort(key=lambda x: (-int(x["sav"]), 0 if not x["note"] else 1))
+    return out[:12]
+
+
 def _product(p, db, hist_url, buy_url):
     sizes, oos = _sizes(p)
     price = int(p.current_price or 0)
     try:
         raw_cpns = json.loads(p.coupons_json or "[]")
-        coupons = []
-        for c in (raw_cpns if isinstance(raw_cpns, list) else [])[:12]:
-            code = str(c.get("code") or "").strip()
-            if code:
-                coupons.append({
-                    "code": code,
-                    "sav": int(c.get("savings") or 0),
-                    "desc": str(c.get("description") or c.get("label") or "")[:90],
-                })
+        coupons = _format_coupons_with_savings(raw_cpns, price)
     except Exception:
         raw_cpns, coupons = [], []
 
@@ -278,7 +334,7 @@ def _product(p, db, hist_url, buy_url):
         "coupon_sav": int(bill.get("best_coupon_savings") or 0),
         "deliv": int(bill.get("delivery_fee") or 0),
         "pfee": int(bill.get("platform_fee") or 0),
-        "coupons": coupons,
+        "coupons": _format_coupons_with_savings(bill.get("evaluated_coupons"), price) if bill.get("evaluated_coupons") else coupons,
         "low": low_i,
         "avg": avg_i,
         "score": _deal_score(price, mrp_i, avg_i, low_i, hike_b, oos),
@@ -1228,7 +1284,10 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                         "mrp": int(it.get("mrp") or 0),
                         "off": int(it.get("discount_pct") or 0),
                         "pay": pay_val,
-                        "coupon": str(it.get("coupon_code") or it.get("coupon_status") or ""),
+                        "coupon": (
+                            str(it.get("coupon_code") or "").strip()
+                            or (f"Save ₹{int(it.get('coupon_savings') or max(0, p_val - pay_val)):,}" if int(it.get("coupon_savings") or max(0, p_val - pay_val)) > 0 else str(it.get("coupon_status") or "").strip())
+                        ),
                         "sav": int(it.get("coupon_savings") or max(0, p_val - pay_val)),
                         "sizes": sz_list[:10],
                         "img": str(it.get("image_url") or it.get("img") or ""),
@@ -1263,6 +1322,17 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                     "next_page": int(res.get("next_page") or (start_page + 1)),
                     "has_more": bool(res.get("has_more")),
                 }
+            if name == "search/preview":
+                p_fn = _CTX.get("live_preview")
+                if not p_fn:
+                    raise ApiError("Live preview unavailable.", 503)
+                u_str = str(body.get("url") or "").strip()[:1500]
+                if not u_str.startswith(("http://", "https://")):
+                    raise ApiError("Valid product URL nahi mila.")
+                db.close()
+                res = _run_coro(p_fn(u_str, chat_id), timeout=75) or {}
+                res["coupons"] = _format_coupons_with_savings(res.pop("coupons_raw", []), int(res.get("price") or 0))
+                return 200, res
             if name == "admin/render/health":
                 _require_admin(chat_id)
                 rh_fn = _CTX.get("render_health")
@@ -1300,25 +1370,46 @@ APP_HTML = r"""<!DOCTYPE html>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
-:root,body[data-theme="quant"]{
+:root,body[data-theme="quant"],body[data-theme="quant"][data-mode="dark"]{
   --bg:#0b0e11;--header:#0f1318;--surface:#131722;--surface2:#1a1f2e;
   --border:#262d3d;--text:#f1f5f9;--muted:#94a3b8;
   --accent:#00c853;--accent-fg:#031f0d;--pill-bg:rgba(0,200,83,.15);
   --ok:#00e676;--warn:#f59e0b;--err:#ff5252;--thumb:#1a1f2e;
   --r:10px;--rs:7px;--font:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;
 }
-body[data-theme="swiss"]{
+body[data-theme="quant"][data-mode="light"]{
+  --bg:#f2f7f4;--header:#ffffff;--surface:#ffffff;--surface2:#eef5f0;
+  --border:#cfe2d6;--text:#0b1f14;--muted:#4b6356;
+  --accent:#00a846;--accent-fg:#ffffff;--pill-bg:rgba(0,168,70,.14);
+  --ok:#15803d;--warn:#d97706;--err:#dc2626;--thumb:#eef5f0;
+  --r:10px;--rs:7px;--font:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;
+}
+body[data-theme="swiss"],body[data-theme="swiss"][data-mode="light"]{
   --bg:#f4f4f5;--header:#ffffff;--surface:#ffffff;--surface2:#f8fafc;
   --border:#d4d4d8;--text:#09090b;--muted:#52525b;
   --accent:#09090b;--accent-fg:#ffffff;--pill-bg:#e4e4e7;
   --ok:#15803d;--warn:#b45309;--err:#dc2626;--thumb:#f4f4f5;
   --r:10px;--rs:7px;--font:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;
 }
-body[data-theme="paper"]{
+body[data-theme="swiss"][data-mode="dark"]{
+  --bg:#09090b;--header:#111114;--surface:#16161a;--surface2:#202026;
+  --border:#2e2e36;--text:#fafafa;--muted:#a1a1aa;
+  --accent:#f4f4f5;--accent-fg:#09090b;--pill-bg:rgba(244,244,245,.14);
+  --ok:#22c55e;--warn:#f59e0b;--err:#f87171;--thumb:#202026;
+  --r:10px;--rs:7px;--font:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;
+}
+body[data-theme="paper"],body[data-theme="paper"][data-mode="light"]{
   --bg:#f7f5f0;--header:#fdfcf9;--surface:#ffffff;--surface2:#f5f3ee;
   --border:#dfd9ce;--text:#1c1917;--muted:#57534e;
   --accent:#ea580c;--accent-fg:#ffffff;--pill-bg:rgba(234,88,12,.13);
   --ok:#15803d;--warn:#c2410c;--err:#b91c1c;--thumb:#f5f3ee;
+  --r:12px;--rs:8px;--font:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;
+}
+body[data-theme="paper"][data-mode="dark"]{
+  --bg:#12100e;--header:#191613;--surface:#1e1a16;--surface2:#29231d;
+  --border:#3b3128;--text:#faf6f0;--muted:#b5a898;
+  --accent:#f97316;--accent-fg:#1a0c02;--pill-bg:rgba(249,115,22,.18);
+  --ok:#22c55e;--warn:#fb923c;--err:#f87171;--thumb:#29231d;
   --r:12px;--rs:8px;--font:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;
 }
 html,body{height:100%;background:var(--bg);color:var(--text);font-family:var(--font);font-size:13px;font-weight:700;-webkit-font-smoothing:antialiased;overflow:hidden}
@@ -1487,27 +1578,33 @@ const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : 
 if (tg) { try { tg.ready(); tg.expand(); } catch(e){} }
 
 const THEMES = [
-  { id: 'quant', label: 'Quant', dark: true },
-  { id: 'paper', label: 'Paper', dark: false },
-  { id: 'swiss', label: 'Swiss', dark: false }
+  { id: 'paper', label: 'Paper' },
+  { id: 'quant', label: 'Quant' },
+  { id: 'swiss', label: 'Swiss' }
 ];
 let themeIdx = 0;
-let lastLightIdx = 1;
+let colorMode = 'light';
 try {
-  const saved = localStorage.getItem('dmrx_theme');
-  const idx = THEMES.findIndex(t => t.id === saved);
+  const savedT = localStorage.getItem('dmrx_theme');
+  const idx = THEMES.findIndex(t => t.id === savedT);
   if (idx >= 0) themeIdx = idx;
+  const savedM = localStorage.getItem('dmrx_mode');
+  if (savedM === 'dark' || savedM === 'light') colorMode = savedM;
+  else if (THEMES[themeIdx].id === 'quant') colorMode = 'dark';
 } catch(e){}
 
 function applyTheme() {
   const t = THEMES[themeIdx];
-  if (!t.dark) lastLightIdx = themeIdx;
   document.body.setAttribute('data-theme', t.id);
+  document.body.setAttribute('data-mode', colorMode);
   const b = document.getElementById('thBtn');
   if (b) b.textContent = t.label;
   const dm = document.getElementById('darkToggle');
-  if (dm) dm.textContent = t.dark ? '☀️' : '🌙';
-  try { localStorage.setItem('dmrx_theme', t.id); } catch(e){}
+  if (dm) dm.textContent = colorMode === 'dark' ? '☀️' : '🌙';
+  try {
+    localStorage.setItem('dmrx_theme', t.id);
+    localStorage.setItem('dmrx_mode', colorMode);
+  } catch(e){}
 }
 applyTheme();
 
@@ -1519,7 +1616,7 @@ const S = {
   detailPid: null,
   detailHist: null,
   detailHistLoading: false,
-  detailHistRange: '24H',
+  detailHistRange: 'All',
   detailAn: null,
   detailAnLoading: false,
   detailAnScope: 'auto',
@@ -1706,11 +1803,14 @@ function viewDeals() {
 async function openDeal(pid, scrollToAnalytics = false) {
   S.detailPid = pid;
   S.detailHist = null;
+  S.detailHistRange = 'All';
   S.detailAn = null;
   S.detailHistLoading = true;
   S.detailAnLoading = true;
-  document.getElementById('detailSheet').classList.remove('hide');
-  renderDetailSheet();
+  const sh = document.getElementById('detailSheet');
+  sh.classList.remove('hide');
+  sh.scrollTop = 0;
+  renderDetailSheet(true);
 
   const al = (S.data.alerts || []).find(a => a.pid === pid);
   const aid = al ? al.id : 0;
@@ -1818,8 +1918,11 @@ function bindChartScrub() {
   box.ontouchmove = (e) => { if (e.touches && e.touches[0]) upd(e.touches[0].clientX); };
 }
 
-function renderDetailSheet() {
+function renderDetailSheet(resetScroll = false) {
   const sh = document.getElementById('detailSheet');
+  const prevShScroll = resetScroll ? 0 : sh.scrollTop;
+  const prevBodyEl = sh.querySelector('.sbody');
+  const prevBodyScroll = (resetScroll || !prevBodyEl) ? 0 : prevBodyEl.scrollTop;
   const p = (S.data && S.data.products || []).find(x => x.id === S.detailPid);
   if (!p) { closeDeal(); return; }
   const al = (S.data.alerts || []).find(a => a.pid === p.id);
@@ -1987,6 +2090,12 @@ function renderDetailSheet() {
     </div>
   `;
   if (!S.detailHistLoading && ptsView.length) bindChartScrub();
+  const newBodyEl = sh.querySelector('.sbody');
+  if (newBodyEl) {
+    newBodyEl.scrollTop = prevBodyScroll;
+    if (prevBodyScroll > 0) requestAnimationFrame(() => { newBodyEl.scrollTop = prevBodyScroll; });
+  }
+  sh.scrollTop = prevShScroll;
 }
 
 /* ==================== 2. AJIO SEARCH TAB ==================== */
@@ -2143,7 +2252,10 @@ function viewLogs() {
       `).join('')}
     </div>
     <div class="irow">
-      <input class="inp" type="date" id="logDateInp" value="${esc(S.ldate)}" style="max-width:142px;flex-shrink:0">
+      <label style="position:relative;display:flex;align-items:center;justify-content:center;width:116px;flex-shrink:0;height:38px;border-radius:var(--rs);border:1px solid var(--border);background:var(--surface);font-size:11.5px;font-weight:800;color:${S.ldate ? 'var(--accent)' : 'var(--muted)'};cursor:pointer;overflow:hidden">
+        <span>${S.ldate ? '📅 ' + esc(S.ldate) : '📅 Date'}</span>
+        <input type="date" id="logDateInp" value="${esc(S.ldate)}" style="position:absolute;inset:0;opacity:0;width:100%;height:100%;cursor:pointer">
+      </label>
       <input class="inp" id="logQInp" placeholder="Search logs..." value="${esc(S.lq)}">
       <button class="btn pri" style="width:52px;flex-shrink:0" data-act="searchLogs">Go</button>
     </div>
@@ -2181,11 +2293,7 @@ function viewLogs() {
             <b style="color:var(--text)">Top Spenders:</b> ${st.spenders.slice(0, 3).map((x, i) => `${i + 1}. ${esc(x.name)} (${x.cr} cr)`).join(' · ')}
           </div>
         ` : ''}
-        ${(st.errors || []).length ? `
-          <div style="font-size:10.5px;color:var(--err);line-height:1.35">
-            <b>Recent Errors:</b> ${st.errors.slice(0, 2).map(e => esc(e)).join(' | ')}
-          </div>
-        ` : ''}
+
         ${isAdm ? `<div class="brow c2"><button class="btn sm" data-act="reloadLogs">↻ Refresh Logs</button><button class="btn sm err" data-act="clearAllLogs">🗑️ Clear Logs</button></div>` : ''}
       </div>
 
@@ -2406,7 +2514,7 @@ function viewAdmin() {
 
 /* ==================== GLOBAL EVENT HANDLERS ==================== */
 document.getElementById('darkToggle').onclick = () => {
-  themeIdx = THEMES[themeIdx].dark ? lastLightIdx : 0;
+  colorMode = colorMode === 'dark' ? 'light' : 'dark';
   applyTheme();
   if (S.detailPid) renderDetailSheet();
 };
@@ -2528,28 +2636,88 @@ document.addEventListener('click', async (e) => {
     if (act === 'previewSearchItem') {
       const it = S.sres && S.sres.items && S.sres.items[Number(actEl.dataset.sidx)];
       if (!it) return;
-      openModal(it.brand ? `${it.brand} · AJIO` : 'Ajio Product Preview', `
+      const mTitle = it.brand ? `${it.brand} · AJIO` : 'Live Product Preview';
+      openModal(mTitle, `
         <div style="display:flex;gap:12px;align-items:flex-start">
-          <div class="dthumb" style="width:92px;height:112px">
+          <div class="dthumb" style="width:86px;height:106px">
             ${it.img ? `<img src="${esc(it.img)}" alt="">` : '<span style="font-size:28px">🛍️</span>'}
             <span class="dplat">AJIO</span>
           </div>
           <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:5px">
-            <div style="font-size:13.5px;font-weight:900;line-height:1.3">${esc(it.title)}</div>
+            <div style="font-size:13px;font-weight:900;line-height:1.3">${esc(it.title)}</div>
             <div class="dprices">
-              <span class="pnow" style="font-size:18px">${inr(it.price)}</span>
+              <span class="pnow" style="font-size:17px">${inr(it.price)}</span>
               ${it.mrp > it.price ? `<span class="pmrp">${inr(it.mrp)}</span>` : ''}
               ${it.off > 0 ? `<span class="poff">${it.off}% OFF</span>` : ''}
             </div>
-            <div style="font-size:11.5px;color:var(--accent)">Net Payable: ${inr(it.pay)}${it.coupon ? ' · ' + esc(it.coupon) : ''}</div>
-            ${(it.sizes || []).length ? `<div style="font-size:11px;color:var(--muted)">Sizes: ${esc(it.sizes.join(', '))}</div>` : ''}
+            <div style="font-size:11.5px;color:var(--muted)">⏳ Live sizes, coupons & bill fetch ho raha hai...</div>
           </div>
         </div>
-        <div class="brow c2">
-          <button class="btn pri" data-act="trackUrl" data-url="${esc(it.url)}">+ Track Now</button>
-          <button class="btn" data-act="buyProd" data-url="${esc(it.url)}">🛒 Open Ajio</button>
-        </div>
       `);
+      try {
+        const pv = await api('POST', 'search/preview', { url: it.url });
+        const cList = pv.coupons || [];
+        openModal(pv.brand ? `${pv.brand} · ${pv.platform.toUpperCase()}` : mTitle, `
+          <div style="display:flex;gap:12px;align-items:flex-start">
+            <div class="dthumb" style="width:88px;height:110px">
+              ${pv.img ? `<img src="${esc(pv.img)}" alt="">` : '<span style="font-size:28px">🛍️</span>'}
+              <span class="dplat">${esc((pv.platform || 'ajio').toUpperCase())}</span>
+            </div>
+            <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px">
+              <div style="font-size:13px;font-weight:900;line-height:1.3">${esc(pv.title)}</div>
+              ${pv.color ? `<div style="font-size:11px;color:var(--muted)">Colour: ${esc(pv.color)}</div>` : ''}
+              <div class="dprices">
+                <span class="pnow" style="font-size:18px">${inr(pv.price)}</span>
+                ${pv.mrp > pv.price ? `<span class="pmrp">${inr(pv.mrp)}</span>` : ''}
+                ${pv.off > 0 ? `<span class="poff">${pv.off}% OFF</span>` : ''}
+              </div>
+              <div style="font-size:11.5px;color:${(pv.live_sizes || []).length ? 'var(--ok)' : 'var(--err)'}">
+                ${(pv.live_sizes || []).length ? '🟢 In Stock: ' + esc(pv.live_sizes.join(', ')) : '⛔ Out of Stock'}
+              </div>
+              ${(pv.oos_sizes || []).length ? `<div style="font-size:10.5px;color:var(--err)">⛔ OOS: ${esc(pv.oos_sizes.join(', '))}</div>` : ''}
+            </div>
+          </div>
+          <div class="card" style="background:var(--surface2);margin:0">
+            <div class="chead">
+              <span class="ctitle">🧾 Live Order Bill</span>
+              ${pv.best_coupon ? `<button class="mpill" style="border:none;cursor:pointer" data-copy="${esc(pv.best_coupon)}">${esc(pv.best_coupon)} 📋</button>` : '<span class="mpill">No Coupon</span>'}
+            </div>
+            <div class="bill">
+              <div class="brow-t"><span>Selling Price</span><b>${inr(pv.price)}</b></div>
+              ${pv.coupon_sav > 0 ? `<div class="brow-t"><span>Coupon (${esc(pv.best_coupon)})</span><b style="color:var(--ok)">-${inr(pv.coupon_sav)}</b></div>` : ''}
+              <div class="brow-t"><span>Delivery Fee</span><b>${pv.deliv > 0 ? inr(pv.deliv) : 'FREE'}</b></div>
+              ${pv.pfee > 0 ? `<div class="brow-t"><span>Platform Fee</span><b>${inr(pv.pfee)}</b></div>` : ''}
+              <div class="brow-t tot"><span>FINAL PAYABLE</span><b>${inr(pv.pay)}</b></div>
+            </div>
+          </div>
+          ${cList.length ? `
+            <div style="display:flex;flex-direction:column;gap:6px">
+              <div class="ctitle">🎟️ Active Coupons (${cList.length})</div>
+              ${cList.slice(0, 5).map(c => `
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 9px;border-radius:var(--rs);background:var(--surface2);border:1px solid var(--border)">
+                  <div style="min-width:0">
+                    <div style="font-size:12px;font-weight:900">${esc(c.code)} <span style="color:${c.sav > 0 ? 'var(--ok)' : 'var(--warn)'}">· ${c.sav > 0 ? 'Save ' + inr(c.sav) : esc(c.note || 'Checkout')}</span></div>
+                    ${c.desc ? `<div style="font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(c.desc)}</div>` : ''}
+                  </div>
+                  <button class="btn sm pri" style="width:58px;flex-shrink:0" data-copy="${esc(c.code)}">Copy</button>
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
+          <div class="brow c2">
+            <button class="btn pri" data-act="trackUrl" data-url="${esc(pv.url)}">+ Track & Set Alert</button>
+            <button class="btn" data-act="buyProd" data-url="${esc(pv.buy)}">🛒 Buy Now</button>
+          </div>
+        `);
+      } catch (err) {
+        openModal(mTitle, `
+          <div class="empty" style="padding:14px">${esc(err.message || 'Live preview fetch fail ho gaya.')}</div>
+          <div class="brow c2">
+            <button class="btn pri" data-act="trackUrl" data-url="${esc(it.url)}">+ Track Now</button>
+            <button class="btn" data-act="buyProd" data-url="${esc(it.url)}">🛒 Open Ajio</button>
+          </div>
+        `);
+      }
       return;
     }
 
@@ -2610,7 +2778,7 @@ document.addEventListener('click', async (e) => {
               <strong style="font-size:13.5px">${esc(c.code)}</strong>
               <button class="btn sm pri" style="width:74px" data-copy="${esc(c.code)}">Copy</button>
             </div>
-            <div style="font-size:12px;color:var(--ok)">Save ${inr(c.sav)}</div>
+            <div style="font-size:12px;color:${c.sav > 0 ? 'var(--ok)' : (c.note === 'Free Delivery' ? 'var(--ok)' : 'var(--warn)')}">${c.sav > 0 ? 'Save ' + inr(c.sav) : (c.note ? esc(c.note) : 'Applicable at checkout')}</div>
             ${c.desc ? `<div style="font-size:11px;color:var(--muted)">${esc(c.desc)}</div>` : ''}
           </div>
         `).join(''));
@@ -2736,11 +2904,16 @@ document.addEventListener('click', async (e) => {
       if (!u) return toast('Product URL missing');
       actEl.disabled = true; actEl.textContent = 'Tracking...';
       try {
-        await api('POST', 'add', { text: u, url: u });
+        const res = await api('POST', 'add', { text: u, url: u });
         actEl.textContent = '✓ Tracked';
-        toast('Added to Deals!');
         closeModal();
-        loadData(true);
+        await loadData(true);
+        if (res && res.pid) {
+          openDeal(Number(res.pid));
+          toast('Tracked! Size & Target Price set karne ke liye Alert dabao.');
+        } else {
+          toast('Added to Deals!');
+        }
       } catch (err) {
         actEl.disabled = false; actEl.textContent = '+ Track';
         toast(err.message || 'Track failed');
