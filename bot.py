@@ -900,7 +900,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
             })
             return
         if path.startswith("/api/"):
-            self._api("GET", path[5:], {})
+            self._api("GET", path[5:], {k: (v[0] if len(v) == 1 else v) for k, v in qs.items()})
             return
         if path not in ("/history", "/history_data", "/dashboard"):
             self._send_bytes(404, b"Not Found", "text/plain; charset=utf-8")
@@ -9270,7 +9270,7 @@ async def _run_scheduled_checks_inner(context: ContextTypes.DEFAULT_TYPE, force_
 
 
 async def _notify_new_deploy(bot) -> None:
-    """Sends a clean Telegram notification whenever a new Render deploy goes live (deduped by commit/deploy ID)."""
+    """Sends a clean Telegram notification with persistent Deploy Counter whenever a new Render deploy goes live."""
     commit = (os.getenv("RENDER_GIT_COMMIT") or "").strip()
     deploy_id = (os.getenv("RENDER_DEPLOY_ID") or "").strip()
     build_key = deploy_id or commit or ""
@@ -9278,13 +9278,38 @@ async def _notify_new_deploy(bot) -> None:
     db_mode = "PostgreSQL DB" if os.getenv("DATABASE_URL", "").startswith(("postgres://", "postgresql://")) else "SQLite DB"
     now_ist = datetime.now(IST).strftime("%I:%M %p IST · %d %b")
 
+    prev_short = ""
+    deploy_num = 1
     db = SessionLocal()
     try:
+        prev_build = get_setting_str(db, "last_deployed_build", "").strip()
+        if build_key and prev_build == build_key:
+            return
+
+        # Persistent deploy counter (seeds from DEPLOY_COUNT_BASE env or prior build if first time)
+        raw_cnt = get_setting_str(db, "deploy_count", "").strip()
+        env_base = int(os.getenv("DEPLOY_COUNT_BASE", "0") or 0)
+        if raw_cnt.isdigit():
+            prev_cnt = max(int(raw_cnt), env_base)
+        else:
+            prev_cnt = max(env_base, 1 if prev_build else 0)
+        deploy_num = prev_cnt + 1
+        prev_short = prev_build[:7] if prev_build else ""
+
+        set_setting(db, "deploy_count", str(deploy_num))
         if build_key:
-            prev_build = get_setting_str(db, "last_deployed_build", "")
-            if prev_build == build_key:
-                return
             set_setting(db, "last_deployed_build", build_key)
+        set_setting(db, "last_deployed_at", now_ist)
+
+        # Keep compact deploy history log in BotSetting (last 30 deploys)
+        try:
+            hist = json.loads(get_setting_str(db, "deploy_history_json", "[]") or "[]")
+            if not isinstance(hist, list):
+                hist = []
+        except Exception:
+            hist = []
+        hist.append({"num": deploy_num, "build": short_build, "at": now_ist})
+        set_setting(db, "deploy_history_json", json.dumps(hist[-30:]))
 
         target_chat = ADMIN_TELEGRAM_ID if ADMIN_TELEGRAM_ID > 0 else 0
         if not target_chat:
@@ -9299,25 +9324,43 @@ async def _notify_new_deploy(bot) -> None:
             al = db.query(Alert).order_by(Alert.id.desc()).first()
             if al:
                 target_chat = int(al.chat_id)
+
+        try:
+            add_activity_log(
+                db,
+                event_type="DEPLOY",
+                status="OK",
+                site_url="",
+                product_title=f"Deploy #{deploy_num} ({short_build})",
+                details=f"New code deployed · {db_mode}" + (f" · Prev: {prev_short}" if prev_short else ""),
+                credits_used=0,
+                chat_id=target_chat or 0,
+            )
+        except Exception:
+            pass
+
         if not target_chat:
             return
     finally:
         db.close()
 
+    prev_txt = f" (Prev #{deploy_num - 1} · {prev_short})" if prev_short else (f" (Prev #{deploy_num - 1})" if deploy_num > 1 else "")
     rich_h = (
-        f"<p><b>🚀 NEW CODE DEPLOYED · DMRX ALERT</b></p>"
+        f"<p><b>🚀 NEW CODE DEPLOYED · DMRX ALERT · #{deploy_num}</b></p>"
         f"<table>"
         f"<tr><th><b>Status</b></th><th><b>Details</b></th></tr>"
         f"<tr><td><b>🟢 Bot</b></td><td><b>Live &amp; Running</b></td></tr>"
+        f"<tr><td><b>🔢 Deploy Count</b></td><td><b>#{deploy_num}{html.escape(prev_txt)}</b></td></tr>"
         f"<tr><td><b>📦 Build</b></td><td><b>{html.escape(short_build)}</b></td></tr>"
         f"<tr><td><b>🗄️ Storage</b></td><td><b>{html.escape(db_mode)}</b></td></tr>"
         f"<tr><td><b>⏱️ Deployed</b></td><td><b>{html.escape(now_ist)}</b></td></tr>"
         f"</table>"
     )
     fb_h = (
-        f"<b>🚀 NEW CODE DEPLOYED · DMRX ALERT</b>\n"
+        f"<b>🚀 NEW CODE DEPLOYED · DMRX ALERT · #{deploy_num}</b>\n"
         f"<blockquote>"
         f"<b>🟢 Bot: Live &amp; Running</b>\n"
+        f"<b>🔢 Deploy Count: #{deploy_num}{html.escape(prev_txt)}</b>\n"
         f"<b>📦 Build: <code>{html.escape(short_build)}</code></b>\n"
         f"<b>🗄️ Storage: {html.escape(db_mode)}</b>\n"
         f"<b>⏱️ Deployed: {html.escape(now_ist)}</b>"
@@ -9326,7 +9369,7 @@ async def _notify_new_deploy(bot) -> None:
     kb = InlineKeyboardMarkup([[styled_btn("🏠 Open Home", callback_data="menu:home", style="success")]])
     try:
         await _send_rich_html(bot, target_chat, rich_h, fb_h, reply_markup=kb, clean_prev=False, track_ui=False)
-        logger.info("Sent new deploy notification to chat %s (build=%s)", target_chat, short_build)
+        logger.info("Sent new deploy notification to chat %s (deploy=#%s, build=%s)", target_chat, deploy_num, short_build)
     except Exception as exc:
         logger.warning("Deploy notify skipped: %s", exc)
 
@@ -9373,6 +9416,7 @@ async def post_init(app: Application) -> None:
         ajio_search=search_ajio_products,
         plat_fees=_plat_fees,
         calc_bill=calculate_final_bill,
+        history_json=get_history_data_json,
     )
     logger.info("Registered Telegram bot slash commands & Mini App bridge.")
     await _notify_new_deploy(app.bot)

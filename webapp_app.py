@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import re
@@ -30,6 +31,8 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl
 
 from database import (
+    PriceSnapshot,
+    record_user_credits,
     ActivityLog,
     Alert,
     BotSetting,
@@ -224,8 +227,43 @@ def _product(p, db, hist_url, buy_url):
     low_i = int(p.all_time_low or 0)
     avg_i = int(p.avg_price or 0)
     hike_b = bool(getattr(p, "pre_sale_hike", False))
+    now_ist = datetime.now(IST)
+    chk_dt = getattr(p, "last_checked_at", None)
+    checked_at = "Never"
+    checked_ago = "Not checked"
+    checked_stale = True
+    checked_epoch = 0
+    if chk_dt:
+        if chk_dt.tzinfo is None:
+            chk_dt = chk_dt.replace(tzinfo=timezone.utc)
+        chk_ist = chk_dt.astimezone(IST)
+        checked_epoch = int(chk_ist.timestamp())
+        checked_at = chk_ist.strftime("%d %b · %I:%M %p IST").lstrip("0")
+        age_s = max(0, int((now_ist - chk_ist).total_seconds()))
+        if age_s < 90:
+            checked_ago = "Live · just now"
+            checked_stale = False
+        elif age_s < 900:
+            checked_ago = f"Live · {age_s // 60}m ago"
+            checked_stale = False
+        elif age_s < 3600:
+            checked_ago = f"{age_s // 60}m ago"
+            checked_stale = True
+        elif age_s < 86400:
+            checked_ago = f"{age_s // 3600}h {(age_s % 3600) // 60}m ago"
+            checked_stale = True
+        else:
+            checked_ago = f"{age_s // 86400}d ago"
+            checked_stale = True
     return {
         "id": p.id,
+        "checked_at": checked_at,
+        "checked_ago": checked_ago,
+        "checked_stale": checked_stale,
+        "checked_epoch": checked_epoch,
+        "url": p.url or "",
+        "sku": p.sku or "",
+        "ath": int(getattr(p, "all_time_high", 0) or 0),
         "store": (p.platform or "ajio").lower(),
         "brand": p.brand or "",
         "title": p.title or "Product",
@@ -287,9 +325,9 @@ def _serialize_log_row(lg, u_map=None) -> dict:
     }
 
 
-def _compute_accurate_log_stats(db) -> dict:
+def _compute_accurate_log_stats(db, rows=None) -> dict:
     """Accurate Logs Analytics matching bot.py (exact health %, real product spenders, <1% stores)."""
-    stat_logs = db.query(ActivityLog).order_by(ActivityLog.id.desc()).limit(1000).all()
+    stat_logs = rows if rows is not None else db.query(ActivityLog).order_by(ActivityLog.id.desc()).limit(2000).all()
     ok_n, err_n, cr_sum = 0, 0, 0
     auto_n, auto_cr, track_n, track_cr, search_n, search_cr, ref_n, ref_cr, alert_n, other_n, other_cr = 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
     prod_chk_cr, prod_chk_cnt = 0, 0
@@ -404,6 +442,97 @@ def _compute_accurate_log_stats(db) -> dict:
         "errors": recent_errs,
     }
 
+
+
+def _query_filtered_logs(db, params: dict, chat_id: int, is_adm: bool) -> dict:
+    """Date-filtered, searchable, paginated Activity Logs + Logs Analyse for that exact date range."""
+    rng = str(params.get("range") or "today").strip().lower()
+    custom_date = str(params.get("date") or "").strip()
+    flt = str(params.get("filter") or "all").strip().lower()
+    q_kw = str(params.get("q") or "").strip().lower()
+    uid_raw = params.get("uid")
+    page = max(1, int(params.get("page") or 1))
+    per_page = 30
+
+    now_ist = datetime.now(IST)
+    today_start = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+    start_utc = None
+    end_utc = None
+    label = "All-Time"
+
+    if custom_date and re.match(r"^\d{4}-\d{2}-\d{2}$", custom_date):
+        try:
+            d_dt = datetime.strptime(custom_date, "%Y-%m-%d").replace(tzinfo=IST)
+            start_utc = d_dt.astimezone(timezone.utc).replace(tzinfo=None)
+            end_utc = (d_dt + timedelta(days=1)).astimezone(timezone.utc).replace(tzinfo=None)
+            rng = "date"
+            label = d_dt.strftime("%d %b %Y")
+        except Exception:
+            pass
+    elif rng == "today":
+        start_utc = today_start.astimezone(timezone.utc).replace(tzinfo=None)
+        label = "Today"
+    elif rng == "yesterday":
+        y_start = today_start - timedelta(days=1)
+        start_utc = y_start.astimezone(timezone.utc).replace(tzinfo=None)
+        end_utc = today_start.astimezone(timezone.utc).replace(tzinfo=None)
+        label = "Yesterday"
+    elif rng == "7d":
+        start_utc = (today_start - timedelta(days=6)).astimezone(timezone.utc).replace(tzinfo=None)
+        label = "Last 7 Days"
+    elif rng == "30d":
+        start_utc = (today_start - timedelta(days=29)).astimezone(timezone.utc).replace(tzinfo=None)
+        label = "Last 30 Days"
+
+    q = db.query(ActivityLog)
+    if start_utc is not None:
+        q = q.filter(ActivityLog.created_at >= start_utc)
+    if end_utc is not None:
+        q = q.filter(ActivityLog.created_at < end_utc)
+    if not is_adm:
+        q = q.filter(ActivityLog.chat_id == chat_id)
+    elif uid_raw not in (None, "", "0", 0):
+        try:
+            q = q.filter(ActivityLog.chat_id == int(uid_raw))
+        except Exception:
+            pass
+
+    all_rows = q.order_by(ActivityLog.id.desc()).limit(3000).all()
+    stats = _compute_accurate_log_stats(db, rows=all_rows)
+
+    filtered = []
+    for r in all_rows:
+        et = (r.event_type or "").upper()
+        st = (r.status or "").upper()
+        if flt == "alerts" and not ("ALERT" in et or et in ("NOTIFY", "COUPON_ALERT")):
+            continue
+        if flt == "errors" and not (st in ("ERR", "ERROR", "FAIL") or et == "ERROR"):
+            continue
+        if flt == "auto" and et not in ("AUTO_CHECK", "MONITOR", "CRON", "PRICE_CHECK"):
+            continue
+        if flt == "manual" and et in ("AUTO_CHECK", "MONITOR", "CRON", "PRICE_CHECK"):
+            continue
+        if q_kw:
+            blob = f"{r.product_title or ''} {r.details or ''} {r.event_type or ''} {r.site_url or ''}".lower()
+            if q_kw not in blob:
+                continue
+        filtered.append(r)
+
+    u_map = {u.chat_id: (u.full_name or u.username or str(u.chat_id)) for u in db.query(BotUser).all()}
+    total = len(filtered)
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = min(page, pages)
+    chunk = filtered[(page - 1) * per_page : page * per_page]
+    return {
+        "logs": [_serialize_log_row(r, u_map) for r in chunk],
+        "total": total,
+        "page": page,
+        "pages": pages,
+        "range": rng,
+        "date": custom_date,
+        "label": label,
+        "stats": stats,
+    }
 
 def _admin_payload(db) -> dict:
     keys = _CTX["get_keys"](db) if "get_keys" in _CTX else []
@@ -718,16 +847,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
             if method == "GET" and name == "data":
                 return 200, _data(db, chat_id, is_adm)
             if method == "GET" and name == "logs":
-                _require_admin(chat_id)
-                logs = db.query(ActivityLog).order_by(ActivityLog.id.desc()).limit(200).all()
-                lines = []
-                for lg in reversed(logs):
-                    ts = lg.created_at
-                    if ts and ts.tzinfo is None:
-                        ts = ts.replace(tzinfo=timezone.utc)
-                    ts_s = ts.astimezone(IST).strftime("%Y-%m-%d %H:%M:%S IST") if ts else ""
-                    lines.append(f"[{ts_s}] [{lg.event_type}/{lg.status}] {lg.product_title or ''} | {lg.details or ''} (cr={lg.credits_used or 0})")
-                return 200, {"text": "\n".join(lines) or "No logs recorded."}
+                return 200, _query_filtered_logs(db, body or {}, chat_id, is_adm)
 
             if method != "POST":
                 raise ApiError("Not found", 404)
@@ -742,11 +862,47 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
             if name == "add":
                 db.close()
                 return 200, _add(chat_id, body)
+            if name == "logs/query":
+                return 200, _query_filtered_logs(db, body or {}, chat_id, is_adm)
+            if name == "product/history":
+                pid = _int(body, "pid", 1, 2**31)
+                prod = db.query(Product).filter(Product.id == pid).first()
+                if not prod:
+                    raise ApiError("Product nahi mila.", 404)
+                if not is_adm:
+                    w = db.query(UserWatch).filter(UserWatch.chat_id == chat_id, UserWatch.product_id == pid).first()
+                    al = db.query(Alert).filter(Alert.chat_id == chat_id, Alert.product_id == pid).first()
+                    if not w and not al:
+                        raise ApiError("Product nahi mila.", 404)
+                h_fn = _CTX.get("history_json")
+                if h_fn:
+                    res = h_fn(db, pid) or {}
+                else:
+                    snaps = db.query(PriceSnapshot).filter(PriceSnapshot.product_id == pid).order_by(PriceSnapshot.recorded_at.asc()).limit(400).all()
+                    pts = []
+                    for s in snaps:
+                        if int(s.selling_price or 0) <= 0:
+                            continue
+                        dt = s.recorded_at
+                        if dt and dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        pts.append({"t": int(dt.timestamp() * 1000) if dt else 0, "sp": int(s.selling_price or 0), "fp": int(s.final_payable or s.selling_price or 0), "sz": 1})
+                    sps = [pt["sp"] for pt in pts]
+                    res = {
+                        "points": pts,
+                        "atl": min(sps) if sps else int(prod.current_price or 0),
+                        "ath": max(sps) if sps else int(prod.current_price or 0),
+                        "avg": int(round(sum(sps) / len(sps))) if sps else int(prod.current_price or 0),
+                        "compare": [],
+                        "elapsed_s": 0.1,
+                    }
+                res["cur"] = int(prod.current_price or 0)
+                return 200, res
             if name == "product/refresh":
                 pid = _int(body, "pid", 1, 2**31)
                 watched = db.query(UserWatch).filter(UserWatch.chat_id == chat_id, UserWatch.product_id == pid).first()
                 prod = db.query(Product).filter(Product.id == pid).first()
-                if not watched or not prod:
+                if (not watched and not is_adm) or not prod:
                     raise ApiError("Product nahi mila.", 404)
                 p_url = prod.url
                 db.close()
@@ -997,40 +1153,104 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                     raise ApiError("Search keyword daalo (min 2 chars).")
                 min_p = _int(body, "min_price", 0, 500000, 0)
                 max_p = _int(body, "max_price", 0, 500000, 0)
+                start_page = _int(body, "start_page", 0, 20, 0)
                 sort_by = str(body.get("sort") or "prce-asc")
-                if sort_by not in ("prce-asc", "prce-desc", "discount-desc", "relevance"):
+                if sort_by not in ("prce-asc", "prce-desc", "discount-desc", "deal", "relevance"):
                     sort_by = "prce-asc"
                 size_f = str(body.get("size") or "").strip().upper()
+                brand_f = str(body.get("brand") or "").strip().lower()
                 cpn_only = bool(body.get("coupon_only", False))
                 keys_now = _CTX["get_keys"](db)
                 px_now = _CTX["get_proxies"](db)
                 db.close()
-                res = _run_coro(s_fn(q_str, min_price=min_p, max_price=max_p, page_size=45, scraperapi_keys=keys_now, proxies=px_now, sort_by=sort_by, max_pages=2), timeout=75)
-                raw_items = res.get("items") or []
-                out_items = []
+
+                t0_s = time.monotonic()
+                sig_params = inspect.signature(s_fn).parameters
+                call_kwargs = {
+                    k: v for k, v in dict(
+                        query=q_str,
+                        min_price=min_p,
+                        max_price=max_p,
+                        page_size=45,
+                        scraperapi_keys=keys_now,
+                        proxies=px_now,
+                        start_page=start_page,
+                        max_pages=3 if start_page == 0 else 2,
+                    ).items() if k in sig_params
+                }
+                res = _run_coro(s_fn(**call_kwargs), timeout=65) or {}
+                elapsed_s = round(time.monotonic() - t0_s, 1)
+                raw_items = list(res.get("items") or [])
+
+                matched = []
                 for it in raw_items:
-                    sz_list = [str(x).upper() for x in (it.get("sizes") or [])]
-                    if size_f and size_f not in ("ANY", "ALL") and size_f not in sz_list:
+                    sz_list = [str(x).upper() for x in (it.get("sizes") or []) if str(x).strip()]
+                    if size_f and size_f not in ("ANY", "ALL") and sz_list and size_f not in sz_list:
                         continue
-                    if cpn_only and not it.get("coupon_code"):
+                    if brand_f and str(it.get("brand") or "").strip().lower() != brand_f:
                         continue
+                    has_cpn = int(it.get("coupon_savings") or 0) > 0 or bool(it.get("coupon_status")) or bool(it.get("coupon_code"))
+                    if cpn_only and not has_cpn:
+                        continue
+                    matched.append(it)
+
+                if sort_by == "discount-desc":
+                    matched.sort(key=lambda x: (-int(x.get("discount_pct") or 0), int(x.get("price") or 0)))
+                elif sort_by == "prce-desc":
+                    matched.sort(key=lambda x: -int(x.get("price") or 0))
+                elif sort_by == "deal":
+                    matched.sort(key=lambda x: (int(x.get("offer_price") or x.get("final_payable") or x.get("price") or 0), -int(x.get("discount_pct") or 0)))
+                elif sort_by == "prce-asc":
+                    matched.sort(key=lambda x: int(x.get("price") or 0))
+
+                out_items = []
+                for it in matched[:60]:
+                    sz_list = [str(x).upper() for x in (it.get("sizes") or []) if str(x).strip()]
+                    p_val = int(it.get("price") or 0)
+                    pay_val = int(it.get("offer_price") or it.get("final_payable") or p_val)
                     out_items.append({
-                        "brand": it.get("brand") or "",
-                        "title": (it.get("title") or "")[:64],
-                        "price": int(it.get("price") or 0),
+                        "sku": str(it.get("sku") or ""),
+                        "brand": str(it.get("brand") or ""),
+                        "title": str(it.get("title") or it.get("name") or "")[:80],
+                        "price": p_val,
                         "mrp": int(it.get("mrp") or 0),
                         "off": int(it.get("discount_pct") or 0),
-                        "pay": int(it.get("final_payable") or it.get("price") or 0),
-                        "coupon": it.get("coupon_code") or "",
-                        "sav": int(it.get("coupon_savings") or 0),
-                        "sizes": sz_list[:8],
-                        "img": it.get("image_url") or "",
-                        "url": it.get("url") or "",
+                        "pay": pay_val,
+                        "coupon": str(it.get("coupon_code") or it.get("coupon_status") or ""),
+                        "sav": int(it.get("coupon_savings") or max(0, p_val - pay_val)),
+                        "sizes": sz_list[:10],
+                        "img": str(it.get("image_url") or it.get("img") or ""),
+                        "url": str(it.get("url") or ""),
                     })
-                    if len(out_items) >= 30:
-                        break
-                add_activity_log(None, event_type="EXP_SEARCH", status="OK", site_url="https://www.ajio.com/api/search", product_title=f"Ajio Search: {q_str}"[:120], details=f"Mini App Search · {len(out_items)} matched", credits_used=int(res.get("credits_used") or 0), chat_id=chat_id)
-                return 200, {"items": out_items, "total_scanned": int(res.get("total_scanned") or len(raw_items)), "credits": int(res.get("credits_used") or 0)}
+
+                cr_used = int(res.get("credits_used") or 0)
+                ldb = SessionLocal()
+                try:
+                    if cr_used > 0:
+                        record_user_credits(ldb, chat_id, cr_used, _CTX["ist_today"]())
+                    add_activity_log(
+                        ldb,
+                        event_type="EXP_SEARCH",
+                        status="OK",
+                        site_url=str(res.get("search_url") or "https://www.ajio.com/api/search"),
+                        product_title=f"Ajio Search: {q_str}"[:120],
+                        details=f"Mini App Search · {len(out_items)}/{len(raw_items)} matched ({elapsed_s}s)",
+                        credits_used=cr_used,
+                        chat_id=chat_id,
+                    )
+                finally:
+                    ldb.close()
+
+                return 200, {
+                    "items": out_items,
+                    "brands": list(res.get("brands") or [])[:16],
+                    "total_scanned": int(res.get("total_scanned") or len(raw_items)),
+                    "total_on_ajio": int(res.get("total_on_ajio") or 0),
+                    "credits": cr_used,
+                    "elapsed_s": elapsed_s,
+                    "next_page": int(res.get("next_page") or (start_page + 1)),
+                    "has_more": bool(res.get("has_more")),
+                }
             if name == "admin/logs/clear":
                 _require_admin(chat_id)
                 db.query(ActivityLog).delete()
@@ -1052,1026 +1272,1412 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
 
 # ---------- FULL-FEATURE TELEGRAM MINI-APP UI ----------
 APP_HTML = r"""<!DOCTYPE html>
-<html lang="en" class="dark"><head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<title>DMRX Alert</title>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>DMRX ALERT</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{
-  --bg:#f4f5f8;--surface:#ffffff;--surface2:#eaedf3;--line:#dce1ec;
-  --text:#0f172a;--mute:#64748b;--acc:#0284c7;--acc-fg:#ffffff;
-  --ok:#16a34a;--ok-bg:rgba(22,163,74,.12);--bad:#dc2626;--bad-bg:rgba(220,38,38,.12);
-  --warn:#d97706;--warn-bg:rgba(217,119,6,.13);--dock:rgba(255,255,255,.95);
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+:root,body[data-theme="quant"]{
+  --bg:#0b0e11;--header:#0f1318;--surface:#131722;--surface2:#1a1f2e;
+  --border:#262d3d;--text:#eaecef;--muted:#848e9c;
+  --accent:#00c853;--accent-fg:#031f0d;--pill-bg:rgba(0,200,83,.13);
+  --ok:#00c853;--warn:#f0b90b;--err:#f6465d;--thumb:#1a1f2e;
+  --r:8px;--rs:5px;--font:ui-monospace,SFMono-Regular,"JetBrains Mono",Menlo,Consolas,monospace;
 }
-html.dark{
-  --bg:#090d16;--surface:#111827;--surface2:#1b2436;--line:#253147;
-  --text:#f8fafc;--mute:#94a3b8;--acc:#38bdf8;--acc-fg:#04111d;
-  --ok:#34d399;--ok-bg:rgba(52,211,153,.14);--bad:#f87171;--bad-bg:rgba(248,113,113,.15);
-  --warn:#fbbf24;--warn-bg:rgba(251,191,36,.14);--dock:rgba(13,19,31,.96);
+body[data-theme="swiss"]{
+  --bg:#f4f4f5;--header:#ffffff;--surface:#ffffff;--surface2:#f8fafc;
+  --border:#e4e4e7;--text:#09090b;--muted:#71717a;
+  --accent:#09090b;--accent-fg:#ffffff;--pill-bg:#f4f4f5;
+  --ok:#15803d;--warn:#b45309;--err:#dc2626;--thumb:#f4f4f5;
+  --r:10px;--rs:7px;--font:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",sans-serif;
 }
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;margin:0;padding:0}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--text);font-size:13px;line-height:1.4;padding-bottom:78px;overflow-x:hidden}
-button,input,textarea,select{font:inherit;color:inherit;outline:none}
+body[data-theme="paper"]{
+  --bg:#f7f5f0;--header:#fdfcf9;--surface:#ffffff;--surface2:#f5f3ee;
+  --border:#e5e0d8;--text:#1c1917;--muted:#78716c;
+  --accent:#ea580c;--accent-fg:#ffffff;--pill-bg:rgba(234,88,12,.11);
+  --ok:#15803d;--warn:#c2410c;--err:#b91c1c;--thumb:#f5f3ee;
+  --r:12px;--rs:8px;--font:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",sans-serif;
+}
+html,body{height:100%;background:var(--bg);color:var(--text);font-family:var(--font);font-size:13px;-webkit-font-smoothing:antialiased;overflow:hidden}
+.app{display:flex;flex-direction:column;height:100dvh;max-width:520px;margin:0 auto;background:var(--bg);position:relative;overflow:hidden}
 
-/* Sticky Header — 1 clean line */
-.hdr{position:sticky;top:0;z-index:40;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;background:var(--dock);backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
-.brand{display:flex;align-items:center;gap:6px;font-weight:800;font-size:15px;letter-spacing:.3px;white-space:nowrap}
-.hdr-r{display:flex;align-items:center;gap:6px;flex-shrink:0}
-.pill{padding:4px 9px;border-radius:999px;font-size:11px;font-weight:700;background:var(--surface2);border:1px solid var(--line);white-space:nowrap}
-.pill.ok{background:var(--ok-bg);color:var(--ok);border-color:transparent}
-.pill.bad{background:var(--bad-bg);color:var(--bad);border-color:transparent}
-.pill.warn{background:var(--warn-bg);color:var(--warn);border-color:transparent}
-.icon-btn{width:32px;height:32px;border-radius:10px;border:1px solid var(--line);background:var(--surface2);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:14px;flex-shrink:0}
+/* Sticky 1-Line Header */
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:9px 12px;background:var(--header);border-bottom:1px solid var(--border);flex-shrink:0}
+.hdr-l{display:flex;align-items:center;gap:7px;min-width:0}
+.logo{width:24px;height:24px;border-radius:var(--rs);background:var(--accent);color:var(--accent-fg);display:grid;place-items:center;font-weight:800;font-size:12px;flex-shrink:0}
+.brand{font-size:13.5px;font-weight:800;letter-spacing:-.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hdr-r{display:flex;align-items:center;gap:5px;flex-shrink:0}
+.cr-pill{font-size:10.5px;font-weight:700;font-variant-numeric:tabular-nums;padding:3px 7px;border-radius:999px;background:var(--pill-bg);color:var(--accent);border:1px solid var(--border);white-space:nowrap}
+.th-btn,.ic-btn{height:27px;padding:0 8px;border-radius:var(--rs);border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:10.5px;font-weight:700;cursor:pointer;white-space:nowrap;font-family:inherit}
+.ic-btn{width:27px;padding:0;display:grid;place-items:center;font-size:13px}
 
-/* Containers */
-.wrap{padding:10px 12px;max-width:600px;margin:0 auto}
-.page{display:none}.page.active{display:block}
-.card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:10px}
-.sec-h{font-size:12px;font-weight:800;letter-spacing:.4px;color:var(--mute);text-transform:uppercase;margin:2px 0 8px;display:flex;align-items:center;justify-content:space-between;gap:6px}
+/* Main Scroll Area */
+.main{flex:1;overflow-y:auto;overflow-x:hidden;padding:10px 11px 16px;display:flex;flex-direction:column;gap:9px}
+.main::-webkit-scrollbar{width:3px}
+.main::-webkit-scrollbar-thumb{background:var(--border);border-radius:3px}
 
-/* STRICT 1-LINE BUTTON GRIDS */
-.btn-row{display:grid;gap:6px;width:100%}
-.btn-row.c2{grid-template-columns:repeat(2,minmax(0,1fr))}
-.btn-row.c3{grid-template-columns:repeat(3,minmax(0,1fr))}
-.btn-row.c4{grid-template-columns:repeat(4,minmax(0,1fr))}
-.btn-row.c5{grid-template-columns:repeat(5,minmax(0,1fr))}
-.btn{height:35px;padding:0 8px;border-radius:10px;border:1px solid var(--line);background:var(--surface2);color:var(--text);font-size:12px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-decoration:none}
-.btn:active{transform:scale(.97)}
-.btn.pri{background:var(--acc);color:var(--acc-fg);border-color:transparent}
-.btn.ok{background:var(--ok-bg);color:var(--ok);border-color:transparent}
-.btn.bad{background:var(--bad-bg);color:var(--bad);border-color:transparent}
-.btn.warn{background:var(--warn-bg);color:var(--warn);border-color:transparent}
-.btn.sm{height:30px;font-size:11px;border-radius:8px;padding:0 6px}
+/* Strict Single-Line Button Grids */
+.brow{display:grid;gap:6px;width:100%}
+.brow.c2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.brow.c3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.brow.c4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.brow.c5{grid-template-columns:repeat(5,minmax(0,1fr))}
+.btn{height:34px;border-radius:var(--rs);border:1px solid var(--border);background:var(--surface2);color:var(--text);font-size:11.5px;font-weight:700;padding:0 8px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:inline-flex;align-items:center;justify-content:center;gap:4px;font-family:inherit;transition:opacity .12s}
+.btn:active{opacity:.75}
+.btn.sm{height:29px;font-size:11px;padding:0 6px}
+.btn.pri{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}
+.btn.ok{color:var(--ok);border-color:rgba(0,200,83,.35)}
+.btn.err{color:var(--err);border-color:rgba(246,70,93,.35)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
 
-/* Horizontal 1-line scrollable chips */
-.chips{display:flex;flex-wrap:nowrap;gap:6px;overflow-x:auto;padding-bottom:4px;margin-bottom:8px;scrollbar-width:none}
+/* Inputs & Chips */
+.irow{display:flex;gap:6px;width:100%}
+.inp,.sel,.ta{width:100%;min-width:0;height:35px;border-radius:var(--rs);border:1px solid var(--border);background:var(--surface);color:var(--text);padding:0 10px;font-size:12px;outline:none;font-family:inherit}
+.ta{height:76px;padding:8px 10px;resize:vertical}
+.inp::placeholder,.ta::placeholder{color:var(--muted)}
+.chips{display:flex;gap:5px;overflow-x:auto;scrollbar-width:none;padding-bottom:1px}
 .chips::-webkit-scrollbar{display:none}
-.chip{flex:0 0 auto;height:30px;padding:0 11px;border-radius:999px;border:1px solid var(--line);background:var(--surface);color:var(--mute);font-size:11.5px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
-.chip.on{background:var(--acc);color:var(--acc-fg);border-color:transparent}
+.chip{flex:0 0 auto;height:27px;padding:0 10px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--muted);font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap;font-family:inherit}
+.chip.on{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}
 
-/* Inputs */
-.inp{width:100%;height:38px;padding:0 11px;border-radius:10px;border:1px solid var(--line);background:var(--surface2);color:var(--text);font-size:13px;font-weight:600}
-textarea.inp{height:92px;padding:10px;resize:vertical}
-.field{margin-bottom:9px}
-.lbl{display:block;font-size:11px;font-weight:700;color:var(--mute);margin-bottom:4px}
+/* Clean Tap-to-Open Product Card */
+.dcard{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:10px;display:flex;gap:10px;cursor:pointer;transition:border-color .12s}
+.dcard:active{border-color:var(--accent)}
+.dthumb{width:64px;height:78px;border-radius:var(--rs);background:var(--thumb);border:1px solid var(--border);flex-shrink:0;position:relative;overflow:hidden;display:grid;place-items:center}
+.dthumb img{width:100%;height:100%;object-fit:cover;display:block}
+.dplat{position:absolute;bottom:3px;left:3px;right:3px;text-align:center;font-size:8.5px;font-weight:800;letter-spacing:.04em;padding:1px 3px;border-radius:3px;background:rgba(0,0,0,.72);color:#fff;text-transform:uppercase}
+.dinfo{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:space-between;gap:3px}
+.dtop{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.dbrand{font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fresh{font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;color:var(--ok);white-space:nowrap;flex-shrink:0}
+.fresh.stale{color:var(--warn)}
+.dtitle{font-size:12.5px;font-weight:700;line-height:1.28;color:var(--text);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.dprow{display:flex;align-items:baseline;justify-content:space-between;gap:6px}
+.dprices{display:flex;align-items:baseline;gap:5px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.pnow{font-size:14.5px;font-weight:800;color:var(--text)}
+.pmrp{font-size:10.5px;color:var(--muted);text-decoration:line-through}
+.poff{font-size:10.5px;font-weight:700;color:var(--ok)}
+.netpill{font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;background:var(--pill-bg);color:var(--accent);white-space:nowrap;font-variant-numeric:tabular-nums}
+.dfoot{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:1px}
+.szmini{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.taphint{font-size:10.5px;font-weight:700;color:var(--accent);white-space:nowrap;flex-shrink:0}
 
-/* Product Cards */
-.p-top{display:flex;gap:10px;margin-bottom:9px}
-.p-img{width:76px;height:96px;border-radius:10px;object-fit:cover;background:var(--surface2);flex-shrink:0;border:1px solid var(--line)}
-.p-info{flex:1;min-width:0}
-.p-meta{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-bottom:3px}
-.p-title{font-size:13px;font-weight:800;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-bottom:4px}
-.p-price{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap;margin-bottom:4px}
-.p-now{font-size:17px;font-weight:900}
-.p-mrp{font-size:12px;color:var(--mute);text-decoration:line-through}
-.p-off{font-size:11px;font-weight:800;color:var(--ok)}
-.sz-wrap{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0 8px}
-.sz{padding:2px 7px;border-radius:6px;font-size:10.5px;font-weight:800;background:var(--ok-bg);color:var(--ok)}
-.sz.oos{background:var(--surface2);color:var(--mute);text-decoration:line-through;opacity:.65}
-.bill{background:var(--surface2);border:1px dashed var(--line);border-radius:10px;padding:8px 10px;margin-bottom:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;font-weight:700}
-.bill-r{display:flex;justify-content:space-between;padding:1.5px 0}
-.bill-r.tot{border-top:1px solid var(--line);margin-top:4px;padding-top:4px;font-size:12.5px;color:var(--ok)}
+/* Cards, Stats, Bill, Timeline */
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:11px;display:flex;flex-direction:column;gap:8px}
+.chead{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ctitle{font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.mpill{font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;padding:2px 7px;border-radius:999px;background:var(--pill-bg);color:var(--accent);white-space:nowrap}
+.sgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.sgrid.c4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.sbox{background:var(--surface2);border:1px solid var(--border);border-radius:var(--rs);padding:6px 7px}
+.slbl{font-size:9.5px;color:var(--muted);text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sval{font-size:12.5px;font-weight:800;font-variant-numeric:tabular-nums;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bill{display:flex;flex-direction:column;gap:5px;font-size:12px;font-variant-numeric:tabular-nums}
+.bline{display:flex;justify-content:space-between;gap:8px;color:var(--muted)}
+.bline b{color:var(--text)}
+.bline.ok b{color:var(--ok)}
+.btot{border-top:1px dashed var(--border);padding-top:6px;margin-top:2px;display:flex;justify-content:space-between;font-size:13.5px;font-weight:800;color:var(--text)}
 
-/* Toggle Rows */
-.trow{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid var(--line)}
-.trow:last-child{border-bottom:none}
-.trow-t{font-weight:700;font-size:13px}
-.trow-s{font-size:11px;color:var(--mute)}
-.sw{width:42px;height:24px;border-radius:999px;background:var(--surface2);border:1px solid var(--line);position:relative;cursor:pointer;flex-shrink:0;transition:.18s}
-.sw.on{background:var(--ok);border-color:var(--ok)}
-.sw::after{content:'';position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#fff;transition:.18s}
-.sw.on::after{left:20px}
+/* Inline SVG Price History Chart */
+.cwrap{width:100%;height:152px;background:var(--surface2);border:1px solid var(--border);border-radius:var(--rs);padding:8px;position:relative;touch-action:none}
+.csvg{width:100%;height:100%;display:block}
+.ctip{position:absolute;top:6px;right:8px;font-size:10.5px;font-weight:700;font-variant-numeric:tabular-nums;background:var(--surface);border:1px solid var(--border);padding:2px 7px;border-radius:4px;color:var(--text);pointer-events:none}
 
-/* Stats / Progress Bars */
-.kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-bottom:10px}
-.kpi{background:var(--surface2);border:1px solid var(--line);border-radius:10px;padding:8px;text-align:center}
-.kpi-v{font-size:15px;font-weight:900}
-.kpi-l{font-size:10.5px;color:var(--mute);font-weight:700}
-.bar-bg{height:8px;border-radius:999px;background:var(--surface2);overflow:hidden;margin:6px 0}
-.bar-fg{height:100%;background:var(--ok);border-radius:999px}
+/* Timeline & Log Items */
+.tli{border-left:2px solid var(--border);padding:2px 0 2px 9px;display:flex;flex-direction:column;gap:2px}
+.tli.live{border-left-color:var(--ok)}
+.tli.oos{border-left-color:var(--err)}
+.tli.warn{border-left-color:var(--warn)}
+.tli-top{display:flex;justify-content:space-between;gap:6px;font-size:11.5px;font-weight:700}
+.tli-sub{font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums;line-height:1.35;word-break:break-word}
+.log-row{cursor:pointer;padding:6px 8px;border-radius:var(--rs);background:var(--surface2);border:1px solid var(--border);border-left:3px solid var(--ok);display:flex;flex-direction:column;gap:2px}
+.log-row.err{border-left-color:var(--err)}
+.log-row.warn{border-left-color:var(--warn)}
 
-/* Logs */
-.log-c{background:var(--surface2);border-left:3px solid var(--acc);border-radius:10px;padding:8px 10px;margin-bottom:7px}
-.log-c.ok{border-left-color:var(--ok)}.log-c.bad{border-left-color:var(--bad)}.log-c.warn{border-left-color:var(--warn)}
-.log-top{display:flex;justify-content:space-between;gap:6px;font-size:11px;font-weight:800;margin-bottom:2px}
-.log-p{font-size:12px;font-weight:800;margin-bottom:2px}
-.log-d{font-size:11.5px;color:var(--mute);word-break:break-word}
+/* Full-Screen Detail Sheet & Modal */
+.sheet{position:absolute;inset:0;background:var(--bg);z-index:30;display:flex;flex-direction:column}
+.shead{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 11px;background:var(--header);border-bottom:1px solid var(--border);flex-shrink:0}
+.stitle{font-size:12.5px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;text-align:center}
+.sbody{flex:1;overflow-y:auto;overflow-x:hidden;padding:11px;display:flex;flex-direction:column;gap:10px}
+.mback{position:absolute;inset:0;background:rgba(0,0,0,.62);z-index:45;display:flex;align-items:flex-end;justify-content:center}
+.mcard{width:100%;max-height:84dvh;background:var(--surface);border-top:1px solid var(--border);border-radius:16px 16px 0 0;display:flex;flex-direction:column;overflow:hidden}
+.mhead{display:flex;align-items:center;justify-content:space-between;padding:11px 13px;border-bottom:1px solid var(--border)}
+.mbody{padding:12px 13px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:9px}
 
-/* Bottom Navigation Dock — STRICT 1 LINE */
-.dock{position:fixed;bottom:0;left:0;right:0;z-index:50;background:var(--dock);backdrop-filter:blur(16px);border-top:1px solid var(--line);display:grid;grid-auto-flow:column;grid-auto-columns:1fr;padding:6px 6px calc(6px + env(safe-area-inset-bottom));gap:4px}
-.nav-b{border:none;background:transparent;color:var(--mute);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:5px 2px;border-radius:10px;cursor:pointer;font-size:10.5px;font-weight:800;white-space:nowrap}
-.nav-b .ic{font-size:16px;line-height:1}
-.nav-b.on{color:var(--acc);background:rgba(56,189,248,.12)}
+/* Bottom Single-Line Dock */
+.dock{display:grid;background:var(--header);border-top:1px solid var(--border);padding:5px 6px calc(6px + env(safe-area-inset-bottom,0px));gap:4px;flex-shrink:0}
+.dock.c5{grid-template-columns:repeat(5,minmax(0,1fr))}
+.dock.c4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.dbtn{border:none;background:transparent;color:var(--muted);border-radius:var(--rs);padding:5px 2px;display:flex;flex-direction:column;align-items:center;gap:2px;cursor:pointer;font-size:10px;font-weight:700;white-space:nowrap;font-family:inherit}
+.dbtn .di{font-size:15px;line-height:1}
+.dbtn.on{background:var(--pill-bg);color:var(--accent)}
 
-/* Bottom Sheet Modal */
-.modal-bg{position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.62);display:none;align-items:flex-end;justify-content:center}
-.modal-bg.open{display:flex}
-.sheet{width:100%;max-width:600px;max-height:86vh;background:var(--surface);border-top-left-radius:18px;border-top-right-radius:18px;border-top:1px solid var(--line);display:flex;flex-direction:column;overflow:hidden}
-.sh-hdr{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid var(--line);font-weight:900;font-size:14px}
-.sh-body{padding:12px 14px;overflow-y:auto;flex:1}
+.empty{text-align:center;color:var(--muted);padding:26px 12px;font-size:12px}
+.toast{position:absolute;bottom:64px;left:50%;transform:translateX(-50%);background:#111318;color:#fff;border:1px solid var(--accent);padding:7px 13px;border-radius:999px;font-size:11.5px;font-weight:700;white-space:nowrap;z-index:60;opacity:0;pointer-events:none;transition:opacity .16s;max-width:92%;overflow:hidden;text-overflow:ellipsis}
+.toast.show{opacity:1}
+.hide{display:none!important}
+.lbl{font-size:10.5px;font-weight:700;color:var(--muted);text-transform:uppercase;margin-bottom:3px;display:block}
+.chkrow{display:flex;align-items:center;justify-content:space-between;padding:7px 9px;background:var(--surface2);border:1px solid var(--border);border-radius:var(--rs);font-size:12px;font-weight:600}
+</style>
+</head>
+<body data-theme="quant">
+<div class="app">
+  <header class="hdr">
+    <div class="hdr-l">
+      <div class="logo">⚡</div>
+      <div class="brand">DMRX ALERT</div>
+    </div>
+    <div class="hdr-r">
+      <span class="cr-pill" id="crPill">...</span>
+      <button class="th-btn" id="thBtn">Quant</button>
+      <button class="ic-btn" id="refAllBtn" title="Sync">↻</button>
+    </div>
+  </header>
 
-/* Toast */
-.toast{position:fixed;top:58px;left:50%;transform:translateX(-50%);z-index:100;background:#0f172a;color:#fff;padding:8px 14px;border-radius:999px;font-size:12px;font-weight:700;box-shadow:0 8px 24px rgba(0,0,0,.35);display:none;max-width:92%;text-align:center}
-.toast.show{display:block}
-.empty{text-align:center;padding:28px 14px;color:var(--mute);font-weight:700}
-</style></head>
-<body>
+  <main class="main" id="mainView">
+    <div class="empty">Loading DMRX ALERT...</div>
+  </main>
 
-<div class="hdr">
-  <div class="brand">⚡ DMRX ALERT</div>
-  <div class="hdr-r">
-    <span id="crPill" class="pill">💳 —</span>
-    <button class="icon-btn" id="btnReload" title="Refresh">↻</button>
-    <button class="icon-btn" id="btnTheme" title="Theme">◐</button>
+  <nav class="dock c4" id="dock"></nav>
+
+  <!-- Product Detail Full Sheet -->
+  <section class="sheet hide" id="detailSheet"></section>
+
+  <!-- Bottom Modal (Alert Editor / Coupons / Colours / Log Detail / User Links / Add Keys) -->
+  <div class="mback hide" id="modalBack">
+    <div class="mcard">
+      <div class="mhead">
+        <strong id="modalTitle" style="font-size:13px">Details</strong>
+        <button class="btn sm" id="modalClose" style="width:auto;padding:0 10px">✕</button>
+      </div>
+      <div class="mbody" id="modalBody"></div>
+    </div>
   </div>
+
+  <div class="toast" id="toast"></div>
 </div>
-
-<div class="wrap">
-  <!-- 1. DEALS / WATCHLIST -->
-  <div id="pg-deals" class="page active">
-    <div class="field"><input id="qDeals" class="inp" placeholder="🔍 Search brand, title, coupon..."></div>
-    <div id="storeChips" class="chips"></div>
-    <div id="fltChips" class="chips"></div>
-    <div id="dealsList"><div class="empty">Loading your tracked products...</div></div>
-  </div>
-
-  <!-- 2. TRACK & WALLET -->
-  <div id="pg-track" class="page">
-    <div class="card">
-      <div class="sec-h"><span>➕ Track Product (Single or Bulk up to 25)</span></div>
-      <div class="field"><textarea id="txtLinks" class="inp" placeholder="Paste Ajio / Myntra / Flipkart / Amazon product links (1 per line)..."></textarea></div>
-      <div class="btn-row c2">
-        <button class="btn pri" id="btnTrackRun">🚀 Track Links</button>
-        <button class="btn" id="btnTrackClear">✕ Clear</button>
-      </div>
-      <div id="trackProg" style="margin-top:8px;font-size:12px;font-weight:700;color:var(--acc)"></div>
-    </div>
-
-    <div class="card">
-      <div class="sec-h"><span>💳 Bank Card Wallet</span><span class="pill">Auto Discount</span></div>
-      <div id="walletRow" class="btn-row c4"></div>
-    </div>
-
-    <div class="card">
-      <div class="trow">
-        <div><div class="trow-t">📱 Telegram Mini-App Mode</div><div class="trow-s">Show Mini-App launch button on /start</div></div>
-        <div id="swWebview" class="sw"></div>
-      </div>
-    </div>
-  </div>
-
-  <!-- 3. ALERTS -->
-  <div id="pg-alerts" class="page">
-    <div class="card" style="padding:9px 10px">
-      <div class="btn-row c2">
-        <button class="btn ok" id="btnBulkResume">▶ Resume All</button>
-        <button class="btn warn" id="btnBulkPause">⏸ Pause All</button>
-      </div>
-    </div>
-    <div id="alertsList"><div class="empty">Loading alerts...</div></div>
-  </div>
-
-  <!-- 4. AJIO LIVE SEARCH (ADMIN) -->
-  <div id="pg-search" class="page">
-    <div class="card">
-      <div class="sec-h"><span>🛍️ Ajio Live Search</span><span class="pill ok">Live API</span></div>
-      <div class="field"><input id="sqQuery" class="inp" placeholder="e.g. PERFORMAX jacket men, NIKE shoes..."></div>
-      <div class="btn-row c3" style="margin-bottom:8px">
-        <input id="sqMin" class="inp" type="number" placeholder="Min ₹">
-        <input id="sqMax" class="inp" type="number" placeholder="Max ₹">
-        <input id="sqSize" class="inp" placeholder="Size (M, 9)">
-      </div>
-      <div class="btn-row c2" style="margin-bottom:8px">
-        <select id="sqSort" class="inp">
-          <option value="prce-asc">💰 Price: Low → High</option>
-          <option value="discount-desc">🔥 Max Discount</option>
-          <option value="prce-desc">💎 Price: High → Low</option>
-          <option value="relevance">✨ Relevance</option>
-        </select>
-        <button class="btn" id="sqCpnBtn">🎟️ Coupon Only: OFF</button>
-      </div>
-      <button class="btn pri" style="width:100%" id="btnAjioSearch">🔍 Search Ajio Live</button>
-    </div>
-    <div id="searchMeta" style="font-size:11.5px;font-weight:700;color:var(--mute);margin:0 0 8px 2px"></div>
-    <div id="searchResults"></div>
-  </div>
-
-  <!-- 5. ADMIN HUB -->
-  <div id="pg-admin" class="page">
-    <div id="admSubTabs" class="btn-row c5" style="margin-bottom:10px"></div>
-    <div id="admBody"></div>
-  </div>
-</div>
-
-<!-- Bottom Navigation Dock -->
-<div id="dock" class="dock"></div>
-
-<!-- Universal Bottom Sheet Modal -->
-<div id="modalBg" class="modal-bg">
-  <div class="sheet">
-    <div class="sh-hdr"><span id="shTitle">Details</span><button class="icon-btn" id="shClose">✕</button></div>
-    <div id="shBody" class="sh-body"></div>
-  </div>
-</div>
-
-<div id="toast" class="toast"></div>
 
 <script>
 const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
 if (tg) { try { tg.ready(); tg.expand(); } catch(e){} }
 
+const THEMES = [
+  { id: 'quant', label: 'Quant' },
+  { id: 'swiss', label: 'Swiss' },
+  { id: 'paper', label: 'Paper' }
+];
+let themeIdx = 0;
+try {
+  const saved = localStorage.getItem('dmrx_theme');
+  const idx = THEMES.findIndex(t => t.id === saved);
+  if (idx >= 0) themeIdx = idx;
+} catch(e){}
+
+function applyTheme() {
+  const t = THEMES[themeIdx];
+  document.body.setAttribute('data-theme', t.id);
+  const b = document.getElementById('thBtn');
+  if (b) b.textContent = t.label;
+  try { localStorage.setItem('dmrx_theme', t.id); } catch(e){}
+}
+applyTheme();
+
 const S = {
   data: null,
   tab: 'deals',
-  admTab: 'ctrl',
-  store: 'all',
-  flt: 'all',
-  logFlt: 'all',
-  sqCpnOnly: false,
-  billOpen: {},
+  plat: 'all',
+  q: '',
+  detailPid: null,
+  detailHist: null,
+  detailHistLoading: false,
+  detailHistRange: '24H',
+  detailAn: null,
+  detailAnLoading: false,
+  detailAnScope: 'auto',
+  detailAnTab: 'all',
+  // Ajio search state
+  sq: '', smin: '', smax: '', ssz: '', ssort: 'prce-asc', scpn: false, sbrand: '',
+  sres: null, sloading: false,
+  // Logs state
+  lrange: 'today', ldate: '', lflt: 'all', lq: '', lpage: 1, luid: 0, luidName: '',
+  ldata: null, lloading: false,
+  // Admin subtab
+  admSub: 'keys'
 };
 
-const STORE_IC = {ajio:'🛍️', myntra:'👗', flipkart:'🛒', amazon:'📦'};
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const fmt = n => '₹' + Number(n || 0).toLocaleString('en-IN');
-
-function toast(msg, ms = 2400) {
+let _toastT = null;
+function toast(msg) {
   const el = document.getElementById('toast');
+  if (!el) return;
   el.textContent = msg;
   el.classList.add('show');
-  clearTimeout(toast._t);
-  toast._t = setTimeout(() => el.classList.remove('show'), ms);
+  clearTimeout(_toastT);
+  _toastT = setTimeout(() => el.classList.remove('show'), 2200);
 }
 
-async function api(method, path, body = null) {
-  const initData = tg ? (tg.initData || '') : '';
-  const opts = {method, headers: {'X-Init-Data': initData}};
-  if (body !== null) {
-    opts.headers['Content-Type'] = 'application/json';
-    opts.body = JSON.stringify(body);
-  }
-  const r = await fetch('/api/' + path, opts);
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || ('Error ' + r.status));
-  return j;
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
-
-function openModal(title, html) {
-  document.getElementById('shTitle').textContent = title;
-  document.getElementById('shBody').innerHTML = html;
-  document.getElementById('modalBg').classList.add('open');
+function inr(n) {
+  const v = Number(n || 0);
+  return '₹' + Math.round(v).toLocaleString('en-IN');
 }
-function closeModal() { document.getElementById('modalBg').classList.remove('open'); }
-document.getElementById('shClose').onclick = closeModal;
-document.getElementById('modalBg').onclick = e => { if (e.target.id === 'modalBg') closeModal(); };
-
+function copyText(txt, msg) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = txt; document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); ta.remove();
+    }
+    toast(msg || 'Copied!');
+  } catch(e) { toast('Copy failed'); }
+}
 function openExt(url) {
   if (!url) return;
   if (tg && tg.openLink) { try { tg.openLink(url); return; } catch(e){} }
-  window.open(url, '_blank');
+  window.open(url, '_blank', 'noopener');
 }
 
-function copyText(txt) {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(txt).then(() => toast('📋 Copied: ' + txt)).catch(() => toast('Copy failed'));
-  } else {
-    toast(txt);
+async function api(method, path, body = null) {
+  const initData = (tg && tg.initData) ? tg.initData : '';
+  const opts = { method, headers: { 'X-Init-Data': initData } };
+  if (method === 'POST') {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body || {});
+  }
+  const resp = await fetch('/api/' + path, opts);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.error || ('Error ' + resp.status));
+  return data;
+}
+
+function openModal(title, html) {
+  document.getElementById('modalTitle').textContent = title;
+  document.getElementById('modalBody').innerHTML = html;
+  document.getElementById('modalBack').classList.remove('hide');
+}
+function closeModal() {
+  document.getElementById('modalBack').classList.add('hide');
+}
+
+async function loadData(silent = false) {
+  try {
+    if (!silent && !S.data) {
+      document.getElementById('mainView').innerHTML = '<div class="empty">Syncing live data...</div>';
+    }
+    S.data = await api('GET', 'data');
+    updateHeader();
+    renderDock();
+    renderMain();
+    if (S.detailPid) renderDetailSheet();
+  } catch (e) {
+    document.getElementById('mainView').innerHTML = `<div class="card"><div class="ctitle">Connection Error</div><div style="font-size:12px;color:var(--err)">${esc(e.message)}</div><button class="btn pri" onclick="loadData()">↻ Retry</button></div>`;
   }
 }
 
-/* ---------- Navigation ---------- */
+function updateHeader() {
+  const d = S.data || {};
+  const u = d.user || {};
+  const pill = document.getElementById('crPill');
+  if (d.is_admin && d.admin) {
+    const rem = (d.admin.keys || []).reduce((a, k) => a + (Number(k.rem) || 0), 0);
+    pill.textContent = rem > 0 ? rem.toLocaleString('en-IN') + ' cr' : (u.cr_today || 0) + ' cr';
+  } else {
+    pill.textContent = (u.cr_today || 0) + ' cr today';
+  }
+}
+
 function renderDock() {
   const isAdm = !!(S.data && S.data.is_admin);
   const items = isAdm
-    ? [['deals','📦','Deals'],['search','🛍️','Search'],['alerts','🔔','Alerts'],['track','➕','Track'],['admin','👑','Admin']]
-    : [['deals','📦','Deals'],['track','➕','Track'],['alerts','🔔','Alerts']];
-  document.getElementById('dock').innerHTML = items.map(([id, ic, lbl]) =>
-    `<button class="nav-b ${S.tab===id?'on':''}" data-go="${id}"><span class="ic">${ic}</span><span>${lbl}</span></button>`
-  ).join('');
+    ? [['deals','🛍️','Deals'],['search','🔎','Search'],['alerts','🔔','Alerts'],['logs','📜','Logs'],['admin','⚙️','Admin']]
+    : [['deals','🛍️','Deals'],['alerts','🔔','Alerts'],['logs','📜','Logs'],['admin','⚙️','Settings']];
+  const dock = document.getElementById('dock');
+  dock.className = 'dock ' + (items.length === 5 ? 'c5' : 'c4');
+  dock.innerHTML = items.map(([id, ic, lbl]) => `
+    <button class="dbtn ${S.tab === id ? 'on' : ''}" data-nav="${id}">
+      <span class="di">${ic}</span><span>${lbl}</span>
+    </button>
+  `).join('');
 }
 
-function setTab(id) {
-  S.tab = id;
-  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-  const pg = document.getElementById('pg-' + id);
-  if (pg) pg.classList.add('active');
-  renderDock();
-  if (id === 'deals') renderDeals();
-  if (id === 'alerts') renderAlerts();
-  if (id === 'track') renderTrack();
-  if (id === 'admin') renderAdmin();
-}
-
-/* ---------- 1. DEALS / WATCHLIST ---------- */
-function renderDeals() {
+function renderMain() {
+  const mv = document.getElementById('mainView');
   if (!S.data) return;
-  const stores = ['all','ajio','myntra','flipkart','amazon'];
-  document.getElementById('storeChips').innerHTML = stores.map(st =>
-    `<button class="chip ${S.store===st?'on':''}" data-store="${st}">${st==='all'?'🌐 All':(STORE_IC[st]||'')+' '+st.toUpperCase()}</button>`
-  ).join('');
-  const flts = [['all','All'],['live','🟢 In Stock'],['drops','🔥 Drops / ATL'],['oos','⛔ OOS']];
-  document.getElementById('fltChips').innerHTML = flts.map(([k, lbl]) =>
-    `<button class="chip ${S.flt===k?'on':''}" data-flt="${k}">${lbl}</button>`
-  ).join('');
+  if (S.tab === 'deals') mv.innerHTML = viewDeals();
+  else if (S.tab === 'search') mv.innerHTML = viewSearch();
+  else if (S.tab === 'alerts') mv.innerHTML = viewAlerts();
+  else if (S.tab === 'logs') mv.innerHTML = viewLogs();
+  else if (S.tab === 'admin') mv.innerHTML = viewAdmin();
+}
 
-  const q = (document.getElementById('qDeals').value || '').trim().toLowerCase();
-  const list = (S.data.products || []).filter(p => {
-    if (S.store !== 'all' && p.store !== S.store) return false;
-    if (S.flt === 'live' && p.oos) return false;
-    if (S.flt === 'oos' && !p.oos) return false;
-    if (S.flt === 'drops' && !(p.low > 0 && p.price <= p.low) && p.off < 40) return false;
-    if (q && !(p.brand + ' ' + p.title + ' ' + p.coupon).toLowerCase().includes(q)) return false;
+/* ==================== 1. DEALS TAB ==================== */
+function viewDeals() {
+  const prods = (S.data.products || []).filter(p => {
+    if (S.plat !== 'all' && p.store !== S.plat) return false;
+    if (S.q) {
+      const blob = `${p.brand} ${p.title} ${p.store} ${p.coupon}`.toLowerCase();
+      if (!blob.includes(S.q.toLowerCase())) return false;
+    }
     return true;
   });
-
-  if (!list.length) {
-    document.getElementById('dealsList').innerHTML = '<div class="empty">Koi product match nahi hua. ➕ Track tab se link add karo.</div>';
-    return;
-  }
-
-  document.getElementById('dealsList').innerHTML = list.map(p => {
-    const ic = STORE_IC[p.store] || '🛍️';
-    const isLow = !p.oos && p.low > 0 && p.price <= p.low;
-    const scorePill = p.oos ? '<span class="pill bad">⛔ OOS</span>'
-      : (isLow ? '<span class="pill ok">🏆 ATL</span>'
-      : (p.score >= 75 ? `<span class="pill ok">🔥 ${p.score}</span>` : `<span class="pill">${p.score}/100</span>`));
-    const szHtml = (p.sizes || []).slice(0, 10).map(s => `<span class="sz ${s.in?'':'oos'}">${esc(s.size)}</span>`).join('');
-    const showBill = !!S.billOpen[p.id];
-    const billHtml = showBill ? `
-      <div class="bill">
-        <div class="bill-r"><span>🧾 ${esc(p.store.toUpperCase())} ORDER BILL</span><span></span></div>
-        <div class="bill-r"><span>Selling Price</span><span>${fmt(p.price)}</span></div>
-        ${p.coupon && p.coupon_sav > 0 ? `<div class="bill-r"><span>Coupon (${esc(p.coupon)})</span><span>-${fmt(p.coupon_sav)}</span></div>` : ''}
-        <div class="bill-r"><span>Delivery Fee</span><span>${p.deliv === 0 ? 'FREE' : fmt(p.deliv)}</span></div>
-        ${p.pfee > 0 ? `<div class="bill-r"><span>Platform Fee</span><span>${fmt(p.pfee)}</span></div>` : ''}
-        <div class="bill-r tot"><span>FINAL PAYABLE</span><span>${fmt(p.pay)}</span></div>
-      </div>` : '';
-
-    return `<div class="card">
-      <div class="p-top">
-        ${p.img ? `<img class="p-img" src="${esc(p.img)}" loading="lazy">` : '<div class="p-img"></div>'}
-        <div class="p-info">
-          <div class="p-meta">
-            <span class="pill">${ic} ${esc(p.store.toUpperCase())}</span>
-            ${scorePill}
-            ${p.coupon ? `<span class="pill ok">🎟️ ${esc(p.coupon)}</span>` : ''}
+  return `
+    <div class="irow">
+      <input class="inp" id="dealSearch" placeholder="Search deals or paste URL to track..." value="${esc(S.q)}">
+      <button class="btn pri" style="width:74px;flex-shrink:0" data-act="openTrackModal">+ Track</button>
+    </div>
+    <div class="chips">
+      ${[['all','All'],['ajio','Ajio'],['myntra','Myntra'],['flipkart','Flipkart'],['amazon','Amazon']].map(([k,lbl]) => `
+        <button class="chip ${S.plat === k ? 'on' : ''}" data-plat="${k}">${lbl}</button>
+      `).join('')}
+    </div>
+    ${!prods.length ? `<div class="empty">Koi tracked product nahi mila. Upar <b>+ Track</b> dabake link add karo.</div>` : prods.map(p => `
+      <div class="dcard" data-open-deal="${p.id}">
+        <div class="dthumb">
+          ${p.img ? `<img src="${esc(p.img)}" loading="lazy" alt="">` : '<span style="font-size:22px">🛍️</span>'}
+          <span class="dplat">${esc(p.store)}</span>
+        </div>
+        <div class="dinfo">
+          <div class="dtop">
+            <span class="dbrand">${esc(p.brand || p.store)}</span>
+            <span class="fresh ${p.checked_stale ? 'stale' : ''}">● ${esc(p.checked_ago || 'Checked')}</span>
           </div>
-          <div class="p-title">${esc((p.brand ? p.brand + ' · ' : '') + p.title)}</div>
-          <div class="p-price">
-            <span class="p-now">${fmt(p.pay)}</span>
-            ${p.mrp > p.price ? `<span class="p-mrp">${fmt(p.mrp)}</span>` : ''}
-            ${p.off > 0 ? `<span class="p-off">${p.off}% OFF</span>` : ''}
+          <div class="dtitle">${esc(p.title)}</div>
+          <div class="dprow">
+            <div class="dprices">
+              <span class="pnow">${inr(p.price)}</span>
+              ${p.mrp > p.price ? `<span class="pmrp">${inr(p.mrp)}</span>` : ''}
+              ${p.off > 0 ? `<span class="poff">${p.off}% off</span>` : ''}
+            </div>
+            <span class="netpill">Net ${inr(p.pay)}</span>
           </div>
-          ${p.color ? `<div style="font-size:11px;color:var(--mute);font-weight:700">🎨 ${esc(p.color)}${p.colors && p.colors.length > 1 ? ` · ${p.colors.length} colours` : ''}</div>` : ''}
+          <div class="dfoot">
+            <span class="szmini">${p.oos ? '⛔ Out of Stock' : ('Sizes: ' + ((p.sizes || []).slice(0, 5).join(', ') || 'In Stock'))}${p.low > 0 && p.price <= p.low ? ' · 🏆 ATL' : ''}</span>
+            <span class="taphint">Details ›</span>
+          </div>
         </div>
       </div>
-      ${szHtml ? `<div class="sz-wrap">${szHtml}</div>` : ''}
-      ${billHtml}
-      <div class="btn-row c4" style="margin-bottom:6px">
-        <button class="btn pri sm" data-ext="${esc(p.buy)}">🛒 Buy</button>
-        <button class="btn ok sm" data-pstats="${p.id}">📊 Stats</button>
-        <button class="btn sm" data-ext="${esc(p.hist)}" ${p.hist?'':'disabled'}>📈 Chart</button>
-        <button class="btn warn sm" data-addal="${p.id}">🔔 Alert</button>
-      </div>
-      <div class="btn-row c4">
-        <button class="btn sm" data-bill="${p.id}">🧾 Bill</button>
-        <button class="btn sm" data-cpns="${p.id}">🎟️ ${(p.coupons||[]).length || 0}</button>
-        <button class="btn sm" data-pref="${p.id}">🔄 Live</button>
-        <button class="btn bad sm" data-prem="${p.id}">🗑️ Del</button>
-      </div>
-    </div>`;
-  }).join('');
+    `).join('')}
+  `;
 }
 
-/* ---------- Product Insights & Full Timeline Modal ---------- */
-async function openProductStats(pid, aid = 0) {
-  openModal('📊 Product Analytics', '<div class="empty">Loading timeline & stock history...</div>');
-  try {
-    const d = await api('POST', 'product/analytics', {pid, aid, scope: aid ? 'alert' : 'all'});
-    renderStatsModal(pid, aid, d, 'all');
-  } catch (e) {
-    openModal('📊 Product Analytics', `<div class="empty">${esc(e.message)}</div>`);
-  }
-}
+/* ==================== PRODUCT DETAIL SHEET (INLINE CHART + WORKING BUTTONS) ==================== */
+async function openDeal(pid, scrollToAnalytics = false) {
+  S.detailPid = pid;
+  S.detailHist = null;
+  S.detailAn = null;
+  S.detailHistLoading = true;
+  S.detailAnLoading = true;
+  document.getElementById('detailSheet').classList.remove('hide');
+  renderDetailSheet();
 
-function renderStatsModal(pid, aid, d, tab) {
-  const tabs = [['all','All'],['sizes','📦 Sizes'],['coupons','🎟️ Coupons'],['price','💰 Price']];
-  let body = `
-    <div style="font-weight:800;font-size:13px;margin-bottom:4px">${esc(d.name)}</div>
-    <div style="font-size:11px;color:var(--mute);margin-bottom:10px">🚀 Since ${esc(d.started)} · ⏳ ${esc(d.tracked)} · 🔎 ${d.checks} checks · 💸 ${d.credits} cr</div>
-    <div class="btn-row c4" style="margin-bottom:10px">
-      ${tabs.map(([k,l]) => `<button class="btn sm ${tab===k?'pri':''}" data-sttab="${k}">${l}</button>`).join('')}
-    </div>`;
-
-  if (tab === 'all' || tab === 'sizes') {
-    body += `<div class="sec-h"><span>📦 Size Stock Timeline</span><span>${(d.events||[]).length} moves</span></div>`;
-    if (!(d.sizes || []).length) {
-      body += '<div class="card">No size history recorded yet.</div>';
-    } else {
-      body += (d.sizes || []).slice(0, tab==='all'?4:12).map(s => `
-        <div class="card" style="padding:9px 10px">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-            <b>${s.target?'🎯 ':'★ '}${esc(s.size)}</b>
-            <span class="pill ${s.live?'ok':'bad'}">${s.live?'🟢 ':'⛔ '}${esc(s.status)}</span>
-          </div>
-          <div style="font-size:11.5px;color:var(--mute);margin-bottom:5px">🔁 ${s.in_cnt}× in · ${s.out_cnt}× out · ⏳ Live total: <b>${esc(s.total)}</b></div>
-          ${(s.wins||[]).slice(0, tab==='all'?2:6).map(w =>
-            `<div style="font-size:11px;padding:3px 6px;background:var(--surface2);border-radius:6px;margin-top:3px">↳ ${esc(w.start)} → <b>${esc(w.end)}</b> · ⏳ <b>${esc(w.dur)}</b></div>`
-          ).join('')}
-        </div>`).join('');
-    }
-    if ((d.events || []).length) {
-      body += `<div class="sec-h"><span>⚡ Recent Stock Events</span></div>`;
-      body += (d.events || []).slice(0, tab==='all'?6:25).map(ev =>
-        `<div class="log-c ${ev.type==='IN'?'ok':'bad'}">
-          <div class="log-top"><span>${ev.type==='IN'?'🟢 '+esc(ev.size)+' Restocked':'⛔ '+esc(ev.size)+' OOS'}</span><span>${esc(ev.time)}</span></div>
-          <div class="log-d">${ev.type==='IN' ? `→ ${esc(ev.end)} · ⏳ ${esc(ev.dur)}` : `Was live ${esc(ev.dur)}`}</div>
-        </div>`
-      ).join('');
-    }
-  }
-
-  if (tab === 'all' || tab === 'coupons') {
-    body += `<div class="sec-h"><span>🎟️ Coupon Timeline</span><span>${(d.coupons||[]).length}</span></div>`;
-    body += !(d.coupons||[]).length ? '<div class="card">No coupon history yet.</div>' : (d.coupons||[]).slice(0, tab==='all'?4:20).map(c =>
-      `<div class="log-c ${c.active && c.has_code?'ok':(c.has_code?'warn':'bad')}">
-        <div class="log-top"><span>${c.has_code?'🎟️ '+esc(c.code):'🔴 No Coupon'}${c.sav>0?' · -'+fmt(c.sav):''}</span><span>${c.active?'◀ NOW':'ENDED'}</span></div>
-        <div class="log-d">${esc(c.start)} → ${esc(c.end)} · ⏳ <b>${esc(c.dur)}</b> · Pay ${fmt(c.pay)}</div>
-      </div>`
-    ).join('');
-  }
-
-  if (tab === 'all' || tab === 'price') {
-    body += `<div class="sec-h"><span>💰 Price Timeline</span><span>${d.oos_ignored ? '🛡️ '+d.oos_ignored+' OOS ignored' : ''}</span></div>`;
-    body += !(d.prices||[]).length ? '<div class="card">No in-stock price data yet.</div>' : (d.prices||[]).slice(0, tab==='all'?4:20).map(pr =>
-      `<div class="log-c ${pr.diff<0?'ok':(pr.diff>0?'bad':'')}">
-        <div class="log-top"><span>${pr.initial?'🏷️':'📊'} ${fmt(pr.price)}${pr.diff?` (${pr.diff>0?'+':''}${fmt(pr.diff)})`:''}</span><span>⏳ ${esc(pr.dur)}</span></div>
-        <div class="log-d">${esc(pr.start)} → ${esc(pr.end)}</div>
-      </div>`
-    ).join('');
-  }
-
-  body += `<div class="btn-row c2" style="margin-top:10px">
-    <button class="btn bad sm" id="btnResetStats">🧹 Reset Stats</button>
-    <button class="btn sm" id="btnCloseStats">Close</button>
-  </div>`;
-
-  openModal('📊 Product Analytics', body);
-  document.querySelectorAll('[data-sttab]').forEach(b => b.onclick = () => renderStatsModal(pid, aid, d, b.dataset.sttab));
-  document.getElementById('btnCloseStats').onclick = closeModal;
-  document.getElementById('btnResetStats').onclick = async () => {
-    await api('POST', 'product/analytics/reset', {pid, aid});
-    toast('🧹 Stats baseline reset!');
-    openProductStats(pid, aid);
-  };
-}
-
-/* ---------- Coupons & Colours Modal ---------- */
-function openCouponsModal(pid) {
-  const p = (S.data.products || []).find(x => x.id === pid);
-  if (!p) return;
-  let html = `<div class="sec-h"><span>🎟️ Coupons (${(p.coupons||[]).length})</span></div>`;
-  if (!(p.coupons||[]).length) {
-    html += '<div class="card">No coupons found for this product.</div>';
-  } else {
-    html += p.coupons.map(c => `
-      <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 10px">
-        <div style="min-width:0"><b>${esc(c.code)}</b> ${c.sav>0?`<span class="pill ok">-${fmt(c.sav)}</span>`:''}<div style="font-size:11px;color:var(--mute)">${esc(c.desc)}</div></div>
-        <button class="btn pri sm" style="flex-shrink:0" data-copy="${esc(c.code)}">📋 Copy</button>
-      </div>`).join('');
-  }
-  if ((p.colors || []).length > 1) {
-    html += `<div class="sec-h" style="margin-top:10px"><span>🎨 Colours (${p.colors.length})</span></div><div class="btn-row c2">` +
-      p.colors.map(c => `<button class="btn sm" data-colurl="${esc(c.url)}">🎨 ${esc(c.name)}</button>`).join('') + '</div>';
-  }
-  openModal('🎟️ Coupons & Colours', html);
-}
-
-/* ---------- 2. TRACK & WALLET ---------- */
-function renderTrack() {
-  if (!S.data) return;
-  const w = new Set(S.data.wallet || []);
-  const cards = [['hdfc','HDFC'],['icici','ICICI'],['sbi','SBI'],['axis','AXIS']];
-  document.getElementById('walletRow').innerHTML = cards.map(([k, lbl]) =>
-    `<button class="btn sm ${w.has(k)?'pri':''}" data-wcard="${k}">${w.has(k)?'✓ ':''}${lbl}</button>`
-  ).join('');
-  document.getElementById('swWebview').classList.toggle('on', !!S.data.webview);
-}
-
-/* ---------- 3. ALERTS ---------- */
-function renderAlerts() {
-  if (!S.data) return;
-  const prods = Object.fromEntries((S.data.products || []).map(p => [p.id, p]));
-  const als = S.data.alerts || [];
-  if (!als.length) {
-    document.getElementById('alertsList').innerHTML = '<div class="empty">Koi alert set nahi hai. Deals tab me 🔔 Alert dabao.</div>';
-    return;
-  }
-  document.getElementById('alertsList').innerHTML = als.map(a => {
-    const p = prods[a.pid] || {brand:'', title:'Product #'+a.pid, price:0, store:'ajio'};
-    return `<div class="card">
-      <div style="display:flex;justify-content:space-between;gap:6px;margin-bottom:4px">
-        <b style="font-size:13px">${STORE_IC[p.store]||'🛍️'} ${esc((p.brand?p.brand+' · ':'')+p.title).slice(0,48)}</b>
-        <span class="pill ${a.active?'ok':'bad'}">${a.active?(a.snoozed?'🔕 Snoozed':'🟢 Active'):'⏸ Paused'}</span>
-      </div>
-      <div style="font-size:11.5px;color:var(--mute);margin-bottom:8px">
-        🎯 ${a.target>0?'≤ '+fmt(a.target):'Any Price'} · 📏 ${esc(a.size)} · ⏱️ ${a.mins}m
-        ${a.cpn_new?' · 🆕 Cpn':''}${a.cpn_rem?' · ❌ CpnRem':''}
-      </div>
-      <div class="btn-row c5">
-        <button class="btn sm ${a.active?'warn':'ok'}" data-altog="${a.id}" data-alact="${a.active?0:1}">${a.active?'⏸':'▶'}</button>
-        <button class="btn sm" data-alsnz="${a.id}" data-snzh="${a.snoozed?0:6}">${a.snoozed?'🔔':'🔕 6h'}</button>
-        <button class="btn sm" data-aledit="${a.id}">✏️</button>
-        <button class="btn ok sm" data-alstats="${a.pid}" data-alaid="${a.id}">📊</button>
-        <button class="btn bad sm" data-aldel="${a.id}">🗑️</button>
-      </div>
-    </div>`;
-  }).join('');
-}
-
-function openAlertModal(pid, existing = null) {
-  const p = (S.data.products || []).find(x => x.id === pid) || {title:'Product', price:0, sizes:[]};
-  const tgt = existing ? existing.target : (p.price > 0 ? Math.max(1, p.price - 1) : 0);
-  const sz = existing ? existing.size : 'ALL';
-  const mins = existing ? existing.mins : 5;
-  const cNew = existing ? existing.cpn_new : false;
-  const cRem = existing ? existing.cpn_rem : false;
-  const szOpts = ['ALL', ...(p.sizes || []).map(s => s.size).slice(0, 10)];
-
-  openModal(existing ? '✏️ Edit Alert' : '🔔 Set New Alert', `
-    <div style="font-weight:800;margin-bottom:10px">${esc((p.brand?p.brand+' · ':'')+p.title)}</div>
-    <div class="field"><label class="lbl">🎯 Target Price (₹ · 0 = Any Price / Restock)</label><input id="alTgt" class="inp" type="number" value="${tgt}"></div>
-    <div class="field"><label class="lbl">📏 Target Size(s) (comma separated or ALL)</label><input id="alSz" class="inp" value="${esc(sz)}">
-      <div class="chips" style="margin-top:6px">${szOpts.map(s => `<button type="button" class="chip" data-picksz="${esc(s)}">${esc(s)}</button>`).join('')}</div>
-    </div>
-    <div class="field"><label class="lbl">⏱️ Check Every (minutes)</label>
-      <div class="btn-row c5">${[1,3,5,10,15].map(m => `<button type="button" class="btn sm ${mins===m?'pri':''}" data-pickm="${m}">${m}m</button>`).join('')}</div>
-      <input id="alMin" type="hidden" value="${mins}">
-    </div>
-    <div class="trow"><div><div class="trow-t">🆕 New / Better Coupon Alert</div></div><div id="swCpnNew" class="sw ${cNew?'on':''}"></div></div>
-    <div class="trow" style="margin-bottom:12px"><div><div class="trow-t">❌ Coupon Removed Alert</div></div><div id="swCpnRem" class="sw ${cRem?'on':''}"></div></div>
-    <button class="btn pri" style="width:100%" id="btnSaveAl">${existing ? '💾 Save Changes' : '🔔 Create Alert'}</button>
-  `);
-
-  document.querySelectorAll('[data-picksz]').forEach(b => b.onclick = () => {
-    const v = b.dataset.picksz;
-    const inp = document.getElementById('alSz');
-    if (v === 'ALL') { inp.value = 'ALL'; return; }
-    const cur = inp.value.trim().toUpperCase();
-    if (!cur || cur === 'ALL') inp.value = v;
-    else {
-      const parts = cur.split(',').map(x => x.trim()).filter(Boolean);
-      if (!parts.includes(v.toUpperCase())) parts.push(v);
-      inp.value = parts.join(',');
+  // Fetch Inline Price History & Detail Analytics in parallel!
+  const al = (S.data.alerts || []).find(a => a.pid === pid);
+  const aid = al ? al.id : 0;
+  Promise.allSettled([
+    api('POST', 'product/history', { pid }).then(r => { S.detailHist = r; }),
+    api('POST', 'product/analytics', { pid, aid, scope: S.detailAnScope }).then(r => { S.detailAn = r; })
+  ]).finally(() => {
+    S.detailHistLoading = false;
+    S.detailAnLoading = false;
+    if (S.detailPid === pid) {
+      renderDetailSheet();
+      if (scrollToAnalytics) {
+        const el = document.getElementById('anSection');
+        if (el) el.scrollIntoView({ behavior: 'smooth' });
+      }
     }
   });
-  document.querySelectorAll('[data-pickm]').forEach(b => b.onclick = () => {
-    document.getElementById('alMin').value = b.dataset.pickm;
-    document.querySelectorAll('[data-pickm]').forEach(x => x.classList.remove('pri'));
-    b.classList.add('pri');
+}
+
+function closeDeal() {
+  S.detailPid = null;
+  document.getElementById('detailSheet').classList.add('hide');
+}
+
+function filterHistoryPoints(pts, range) {
+  if (!pts || !pts.length) return [];
+  if (range === 'All') return pts;
+  const nowMs = Date.now();
+  const winMap = { '24H': 86400e3, '7D': 7 * 86400e3, '30D': 30 * 86400e3, '90D': 90 * 86400e3 };
+  const ms = winMap[range] || 30 * 86400e3;
+  const cut = nowMs - ms;
+  const sub = pts.filter(pt => (Number(pt.t) < 1e12 ? Number(pt.t) * 1000 : Number(pt.t)) >= cut);
+  return sub.length >= 2 ? sub : pts.slice(-Math.min(pts.length, range === '24H' ? 12 : 30));
+}
+
+function fmtPtDate(t) {
+  const ms = Number(t) < 1e12 ? Number(t) * 1000 : Number(t);
+  const d = new Date(ms);
+  return d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true });
+}
+
+function buildInlineChart(pts) {
+  if (!pts || !pts.length) {
+    return '<div class="empty" style="padding:18px 8px">Price history points abhi collect ho rahe hain.</div>';
+  }
+  const w = 320, h = 128, pad = 10;
+  const vals = pts.map(p => Number(p.sp || 0)).filter(v => v > 0);
+  if (!vals.length) return '<div class="empty" style="padding:18px 8px">No valid price points yet.</div>';
+  const min = Math.min(...vals);
+  const max = Math.max(...vals);
+  const span = Math.max(1, max - min);
+  const coords = pts.map((p, i) => {
+    const x = pad + (i / Math.max(1, pts.length - 1)) * (w - pad * 2);
+    const y = h - pad - ((Number(p.sp) - min) / span) * (h - pad * 2.5);
+    return { x, y, sp: Number(p.sp), t: p.t };
   });
-  document.getElementById('swCpnNew').onclick = e => e.currentTarget.classList.toggle('on');
-  document.getElementById('swCpnRem').onclick = e => e.currentTarget.classList.toggle('on');
-  document.getElementById('btnSaveAl').onclick = async () => {
-    try {
-      const payload = {
-        target: parseInt(document.getElementById('alTgt').value || '0', 10) || 0,
-        size: document.getElementById('alSz').value.trim() || 'ALL',
-        mins: parseInt(document.getElementById('alMin').value || '5', 10) || 5,
-        cpn_new: document.getElementById('swCpnNew').classList.contains('on'),
-        cpn_rem: document.getElementById('swCpnRem').classList.contains('on'),
-      };
-      if (existing) {
-        payload.id = existing.id;
-        await api('POST', 'alert/update', payload);
-        toast('✅ Alert updated!');
-      } else {
-        payload.pid = pid;
-        await api('POST', 'alert', payload);
-        toast('🔔 Alert created!');
-      }
-      closeModal();
-      await loadData();
-    } catch (err) { toast('❌ ' + err.message); }
+  const line = coords.map((c, i) => (i === 0 ? 'M' : 'L') + c.x.toFixed(1) + ',' + c.y.toFixed(1)).join(' ');
+  const area = line + ` L${coords[coords.length - 1].x.toFixed(1)},${h - pad} L${coords[0].x.toFixed(1)},${h - pad} Z`;
+  const last = coords[coords.length - 1];
+  const accent = getComputedStyle(document.body).getPropertyValue('--accent').trim() || '#00c853';
+  return `
+    <div class="cwrap" id="chartBox">
+      <span class="ctip" id="chartTip">${inr(last.sp)} · ${esc(fmtPtDate(last.t))}</span>
+      <svg class="csvg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="dmrxG" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="${accent}" stop-opacity="0.28"/>
+            <stop offset="100%" stop-color="${accent}" stop-opacity="0"/>
+          </linearGradient>
+        </defs>
+        <line x1="${pad}" y1="${pad}" x2="${w-pad}" y2="${pad}" stroke="currentColor" stroke-opacity="0.09" stroke-dasharray="3 3"/>
+        <line x1="${pad}" y1="${(h/2).toFixed(0)}" x2="${w-pad}" y2="${(h/2).toFixed(0)}" stroke="currentColor" stroke-opacity="0.09" stroke-dasharray="3 3"/>
+        <path d="${area}" fill="url(#dmrxG)"/>
+        <path d="${line}" fill="none" stroke="${accent}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="4.2" fill="${accent}"/>
+      </svg>
+    </div>
+  `;
+}
+
+function bindChartScrub(pts) {
+  const box = document.getElementById('chartBox');
+  const tip = document.getElementById('chartTip');
+  if (!box || !tip || !pts || !pts.length) return;
+  const upd = (clientX) => {
+    const r = box.getBoundingClientRect();
+    const pct = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+    const idx = Math.min(pts.length - 1, Math.round(pct * (pts.length - 1)));
+    const pt = pts[idx];
+    tip.textContent = `${inr(pt.sp)} · ${fmtPtDate(pt.t)}`;
   };
+  box.onpointermove = (e) => upd(e.clientX);
+  box.ontouchmove = (e) => { if (e.touches && e.touches[0]) upd(e.touches[0].clientX); };
 }
 
-/* ---------- 5. ADMIN HUB ---------- */
-function renderAdmin() {
-  if (!S.data || !S.data.admin) return;
-  const adm = S.data.admin;
-  const subTabs = [['ctrl','⚙️ Ctrl'],['keys','🔑 Keys'],['users','👥 Users'],['logs','📜 Logs'],['stats','📊 Stats']];
-  document.getElementById('admSubTabs').innerHTML = subTabs.map(([k,l]) =>
-    `<button class="btn sm ${S.admTab===k?'pri':''}" data-atab="${k}">${l}</button>`
-  ).join('');
+function renderDetailSheet() {
+  const sh = document.getElementById('detailSheet');
+  const p = (S.data && S.data.products || []).find(x => x.id === S.detailPid);
+  if (!p) { closeDeal(); return; }
+  const al = (S.data.alerts || []).find(a => a.pid === p.id);
+  const h = S.detailHist || {};
+  const ptsAll = h.points || [];
+  const ptsView = filterHistoryPoints(ptsAll, S.detailHistRange);
+  const sps = ptsView.map(x => Number(x.sp || 0)).filter(v => v > 0);
+  const lowV = sps.length ? Math.min(...sps) : (h.atl || p.low || p.price);
+  const highV = sps.length ? Math.max(...sps) : (h.ath || p.ath || p.price);
+  const avgV = sps.length ? Math.round(sps.reduce((a, b) => a + b, 0) / sps.length) : (h.avg || p.avg || p.price);
 
-  const el = document.getElementById('admBody');
-  if (S.admTab === 'ctrl') {
-    const cfg = adm.config || {};
-    el.innerHTML = `
-      <div class="kpis">
-        <div class="kpi"><div class="kpi-v">${adm.live.total_products}</div><div class="kpi-l">Products</div></div>
-        <div class="kpi"><div class="kpi-v">${adm.live.active_alerts}</div><div class="kpi-l">Active Alerts</div></div>
-        <div class="kpi"><div class="kpi-v">${(adm.pool_rem||0).toLocaleString('en-IN')}</div><div class="kpi-l">Pool Credits</div></div>
-      </div>
-      <div class="card">
-        <div class="sec-h"><span>⚙️ Bot Switches</span></div>
-        <div class="trow"><div><div class="trow-t">🌙 Quiet Hours (1–7 AM IST)</div><div class="trow-s">Save credits overnight</div></div><div class="sw ${adm.quiet?'on':''}" data-atog="quiet"></div></div>
-        <div class="trow"><div><div class="trow-t">🧠 Adaptive Smart Polling</div><div class="trow-s">Slow down stale OOS checks</div></div><div class="sw ${adm.adaptive?'on':''}" data-atog="adaptive"></div></div>
-        <div class="trow"><div><div class="trow-t">💰 Affiliate Links</div><div class="trow-s">Auto-wrap Buy buttons</div></div><div class="sw ${adm.aff?'on':''}" data-atog="aff"></div></div>
-        <div class="trow"><div><div class="trow-t">📢 Loot Channel</div><div class="trow-s">Auto-post mega drops</div></div><div class="sw ${adm.loot?'on':''}" data-atog="loot"></div></div>
-      </div>
-      <div class="card">
-        <div class="sec-h"><span>⏱️ Default Check Speed</span><span class="pill">${adm.interval} min</span></div>
-        <div class="btn-row c5">${[1,3,5,10,15].map(m => `<button class="btn sm ${adm.interval===m?'pri':''}" data-asetm="${m}">${m}m</button>`).join('')}</div>
-      </div>
-      <div class="card">
-        <div class="sec-h"><span>💰 Affiliate, Loot & Fees Setup</span></div>
-        <div class="btn-row c2" style="margin-bottom:6px">
-          <input id="cAmz" class="inp" placeholder="Amazon Tag" value="${esc(cfg.aff_amazon_tag||'')}">
-          <input id="cFk" class="inp" placeholder="Flipkart AffID" value="${esc(cfg.aff_flipkart_id||'')}">
+  const an = S.detailAn;
+  let anHTML = '<div class="empty" style="padding:14px">Loading stock & coupon timelines...</div>';
+  if (!S.detailAnLoading && an) {
+    const tabs = [['all','All'],['sizes','Sizes'],['coupons','Coupons'],['price','Price']];
+    let inner = '';
+    if (S.detailAnTab === 'all' || S.detailAnTab === 'sizes') {
+      const szs = an.size_timelines || [];
+      inner += `<div class="ctitle" style="margin-top:4px">📦 Size Stock Timeline (${szs.length})</div>`;
+      inner += !szs.length ? '<div class="tli-sub">Abhi size timeline record nahi hua.</div>' : szs.map(s => `
+        <div class="tli ${s.live ? 'live' : 'oos'}">
+          <div class="tli-top">
+            <span>${s.target ? '🎯 ' : ''}Size ${esc(s.size)} · ${s.live ? '🟢 LIVE' : '⛔ OOS'}</span>
+            <span style="font-size:10px;color:var(--muted)">${s.in_cnt}× in · ${s.out_cnt}× out</span>
+          </div>
+          <div class="tli-sub">Live total: <b>${esc(s.total || '0m')}</b></div>
+          ${(s.wins || []).slice(0, S.detailAnTab === 'sizes' ? 12 : 2).map(w => `
+            <div class="tli-sub">↳ ${esc(w.start)} → ${esc(w.end)} (${esc(w.dur)})</div>
+          `).join('')}
         </div>
-        <div class="field"><input id="cTpl" class="inp" placeholder="Ajio/Myntra Affiliate Template URL" value="${esc(cfg.aff_custom_tpl||'')}"></div>
-        <div class="btn-row c2" style="margin-bottom:6px">
-          <input id="cLootCh" class="inp" placeholder="Loot Channel @id" value="${esc(cfg.loot_channel_id||'')}">
-          <input id="cLootMin" class="inp" type="number" placeholder="Min % OFF" value="${cfg.loot_min_discount||60}">
+      `).join('');
+    }
+    if (S.detailAnTab === 'all' || S.detailAnTab === 'coupons') {
+      const cps = an.coupons || [];
+      inner += `<div class="ctitle" style="margin-top:6px">🎟️ Coupon Timeline (${cps.length})</div>`;
+      inner += !cps.length ? '<div class="tli-sub">No coupon history yet.</div>' : cps.slice(0, S.detailAnTab === 'coupons' ? 15 : 3).map(c => `
+        <div class="tli ${c.active ? 'live' : 'warn'}">
+          <div class="tli-top">
+            <span>${esc(c.code)} · -${inr(c.sav)} (${inr(c.pay)})</span>
+            <span style="font-size:10px;color:${c.active ? 'var(--ok)' : 'var(--muted)'}">${c.active ? 'ACTIVE' : 'ENDED'}</span>
+          </div>
+          <div class="tli-sub">${esc(c.start)} → ${esc(c.end)} · ${esc(c.dur)}</div>
         </div>
-        <div class="btn-row c3" style="margin-bottom:8px">
-          <input id="cDel" class="inp" type="number" placeholder="Delivery ₹" value="${cfg.fee_delivery||99}">
-          <input id="cFree" class="inp" type="number" placeholder="Free Min ₹" value="${cfg.fee_free_min||799}">
-          <input id="cPfee" class="inp" type="number" placeholder="Platform ₹" value="${cfg.fee_platform||23}">
+      `).join('');
+    }
+    if (S.detailAnTab === 'all' || S.detailAnTab === 'price') {
+      const prs = an.price_levels || [];
+      inner += `<div class="ctitle" style="margin-top:6px">💰 Price Levels (${prs.length})</div>`;
+      inner += !prs.length ? '<div class="tli-sub">No price changes recorded yet.</div>' : prs.slice(0, S.detailAnTab === 'price' ? 15 : 4).map(pr => `
+        <div class="tli">
+          <div class="tli-top"><span>${inr(pr.price)}</span><span style="font-size:10px;color:var(--muted)">${esc(pr.dur)}</span></div>
+          <div class="tli-sub">${esc(pr.start)} → ${esc(pr.end)}</div>
         </div>
-        <button class="btn pri" style="width:100%" id="btnSaveCfg">💾 Save Configuration</button>
-      </div>
-      <div class="card">
-        <div class="sec-h"><span>🌐 Proxy Pool</span><span class="pill">${adm.proxies_count} Saved</span></div>
-        <div class="field"><textarea id="txtPx" class="inp" style="height:64px" placeholder="ip:port:user:pass (1 per line)"></textarea></div>
-        <div class="btn-row c2">
-          <button class="btn pri sm" id="btnPxAdd">➕ Add Proxies</button>
-          <button class="btn bad sm" id="btnPxClr">🗑️ Clear Proxies</button>
+      `).join('');
+    }
+    if (S.detailAnTab === 'all' && (an.events || []).length) {
+      inner += `<div class="ctitle" style="margin-top:6px">⚡ Recent Stock Events</div>` + (an.events || []).slice(0, 6).map(ev => `
+        <div class="tli ${ev.type === 'in' ? 'live' : 'oos'}">
+          <div class="tli-top"><span>${ev.type === 'in' ? '🟢' : '⛔'} ${esc(ev.text)}</span><span style="font-size:10px;color:var(--muted)">${esc(ev.time)}</span></div>
         </div>
-      </div>`;
-  } else if (S.admTab === 'keys') {
-    el.innerHTML = `
-      <div class="card">
-        <div class="sec-h"><span>🔑 ScraperAPI Key Pool</span><span class="pill ok">${adm.keys.length} Keys</span></div>
-        <div class="field"><textarea id="txtKeys" class="inp" style="height:68px" placeholder="Paste 1 or more ScraperAPI keys..."></textarea></div>
-        <div class="btn-row c3">
-          <button class="btn pri sm" id="btnKeyAdd">➕ Add</button>
-          <button class="btn ok sm" id="btnKeyChk">🔄 Live</button>
-          <button class="btn bad sm" id="btnKeyPrune">🧹 Expired</button>
-        </div>
+      `).join('');
+    }
+    anHTML = `
+      <div class="sgrid">
+        <div class="sbox"><div class="slbl">Checks</div><div class="sval">${an.checks || 0}</div></div>
+        <div class="sbox"><div class="slbl">Credits</div><div class="sval">${an.credits || 0} cr</div></div>
+        <div class="sbox"><div class="slbl">OOS Ignored</div><div class="sval">${an.oos_ignored || 0}</div></div>
       </div>
-      ${!adm.keys.length ? '<div class="empty">No API keys added yet.</div>' : adm.keys.map(k => `
-        <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 10px">
-          <div><b>#${k.idx+1} <code>${esc(k.masked)}</code></b><div style="font-size:11px;color:var(--mute)">💳 ${k.rem!=null ? Number(k.rem).toLocaleString('en-IN')+' cr' : 'Tap Live'} ${k.exp ? '· 📅 '+esc(k.exp) : ''}</div></div>
-          <button class="btn bad sm" style="width:54px" data-kdel="${k.idx}">🗑️</button>
-        </div>`).join('')}`;
-  } else if (S.admTab === 'users') {
-    el.innerHTML = !adm.users.length ? '<div class="empty">No users yet.</div>' : adm.users.map(u => `
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">
-          <b>👤 ${esc(u.name)}${u.uname?' (@'+esc(u.uname)+')':''}</b>
-          <span class="pill ${u.status==='allowed'?'ok':(u.status==='pending'?'warn':'bad')}">${esc(u.status)}</span>
-        </div>
-        <div style="font-size:11.5px;color:var(--mute);margin-bottom:8px">ID: ${u.cid} · 🔗 ${u.links} · 🔔 ${u.alerts} · 💳 ${u.cr_today} today / ${u.cr_total.toLocaleString('en-IN')} total · Limit: ${u.lim?u.lim+'/d':'∞'}</div>
-        <div class="btn-row c4">
-          <button class="btn ok sm" data-ulogs="${u.cid}" data-uname="${esc(u.name)}">📜 Logs</button>
-          <button class="btn sm" data-ulinks="${u.cid}" data-uname="${esc(u.name)}">🔗 Links</button>
-          <button class="btn sm" data-ulim="${u.cid}" data-curlim="${u.lim}">🎯 Limit</button>
-          <button class="btn sm ${u.status==='allowed'?'bad':'ok'}" data-ust="${u.cid}" data-next="${u.status==='allowed'?'blocked':'allowed'}">${u.status==='allowed'?'⛔ Block':'✅ Allow'}</button>
-        </div>
-      </div>`).join('');
-  } else if (S.admTab === 'logs') {
-    const fLogs = (adm.logs || []).filter(l => {
-      if (S.logFlt === 'check') return ['TRACK','AUTO_CHECK','CHECK_ALL','REFRESH','COLOR_SWITCH','EXP_SEARCH'].includes(l.ev);
-      if (S.logFlt === 'alert') return ['ALERT_HIT','ALERT_SAVE','ALERT_BULK'].includes(l.ev) || l.st === 'ALERT';
-      if (S.logFlt === 'error') return l.st === 'ERR' || l.ev === 'ERROR';
-      return true;
-    });
-    el.innerHTML = `
-      <div class="btn-row c4" style="margin-bottom:8px">
-        ${[['all','All'],['check','Checks'],['alert','Alerts'],['error','Errors']].map(([k,l]) =>
-          `<button class="btn sm ${S.logFlt===k?'pri':''}" data-lflt="${k}">${l}</button>`).join('')}
+      <div class="brow c4">
+        ${tabs.map(([k, lbl]) => `<button class="btn sm ${S.detailAnTab === k ? 'pri' : ''}" data-antab="${k}">${lbl}</button>`).join('')}
       </div>
-      <div class="btn-row c2" style="margin-bottom:10px">
-        <button class="btn sm" id="btnLogTxt">📥 Export .txt</button>
-        <button class="btn bad sm" id="btnLogClr">🗑️ Clear Logs</button>
+      <div style="display:flex;flex-direction:column;gap:7px">${inner}</div>
+      <div class="brow c2" style="margin-top:4px">
+        <button class="btn sm" data-act="toggleAnScope">${S.detailAnScope === 'all' ? 'Scope: All-Time' : 'Scope: Since Reset'}</button>
+        <button class="btn sm err" data-act="resetAn" data-pid="${p.id}" data-aid="${al ? al.id : 0}">🧹 Reset Stats</button>
       </div>
-      ${!fLogs.length ? '<div class="empty">No logs match this filter.</div>' : fLogs.map(l => `
-        <div class="log-c ${l.st==='ERR'?'bad':(l.st==='ALERT'?'warn':'ok')}">
-          <div class="log-top"><span>${esc(l.ev)} ${l.cr>0?'· -'+l.cr+' cr':''}${l.user?' · 👤 '+esc(l.user):''}</span><span>${esc(l.t)}</span></div>
-          ${l.title ? `<div class="log-p">${esc(l.title)}</div>` : ''}
-          <div class="log-d">${esc(l.det)}</div>
-        </div>`).join('')}`;
-  } else if (S.admTab === 'stats') {
-    const st = adm.log_stats || {};
-    const wk = st.work || {};
-    el.innerHTML = `
-      <div class="card">
-        <div class="sec-h"><span>🩺 Bot Health</span><span class="pill ${st.err?'warn':'ok'}">${esc(st.ok_pct_str||'100%')} OK</span></div>
-        <div class="bar-bg"><div class="bar-fg" style="width:${st.bar_pct||100}%"></div></div>
-        <div class="kpis" style="margin-top:8px;margin-bottom:0">
-          <div class="kpi"><div class="kpi-v">${(st.ok||0).toLocaleString('en-IN')}</div><div class="kpi-l">OK</div></div>
-          <div class="kpi"><div class="kpi-v" style="color:var(--bad)">${st.err||0}</div><div class="kpi-l">Errors</div></div>
-          <div class="kpi"><div class="kpi-v">${(st.credits||0).toLocaleString('en-IN')}</div><div class="kpi-l">Credits (${st.avg_cr||0}/chk)</div></div>
-        </div>
-      </div>
-      <div class="card">
-        <div class="sec-h"><span>⚡ Work Breakdown</span></div>
-        <div class="trow"><span>🤖 Auto Checks</span><b>${(wk.auto||[0,0])[0]} (${(wk.auto||[0,0])[1]} cr)</b></div>
-        <div class="trow"><span>➕ Tracks</span><b>${(wk.track||[0,0])[0]} (${(wk.track||[0,0])[1]} cr)</b></div>
-        <div class="trow"><span>🔍 Ajio Search</span><b>${(wk.search||[0,0])[0]} (${(wk.search||[0,0])[1]} cr)</b></div>
-        <div class="trow"><span>🔄 Refreshes</span><b>${(wk.refresh||[0,0])[0]} (${(wk.refresh||[0,0])[1]} cr)</b></div>
-        <div class="trow"><span>🔔 Alerts Sent</span><b>${wk.alerts||0}</b></div>
-      </div>
-      <div class="card">
-        <div class="sec-h"><span>🏪 Stores</span></div>
-        ${(st.stores||[]).map(x => `<div class="trow"><span><b>${esc(x.name)}</b> (${esc(x.pct)})</span><span>${x.checks} chk · <b>${x.cr} cr</b>${x.err?' · ⚠️ '+x.err:''}</span></div>`).join('') || '<div class="empty">No store checks</div>'}
-      </div>
-      <div class="card">
-        <div class="sec-h"><span>💳 Top Product Spenders</span></div>
-        ${(st.spenders||[]).map((x,i) => `<div class="trow"><span>${i+1}. <b>${esc(x.name)}</b></span><span><b>${x.cr} cr</b> (${esc(x.pct)})</span></div>`).join('') || '<div class="empty">0 credits spent</div>'}
-      </div>
-      ${(st.errors||[]).length ? `<div class="card"><div class="sec-h"><span>⚠️ Recent Errors</span></div>${st.errors.map(e => `<div class="log-c bad"><div class="log-d">${esc(e)}</div></div>`).join('')}</div>` : ''}`;
+    `;
   }
+
+  sh.innerHTML = `
+    <div class="shead">
+      <button class="btn sm" style="width:auto;padding:0 10px" data-act="closeDeal">← Deals</button>
+      <span class="stitle">${esc(p.brand || p.store)} · ${esc(p.store.toUpperCase())}</span>
+      <span class="fresh ${p.checked_stale ? 'stale' : ''}">● ${esc(p.checked_ago)}</span>
+    </div>
+    <div class="sbody">
+      <div class="card">
+        <div style="display:flex;gap:10px;align-items:flex-start">
+          <div class="dthumb" style="width:68px;height:82px">
+            ${p.img ? `<img src="${esc(p.img)}" alt="">` : '<span style="font-size:24px">🛍️</span>'}
+            <span class="dplat">${esc(p.store)}</span>
+          </div>
+          <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px">
+            <div style="font-size:13.5px;font-weight:800;line-height:1.28">${esc(p.title)}</div>
+            <div style="font-size:10.5px;color:var(--muted)">${p.color ? esc(p.color) + ' · ' : ''}Scraped: <b style="color:var(--text)">${esc(p.checked_at)}</b></div>
+            <div class="dprices">
+              <span class="pnow" style="font-size:18px">${inr(p.price)}</span>
+              ${p.mrp > p.price ? `<span class="pmrp">${inr(p.mrp)}</span>` : ''}
+              ${p.off > 0 ? `<span class="poff">${p.off}% OFF</span>` : ''}
+            </div>
+            <div style="font-size:10.5px;color:var(--muted)">${p.oos ? '⛔ Out of Stock' : 'Sizes: ' + esc((p.sizes || []).join(', ') || 'In Stock')}</div>
+          </div>
+        </div>
+        <div class="brow c4">
+          <button class="btn pri" data-act="refreshProd" data-pid="${p.id}">↻ Refresh</button>
+          <button class="btn" data-act="openAlertModal" data-pid="${p.id}">${al ? '🔔 Edit' : '🔔 Alert'}</button>
+          <button class="btn" data-act="openCoupons" data-pid="${p.id}">🎟️ Cpn (${(p.coupons || []).length})</button>
+          <button class="btn" data-act="buyProd" data-url="${esc(p.buy)}">🛒 Buy</button>
+        </div>
+        <div class="brow ${(p.colors || []).length ? 'c2' : 'c1'}">
+          ${(p.colors || []).length ? `<button class="btn sm" data-act="openColors" data-pid="${p.id}">🎨 Colours (${p.colors.length})</button>` : ''}
+          <button class="btn sm err" data-act="removeProd" data-pid="${p.id}">🗑️ Untrack</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="chead">
+          <span class="ctitle">🧾 ${esc(p.store.toUpperCase())} Order Bill</span>
+          ${p.coupon ? `<button class="mpill" style="border:none;cursor:pointer" data-copy="${esc(p.coupon)}">${esc(p.coupon)} 📋</button>` : '<span class="mpill">No Coupon</span>'}
+        </div>
+        <div class="bill">
+          <div class="bline"><span>Selling Price</span><b>${inr(p.price)}</b></div>
+          ${p.coupon_sav > 0 ? `<div class="bline ok"><span>Coupon (${esc(p.coupon)})</span><b>-${inr(p.coupon_sav)}</b></div>` : ''}
+          <div class="bline"><span>Delivery Fee</span><b>${p.deliv > 0 ? inr(p.deliv) : 'FREE'}</b></div>
+          <div class="bline"><span>Platform Fee</span><b>${p.pfee > 0 ? inr(p.pfee) : 'FREE'}</b></div>
+          <div class="btot"><span>FINAL PAYABLE</span><span>${inr(p.pay)}</span></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="chead">
+          <span class="ctitle">📈 Price History (Inline)</span>
+          <span class="mpill">${ptsAll.length} pts</span>
+        </div>
+        <div class="brow c5">
+          ${['24H','7D','30D','90D','All'].map(r => `<button class="btn sm ${S.detailHistRange === r ? 'pri' : ''}" data-hrange="${r}">${r}</button>`).join('')}
+        </div>
+        <div class="sgrid c4">
+          <div class="sbox"><div class="slbl">Now</div><div class="sval">${inr(p.price)}</div></div>
+          <div class="sbox"><div class="slbl">Low</div><div class="sval" style="color:var(--ok)">${inr(lowV)}</div></div>
+          <div class="sbox"><div class="slbl">Avg</div><div class="sval">${inr(avgV)}</div></div>
+          <div class="sbox"><div class="slbl">High</div><div class="sval" style="color:var(--err)">${inr(highV)}</div></div>
+        </div>
+        ${S.detailHistLoading ? '<div class="empty" style="padding:18px">Loading live price history...</div>' : buildInlineChart(ptsView)}
+      </div>
+
+      <div class="card" id="anSection">
+        <div class="chead">
+          <span class="ctitle">📊 Detail Analytics & Timelines</span>
+          <span class="mpill">${al ? 'Alert #' + al.id : 'Product'}</span>
+        </div>
+        ${anHTML}
+      </div>
+    </div>
+  `;
+  if (!S.detailHistLoading && ptsView.length) bindChartScrub(ptsView);
 }
 
-/* ---------- Load Data ---------- */
-async function loadData(silent = false) {
-  try {
-    S.data = await api('GET', 'data');
-    const cr = S.data.credits || {used:0, limit:0};
-    document.getElementById('crPill').textContent = `💳 ${cr.used}${cr.limit ? '/' + cr.limit : ''}`;
-    renderDock();
-    setTab(S.tab);
-    if (!silent) toast('✓ Synced');
-  } catch (err) {
-    document.getElementById('dealsList').innerHTML = `<div class="empty">❌ ${esc(err.message)}</div>`;
-  }
-}
-
-/* ---------- Delegated Click Handlers ---------- */
-document.addEventListener('click', async e => {
-  const b = e.target.closest('button, .sw');
-  if (!b) return;
-  const d = b.dataset;
-
-  try {
-    if (d.go) return setTab(d.go);
-    if (d.store) { S.store = d.store; return renderDeals(); }
-    if (d.flt) { S.flt = d.flt; return renderDeals(); }
-    if (d.ext) return openExt(d.ext);
-    if (d.copy) return copyText(d.copy);
-    if (d.bill) { S.billOpen[d.bill] = !S.billOpen[d.bill]; return renderDeals(); }
-    if (d.cpns) return openCouponsModal(Number(d.cpns));
-    if (d.pstats) return openProductStats(Number(d.pstats), 0);
-    if (d.alstats) return openProductStats(Number(d.alstats), Number(d.alaid || 0));
-    if (d.addal) return openAlertModal(Number(d.addal), null);
-    if (d.aledit) {
-      const al = (S.data.alerts || []).find(x => x.id === Number(d.aledit));
-      if (al) openAlertModal(al.pid, al);
-      return;
-    }
-    if (d.pref) {
-      toast('🔄 Refreshing live...');
-      await api('POST', 'product/refresh', {pid: Number(d.pref)});
-      toast('✅ Refreshed!');
-      return loadData(true);
-    }
-    if (d.colurl) {
-      closeModal();
-      toast('🎨 Switching colour...');
-      await api('POST', 'product/color', {url: d.colurl});
-      toast('✅ Colour tracked!');
-      return loadData(true);
-    }
-    if (d.prem) {
-      await api('POST', 'product/remove', {pid: Number(d.prem)});
-      toast('🗑️ Removed');
-      return loadData(true);
-    }
-    if (d.altog) {
-      await api('POST', 'alert/update', {id: Number(d.altog), active: d.alact === '1'});
-      toast(d.alact === '1' ? '▶ Resumed' : '⏸ Paused');
-      return loadData(true);
-    }
-    if (d.alsnz) {
-      await api('POST', 'alert/snooze', {id: Number(d.alsnz), hours: Number(d.snzh)});
-      toast(Number(d.snzh) > 0 ? '🔕 Snoozed 6h' : '🔔 Unsnoozed');
-      return loadData(true);
-    }
-    if (d.aldel) {
-      await api('POST', 'alert/delete', {id: Number(d.aldel)});
-      toast('🗑️ Alert deleted');
-      return loadData(true);
-    }
-    if (d.wcard) {
-      const w = new Set(S.data.wallet || []);
-      if (w.has(d.wcard)) w.delete(d.wcard); else w.add(d.wcard);
-      await api('POST', 'wallet', {cards: [...w]});
-      S.data.wallet = [...w];
-      toast('💳 Wallet updated');
-      return renderTrack();
-    }
-    if (d.atab) { S.admTab = d.atab; return renderAdmin(); }
-    if (d.lflt) { S.logFlt = d.lflt; return renderAdmin(); }
-    if (d.atog) {
-      await api('POST', 'admin/toggle', {key: d.atog});
-      toast('✅ Updated');
-      return loadData(true);
-    }
-    if (d.asetm) {
-      await api('POST', 'admin/interval', {mins: Number(d.asetm)});
-      toast(`⏱️ Speed: ${d.asetm}m`);
-      return loadData(true);
-    }
-    if (d.kdel !== undefined) {
-      await api('POST', 'admin/keys/remove', {idx: Number(d.kdel)});
-      toast('🗑️ Key removed');
-      return loadData(true);
-    }
-    if (d.ust) {
-      await api('POST', 'admin/user', {cid: Number(d.ust), status: d.next});
-      toast('✅ User ' + d.next);
-      return loadData(true);
-    }
-    if (d.ulim) {
-      const v = prompt('Daily credit limit (0 = Unlimited):', d.curlim || '0');
-      if (v === null) return;
-      await api('POST', 'admin/user/limit', {cid: Number(d.ulim), limit: parseInt(v, 10) || 0});
-      toast('🎯 Limit saved');
-      return loadData(true);
-    }
-    if (d.ulinks) {
-      openModal('🔗 Links · ' + d.uname, '<div class="empty">Loading...</div>');
-      const r = await api('POST', 'admin/user/links', {cid: Number(d.ulinks)});
-      const items = r.links || [];
-      openModal('🔗 Links · ' + d.uname, !items.length ? '<div class="empty">No tracked links.</div>' : items.map(it =>
-        `<div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 10px">
-          <div style="min-width:0"><b>${STORE_IC[it.store]||'🛍️'} ${esc(it.name)}</b><div style="font-size:11px;color:var(--ok)">${fmt(it.pay)}</div></div>
-          <button class="btn pri sm" style="flex-shrink:0" data-ext="${esc(it.url)}">Open</button>
-        </div>`).join(''));
-      return;
-    }
-    if (d.ulogs) {
-      openModal('📜 Logs · ' + d.uname, '<div class="empty">Loading user logs...</div>');
-      const r = await api('POST', 'admin/user/logs', {cid: Number(d.ulogs), filter: 'all'});
-      const logs = r.logs || [];
-      openModal('📜 Logs · ' + d.uname, !logs.length ? '<div class="empty">No logs for this user yet.</div>' : logs.map(l =>
-        `<div class="log-c ${l.st==='ERR'?'bad':(l.st==='ALERT'?'warn':'ok')}">
-          <div class="log-top"><span>${esc(l.ev)} ${l.cr>0?'· -'+l.cr+' cr':''}</span><span>${esc(l.t)}</span></div>
-          ${l.title ? `<div class="log-p">${esc(l.title)}</div>` : ''}
-          <div class="log-d">${esc(l.det)}</div>
-        </div>`).join(''));
-      return;
-    }
-    if (d.qtrack) {
-      toast('📌 Tracking product...');
-      await api('POST', 'add', {text: d.qtrack});
-      toast('✅ Added to Watchlist!');
-      return loadData(true);
-    }
-
-    /* Static ID buttons */
-    if (b.id === 'btnReload') return loadData();
-    if (b.id === 'btnTheme') { document.documentElement.classList.toggle('dark'); return; }
-    if (b.id === 'swWebview') {
-      const nextOn = !S.data.webview;
-      await api('POST', 'mode', {on: nextOn});
-      S.data.webview = nextOn;
-      renderTrack();
-      return toast(nextOn ? '📱 Mini-App ON' : '📱 Mini-App OFF');
-    }
-    if (b.id === 'btnBulkResume' || b.id === 'btnBulkPause') {
-      const op = b.id === 'btnBulkResume' ? 'resume' : 'pause';
-      await api('POST', 'alert/bulk', {op});
-      toast(op === 'resume' ? '▶ All alerts resumed' : '⏸ All alerts paused');
-      return loadData(true);
-    }
-    if (b.id === 'btnTrackClear') { document.getElementById('txtLinks').value = ''; document.getElementById('trackProg').textContent = ''; return; }
-    if (b.id === 'btnTrackRun') {
-      const txt = document.getElementById('txtLinks').value.trim();
-      if (!txt) return toast('Link paste karo pehle');
-      const r = await api('POST', 'links', {text: txt});
-      const links = (r.links || []).slice(0, 25);
-      if (!links.length) return toast('❌ Valid store link nahi mila');
-      const prog = document.getElementById('trackProg');
-      let ok = 0;
-      for (let i = 0; i < links.length; i++) {
-        prog.textContent = `⏳ Tracking ${i+1}/${links.length}...`;
-        try { await api('POST', 'add', {text: links[i]}); ok++; } catch (e) { toast(`#${i+1} fail: ${e.message}`); }
-      }
-      prog.textContent = `✅ Tracked ${ok}/${links.length} product(s)!`;
-      document.getElementById('txtLinks').value = '';
-      return loadData(true);
-    }
-    if (b.id === 'sqCpnBtn') {
-      S.sqCpnOnly = !S.sqCpnOnly;
-      b.textContent = S.sqCpnOnly ? '🎟️ Coupon Only: ON' : '🎟️ Coupon Only: OFF';
-      b.classList.toggle('ok', S.sqCpnOnly);
-      return;
-    }
-    if (b.id === 'btnAjioSearch') {
-      const query = document.getElementById('sqQuery').value.trim();
-      if (query.length < 2) return toast('Keyword daalo');
-      document.getElementById('searchMeta').textContent = '⏳ Searching Ajio live...';
-      document.getElementById('searchResults').innerHTML = '';
-      const r = await api('POST', 'admin/ajio_search', {
-        query,
-        min_price: parseInt(document.getElementById('sqMin').value || '0', 10) || 0,
-        max_price: parseInt(document.getElementById('sqMax').value || '0', 10) || 0,
-        size: document.getElementById('sqSize').value.trim(),
-        sort: document.getElementById('sqSort').value,
-        coupon_only: S.sqCpnOnly,
-      });
-      document.getElementById('searchMeta').textContent = `⚡ Matched ${(r.items||[]).length} (Scanned ${r.total_scanned} · ${r.credits} cr)`;
-      document.getElementById('searchResults').innerHTML = !(r.items||[]).length ? '<div class="empty">No matching products found.</div>' : r.items.map(it => `
-        <div class="card">
-          <div class="p-top">
-            ${it.img ? `<img class="p-img" src="${esc(it.img)}" loading="lazy">` : '<div class="p-img"></div>'}
-            <div class="p-info">
-              <div class="p-meta"><span class="pill">🛍️ AJIO</span>${it.coupon?`<span class="pill ok">🎟️ ${esc(it.coupon)} (-${fmt(it.sav)})</span>`:''}</div>
-              <div class="p-title">${esc((it.brand?it.brand+' · ':'')+it.title)}</div>
-              <div class="p-price"><span class="p-now">${fmt(it.pay)}</span>${it.mrp>it.price?`<span class="p-mrp">${fmt(it.mrp)}</span>`:''}${it.off?`<span class="p-off">${it.off}% OFF</span>`:''}</div>
-              <div class="sz-wrap">${(it.sizes||[]).map(s=>`<span class="sz">${esc(s)}</span>`).join('')}</div>
+/* ==================== 2. AJIO SEARCH TAB ==================== */
+function viewSearch() {
+  const sr = S.sres;
+  return `
+    <div class="card">
+      <div class="chead">
+        <span class="ctitle">🔎 Ajio Live Search</span>
+        ${sr ? `<span class="mpill">${sr.items.length}/${sr.total_scanned} · ${sr.elapsed_s}s</span>` : '<span class="mpill">Live API</span>'}
+      </div>
+      <div class="irow">
+        <input class="inp" id="sqInp" placeholder="e.g. PERFORMAX jacket, Nike shoes..." value="${esc(S.sq)}">
+        <button class="btn pri" style="width:78px;flex-shrink:0" data-act="runAjioSearch" ${S.sloading ? 'disabled' : ''}>${S.sloading ? '...' : 'Search'}</button>
+      </div>
+      <div class="brow c3">
+        <input class="inp" id="sminInp" type="number" placeholder="Min ₹" value="${esc(S.smin)}">
+        <input class="inp" id="smaxInp" type="number" placeholder="Max ₹" value="${esc(S.smax)}">
+        <input class="inp" id="sszInp" placeholder="Size (M, 9)" value="${esc(S.ssz)}">
+      </div>
+      <div class="brow c2">
+        <select class="sel" id="ssortSel">
+          ${[['prce-asc','Sort: Price ↑'],['prce-desc','Sort: Price ↓'],['discount-desc','Sort: Discount ↓'],['deal','Sort: Best Deal'],['relevance','Sort: Relevance']].map(([v,l]) => `<option value="${v}" ${S.ssort===v?'selected':''}>${l}</option>`).join('')}
+        </select>
+        <button class="btn ${S.scpn ? 'pri' : ''}" data-act="toggleSearchCpn">${S.scpn ? '🎟️ Coupon: ON' : '🎟️ Coupon: OFF'}</button>
+      </div>
+      ${sr && (sr.brands || []).length ? `
+        <div class="chips">
+          <button class="chip ${!S.sbrand ? 'on' : ''}" data-sbrand="">All Brands</button>
+          ${sr.brands.slice(0, 12).map(b => `<button class="chip ${S.sbrand === (b.name || b) ? 'on' : ''}" data-sbrand="${esc(b.name || b)}">${esc(b.name || b)}${b.count ? ' (' + b.count + ')' : ''}</button>`).join('')}
+        </div>
+      ` : ''}
+    </div>
+    ${S.sloading ? '<div class="empty">Searching Ajio live catalog...</div>' : !sr ? '<div class="empty">Keyword daalke <b>Search</b> dabao (credits sirf live search pe lagenge).</div>' : !sr.items.length ? '<div class="empty">Koi item match nahi hua. Filter thoda loose karke try karo.</div>' : `
+      ${sr.items.map(it => `
+        <div class="dcard" style="cursor:default">
+          <div class="dthumb">
+            ${it.img ? `<img src="${esc(it.img)}" loading="lazy" alt="">` : '<span style="font-size:20px">🛍️</span>'}
+            <span class="dplat">AJIO</span>
+          </div>
+          <div class="dinfo">
+            <div class="dtop">
+              <span class="dbrand">${esc(it.brand || 'AJIO')}</span>
+              ${it.coupon ? `<span class="fresh">🎟️ ${esc(it.coupon)}</span>` : ''}
+            </div>
+            <div class="dtitle">${esc(it.title)}</div>
+            <div class="dprow">
+              <div class="dprices">
+                <span class="pnow">${inr(it.price)}</span>
+                ${it.mrp > it.price ? `<span class="pmrp">${inr(it.mrp)}</span>` : ''}
+                ${it.off > 0 ? `<span class="poff">${it.off}%</span>` : ''}
+              </div>
+              <span class="netpill">Net ${inr(it.pay)}</span>
+            </div>
+            <div class="brow c2" style="margin-top:4px">
+              <button class="btn sm pri" data-act="trackUrl" data-url="${esc(it.url)}">+ Track</button>
+              <button class="btn sm" data-act="buyProd" data-url="${esc(it.url)}">View ›</button>
             </div>
           </div>
-          <div class="btn-row c2">
-            <button class="btn pri sm" data-qtrack="${esc(it.url)}">📌 Quick Track</button>
-            <button class="btn sm" data-ext="${esc(it.url)}">🛒 Open Ajio</button>
+        </div>
+      `).join('')}
+      ${sr.has_more ? `<button class="btn pri" data-act="loadMoreAjio">Load More Results (Page ${sr.next_page + 1})</button>` : ''}
+    `}
+  `;
+}
+
+/* ==================== 3. ALERTS TAB ==================== */
+function viewAlerts() {
+  const alerts = S.data.alerts || [];
+  const pmap = {};
+  (S.data.products || []).forEach(p => { pmap[p.id] = p; });
+  return `
+    <div class="brow c3">
+      <button class="btn sm" data-act="bulkAlert" data-op="pause">⏸ Pause All</button>
+      <button class="btn sm ok" data-act="bulkAlert" data-op="resume">▶ Resume All</button>
+      <button class="btn sm err" data-act="bulkAlert" data-op="delete">🗑️ Delete All</button>
+    </div>
+    ${!alerts.length ? '<div class="empty">Abhi koi alert set nahi hai. <b>Deals</b> me kisi product pe tap karke <b>🔔 Alert</b> set karo.</div>' : alerts.map(a => {
+      const p = pmap[a.pid] || {};
+      return `
+        <div class="card">
+          <div class="chead">
+            <span class="ctitle">🔔 Alert #${a.id} · ${a.active ? (a.snoozed ? '😴 Snoozed' : '🟢 Active') : '⏸ Paused'}</span>
+            <span class="mpill">Every ${a.interval}m</span>
           </div>
-        </div>`).join('');
+          <div style="font-size:13px;font-weight:700;line-height:1.25">${esc(p.brand ? p.brand + ' ' : '')}${esc(p.title || ('Product #' + a.pid))}</div>
+          <div style="font-size:11px;color:var(--muted)">
+            Size: <b style="color:var(--text)">${esc(a.size || 'Any')}</b> ·
+            Target: <b style="color:var(--text)">${a.target > 0 ? '≤ ' + inr(a.target) : 'Any Drop'}</b>
+            ${a.cpn_alert ? ' · 🎟️ New Cpn' : ''}${a.cpn_rem ? ' · 🚫 Cpn Rem' : ''}
+          </div>
+          <div class="brow c4">
+            <button class="btn sm pri" data-act="alertAnalyse" data-pid="${a.pid}">Analyse</button>
+            <button class="btn sm" data-act="openAlertModal" data-pid="${a.pid}">Edit</button>
+            <button class="btn sm" data-act="toggleAlert" data-aid="${a.id}" data-on="${a.active ? '0' : '1'}">${a.active ? 'Pause' : 'Resume'}</button>
+            <button class="btn sm err" data-act="delAlert" data-aid="${a.id}">Delete</button>
+          </div>
+        </div>
+      `;
+    }).join('')}
+  `;
+}
+
+/* ==================== 4. LOGS & LOGS ANALYSE TAB (DATE FILTERED!) ==================== */
+async function loadLogs() {
+  S.lloading = true;
+  if (S.tab === 'logs') renderMain();
+  try {
+    S.ldata = await api('POST', 'logs/query', {
+      range: S.lrange,
+      date: S.ldate,
+      filter: S.lflt,
+      q: S.lq,
+      page: S.lpage,
+      uid: S.luid || 0
+    });
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    S.lloading = false;
+    if (S.tab === 'logs') renderMain();
+  }
+}
+
+function viewLogs() {
+  const isAdm = !!(S.data && S.data.is_admin);
+  const ld = S.ldata;
+  const st = (ld && ld.stats) || {};
+  return `
+    ${S.luid ? `
+      <div class="card" style="padding:8px 10px">
+        <div class="chead">
+          <span class="ctitle">👤 User Logs: ${esc(S.luidName || S.luid)}</span>
+          <button class="btn sm" style="width:auto;padding:0 10px" data-act="clearLogUid">All Users</button>
+        </div>
+      </div>
+    ` : ''}
+    <div class="chips">
+      ${[['today','Today'],['yesterday','Yesterday'],['7d','7 Days'],['30d','30 Days'],['all','All-Time']].map(([k,lbl]) => `
+        <button class="chip ${!S.ldate && S.lrange === k ? 'on' : ''}" data-lrange="${k}">${lbl}</button>
+      `).join('')}
+    </div>
+    <div class="irow">
+      <input class="inp" type="date" id="logDateInp" value="${esc(S.ldate)}" style="max-width:142px;flex-shrink:0">
+      <input class="inp" id="logQInp" placeholder="Search logs (brand, error)..." value="${esc(S.lq)}">
+      <button class="btn pri" style="width:52px;flex-shrink:0" data-act="searchLogs">Go</button>
+    </div>
+    <div class="chips">
+      ${[['all','All'],['alerts','Alerts'],['errors','Errors'],['auto','Auto'],['manual','Manual']].map(([k,lbl]) => `
+        <button class="chip ${S.lflt === k ? 'on' : ''}" data-lflt="${k}">${lbl}</button>
+      `).join('')}
+    </div>
+
+    ${S.lloading && !ld ? '<div class="empty">Loading logs & analyse...</div>' : !ld ? '<div class="empty">Tap Go to load logs.</div>' : `
+      <div class="card">
+        <div class="chead">
+          <span class="ctitle">📊 Logs Analyse · ${esc(ld.label || 'Today')}</span>
+          <span class="mpill" style="color:${(st.err || 0) > 0 ? 'var(--warn)' : 'var(--ok)'}">${st.health_pct != null ? st.health_pct + '% OK' : 'OK'}</span>
+        </div>
+        <div class="sgrid c4">
+          <div class="sbox"><div class="slbl">OK</div><div class="sval" style="color:var(--ok)">${st.ok || 0}</div></div>
+          <div class="sbox"><div class="slbl">Errors</div><div class="sval" style="color:var(--err)">${st.err || 0}</div></div>
+          <div class="sbox"><div class="slbl">Credits</div><div class="sval">${(st.credits || 0).toLocaleString('en-IN')}</div></div>
+          <div class="sbox"><div class="slbl">Alerts</div><div class="sval">${st.alerts || 0}</div></div>
+        </div>
+        <div style="font-size:11px;color:var(--muted);line-height:1.45">
+          Auto: <b style="color:var(--text)">${st.auto || 0}</b> (${st.auto_cr || 0} cr) ·
+          Tracks: <b style="color:var(--text)">${st.tracks || 0}</b> ·
+          Search: <b style="color:var(--text)">${st.searches || 0}</b> ·
+          Refresh: <b style="color:var(--text)">${st.refreshes || 0}</b>
+        </div>
+        ${(st.stores || []).length ? `
+          <div style="font-size:11px;color:var(--muted)">
+            <b style="color:var(--text)">Stores:</b> ${st.stores.map(s => `${esc(s.name)} ${esc(s.pct)} (${s.checks} chk · ${s.cr} cr${s.errs ? ' · ⚠' + s.errs : ''})`).join(' · ')}
+          </div>
+        ` : ''}
+        ${(st.top_spenders || []).length ? `
+          <div style="font-size:11px;color:var(--muted)">
+            <b style="color:var(--text)">Top Spenders:</b> ${st.top_spenders.slice(0, 3).map((x, i) => `${i + 1}. ${esc(x.name)} (${x.cr} cr)`).join(' · ')}
+          </div>
+        ` : ''}
+        ${(st.recent_errors || []).length ? `
+          <div style="font-size:10.5px;color:var(--err);line-height:1.35">
+            <b>Recent Errors:</b> ${st.recent_errors.slice(0, 2).map(e => esc(e)).join(' | ')}
+          </div>
+        ` : ''}
+        ${isAdm ? `<div class="brow c2"><button class="btn sm" data-act="reloadLogs">↻ Refresh Logs</button><button class="btn sm err" data-act="clearAllLogs">🗑️ Clear Logs</button></div>` : ''}
+      </div>
+
+      <div class="card">
+        <div class="chead">
+          <span class="ctitle">Activity Feed (${ld.total} events)</span>
+          <span class="mpill">Page ${ld.page}/${ld.pages}</span>
+        </div>
+        ${!(ld.logs || []).length ? '<div class="empty" style="padding:16px">Is date/filter me koi log nahi mila.</div>' : (ld.logs || []).map((lg, idx) => {
+          const isErr = (lg.status || '').toUpperCase() !== 'OK';
+          return `
+            <div class="log-row ${isErr ? 'err' : ''}" data-log-idx="${idx}">
+              <div class="tli-top">
+                <span>${isErr ? '🔴' : '🟢'} ${esc(lg.type)} · ${esc(lg.user || 'System')}</span>
+                <span style="font-size:10px;color:var(--muted)">${esc(lg.time)}</span>
+              </div>
+              <div class="tli-sub"><b>${esc(lg.title || 'Event')}</b> · ${lg.cr || 0} cr</div>
+              ${lg.details ? `<div class="tli-sub">${esc(lg.details.slice(0, 95))}</div>` : ''}
+            </div>
+          `;
+        }).join('')}
+        ${ld.pages > 1 ? `
+          <div class="brow c2">
+            <button class="btn sm" data-act="logPage" data-p="${ld.page - 1}" ${ld.page <= 1 ? 'disabled' : ''}>← Prev</button>
+            <button class="btn sm" data-act="logPage" data-p="${ld.page + 1}" ${ld.page >= ld.pages ? 'disabled' : ''}>Next →</button>
+          </div>
+        ` : ''}
+      </div>
+    `}
+  `;
+}
+
+/* ==================== 5. ADMIN / SETTINGS TAB ==================== */
+function viewAdmin() {
+  const isAdm = !!(S.data && S.data.is_admin);
+  const wvOn = !!(S.data && S.data.webview);
+  const cards = (S.data && S.data.wallet) || [];
+  if (!isAdm) {
+    return `
+      <div class="card">
+        <div class="chead"><span class="ctitle">Preferences</span><span class="mpill">User</span></div>
+        <div class="chkrow"><span>📱 Mini-App Mode</span><button class="btn sm ${wvOn ? 'pri' : ''}" style="width:76px" data-act="toggleWebview" data-on="${wvOn ? '0' : '1'}">${wvOn ? 'ON' : 'OFF'}</button></div>
+        <div>
+          <span class="lbl">Bank Cards (Extra Offers)</span>
+          <div class="brow c4">
+            ${['hdfc','icici','sbi','axis'].map(c => `<button class="btn sm ${cards.includes(c) ? 'pri' : ''}" data-act="toggleWallet" data-card="${c}">${c.toUpperCase()}</button>`).join('')}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  const adm = S.data.admin || {};
+  let subHTML = '';
+  if (S.admSub === 'keys') {
+    const keys = adm.keys || [];
+    subHTML = `
+      <div class="brow c3">
+        <button class="btn sm pri" data-act="openAddKeys">+ Add Keys</button>
+        <button class="btn sm" data-act="checkKeys">↻ Check All</button>
+        <button class="btn sm err" data-act="pruneKeys">🧹 Expired</button>
+      </div>
+      <div class="card">
+        <div class="chead"><span class="ctitle">ScraperAPI Keys (${keys.length})</span><span class="mpill">No Clear All</span></div>
+        ${!keys.length ? '<div class="empty" style="padding:12px">No API keys added.</div>' : keys.map((k, i) => `
+          <div class="chkrow">
+            <div style="min-width:0">
+              <div style="font-size:11.5px;font-weight:700">#${i + 1} ${esc(k.mask)}</div>
+              <div style="font-size:10px;color:var(--muted)">${k.rem != null ? Number(k.rem).toLocaleString('en-IN') + ' cr' : 'Unchecked'}${k.exp ? ' · Exp: ' + esc(k.exp) : ''}</div>
+            </div>
+            <button class="btn sm err" style="width:58px;flex-shrink:0" data-act="rmKey" data-idx="${i}">Del</button>
+          </div>
+        `).join('')}
+      </div>
+    `;
+  } else if (S.admSub === 'users') {
+    const users = adm.users || [];
+    subHTML = !users.length ? '<div class="empty">No users found.</div>' : users.map(u => `
+      <div class="card">
+        <div class="chead">
+          <span class="ctitle">${esc(u.name || u.id)}</span>
+          <span class="mpill" style="color:${u.status==='allowed'?'var(--ok)':'var(--err)'}">${esc(u.status)}</span>
+        </div>
+        <div style="font-size:11px;color:var(--muted)">
+          ID: ${u.id} · Links: ${u.links} · Alerts: ${u.alerts} · Today: ${u.cr_today} cr · Limit: ${u.limit > 0 ? u.limit : '∞'}
+        </div>
+        <div class="brow c4">
+          <button class="btn sm" data-act="userLinks" data-uid="${u.id}" data-name="${esc(u.name || u.id)}">Links</button>
+          <button class="btn sm pri" data-act="userLogs" data-uid="${u.id}" data-name="${esc(u.name || u.id)}">Logs</button>
+          <button class="btn sm" data-act="userLimit" data-uid="${u.id}" data-cur="${u.limit}">Limit</button>
+          <button class="btn sm ${u.status==='allowed'?'err':'ok'}" data-act="userStatus" data-uid="${u.id}" data-st="${u.status==='allowed'?'blocked':'allowed'}">${u.status==='allowed'?'Block':'Allow'}</button>
+        </div>
+      </div>
+    `).join('');
+  } else if (S.admSub === 'proxies') {
+    const pxs = adm.proxies || [];
+    subHTML = `
+      <div class="brow c2">
+        <button class="btn sm pri" data-act="openAddProxies">+ Add Proxies</button>
+        <button class="btn sm err" data-act="clearProxies">Clear Proxies</button>
+      </div>
+      <div class="card">
+        <div class="chead"><span class="ctitle">Proxies (${pxs.length})</span></div>
+        ${!pxs.length ? '<div class="empty" style="padding:12px">No custom proxies configured.</div>' : pxs.map((px, i) => `<div class="tli-sub">#${i + 1} ${esc(px)}</div>`).join('')}
+      </div>
+    `;
+  } else {
+    const cfg = adm.config || {};
+    subHTML = `
+      <div class="card">
+        <div class="chead"><span class="ctitle">Bot Controls</span></div>
+        <div class="chkrow"><span>🤖 Auto-Monitor</span><button class="btn sm ${adm.monitor ? 'pri' : ''}" style="width:76px" data-act="toggleMon" data-on="${adm.monitor ? '0' : '1'}">${adm.monitor ? 'ON' : 'OFF'}</button></div>
+        <div class="chkrow"><span>📱 Mini-App Mode</span><button class="btn sm ${wvOn ? 'pri' : ''}" style="width:76px" data-act="toggleWebview" data-on="${wvOn ? '0' : '1'}">${wvOn ? 'ON' : 'OFF'}</button></div>
+        <div class="irow">
+          <input class="inp" id="intInp" type="number" min="1" max="1440" value="${adm.interval || 5}" placeholder="Interval (min)">
+          <button class="btn pri" style="width:110px;flex-shrink:0" data-act="saveInterval">Save Min</button>
+        </div>
+        <div>
+          <span class="lbl">Bank Wallet Cards</span>
+          <div class="brow c4">
+            ${['hdfc','icici','sbi','axis'].map(c => `<button class="btn sm ${cards.includes(c) ? 'pri' : ''}" data-act="toggleWallet" data-card="${c}">${c.toUpperCase()}</button>`).join('')}
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="chead"><span class="ctitle">Platform Fees & Affiliate</span></div>
+        <div class="brow c2">
+          <div><span class="lbl">Ajio Platform ₹</span><input class="inp" id="cfgAjioPf" type="number" value="${esc(cfg.ajio_platform_fee ?? 23)}"></div>
+          <div><span class="lbl">Myntra Platform ₹</span><input class="inp" id="cfgMynPf" type="number" value="${esc(cfg.myntra_platform_fee ?? 20)}"></div>
+        </div>
+        <div class="brow c2">
+          <div><span class="lbl">Flipkart Platform ₹</span><input class="inp" id="cfgFkPf" type="number" value="${esc(cfg.flipkart_platform_fee ?? 3)}"></div>
+          <div><span class="lbl">Amazon Tag</span><input class="inp" id="cfgAmzTag" value="${esc(cfg.amazon_tag || '')}"></div>
+        </div>
+        <button class="btn pri" data-act="saveCfg">Save Config</button>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="brow c4">
+      ${[['keys','Keys'],['users','Users'],['proxies','Proxies'],['cfg','Config']].map(([k,l]) => `<button class="btn sm ${S.admSub===k?'pri':''}" data-admsub="${k}">${l}</button>`).join('')}
+    </div>
+    ${subHTML}
+  `;
+}
+
+/* ==================== ACTION HANDLERS ==================== */
+document.getElementById('thBtn').onclick = () => { themeIdx = (themeIdx + 1) % THEMES.length; applyTheme(); if (S.detailPid) renderDetailSheet(); };
+document.getElementById('refAllBtn').onclick = () => { loadData(); if (S.tab === 'logs') loadLogs(); toast('Synced!'); };
+document.getElementById('modalClose').onclick = closeModal;
+document.getElementById('modalBack').onclick = (e) => { if (e.target.id === 'modalBack') closeModal(); };
+
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'dealSearch') { S.q = e.target.value; renderMain(); document.getElementById('dealSearch')?.focus(); }
+  if (e.target.id === 'logDateInp') { S.ldate = e.target.value; S.lpage = 1; loadLogs(); }
+});
+
+document.addEventListener('click', async (e) => {
+  const nav = e.target.closest('[data-nav]');
+  if (nav) {
+    S.tab = nav.dataset.nav;
+    closeDeal();
+    renderDock();
+    renderMain();
+    if (S.tab === 'logs' && !S.ldata) loadLogs();
+    return;
+  }
+  const plat = e.target.closest('[data-plat]');
+  if (plat) { S.plat = plat.dataset.plat; renderMain(); return; }
+
+  const openD = e.target.closest('[data-open-deal]');
+  if (openD) { openDeal(Number(openD.dataset.openDeal)); return; }
+
+  const hrange = e.target.closest('[data-hrange]');
+  if (hrange) { S.detailHistRange = hrange.dataset.hrange; renderDetailSheet(); return; }
+
+  const antab = e.target.closest('[data-antab]');
+  if (antab) { S.detailAnTab = antab.dataset.antab; renderDetailSheet(); return; }
+
+  const copyEl = e.target.closest('[data-copy]');
+  if (copyEl) { copyText(copyEl.dataset.copy, `Copied ${copyEl.dataset.copy}`); return; }
+
+  const lrange = e.target.closest('[data-lrange]');
+  if (lrange) { S.lrange = lrange.dataset.lrange; S.ldate = ''; S.lpage = 1; loadLogs(); return; }
+
+  const lflt = e.target.closest('[data-lflt]');
+  if (lflt) { S.lflt = lflt.dataset.lflt; S.lpage = 1; loadLogs(); return; }
+
+  const sbrand = e.target.closest('[data-sbrand]');
+  if (sbrand) { S.sbrand = sbrand.dataset.sbrand; runAjioSearch(0); return; }
+
+  const admsub = e.target.closest('[data-admsub]');
+  if (admsub) { S.admSub = admsub.dataset.admsub; renderMain(); return; }
+
+  const logRow = e.target.closest('[data-log-idx]');
+  if (logRow && S.ldata && S.ldata.logs) {
+    const lg = S.ldata.logs[Number(logRow.dataset.logIdx)];
+    if (lg) {
+      openModal('📜 Log Detail', `
+        <div class="bill">
+          <div class="bline"><span>Event</span><b>${esc(lg.type)}</b></div>
+          <div class="bline"><span>Status</span><b>${esc(lg.status)}</b></div>
+          <div class="bline"><span>Time (IST)</span><b>${esc(lg.time)}</b></div>
+          <div class="bline"><span>User</span><b>${esc(lg.user || 'System')}</b></div>
+          <div class="bline"><span>Credits</span><b>${lg.cr || 0} cr</b></div>
+        </div>
+        <div class="card" style="background:var(--surface2)">
+          <div class="ctitle">Product / Details</div>
+          <div style="font-size:12px;font-weight:700">${esc(lg.title || '-')}</div>
+          <div style="font-size:11.5px;color:var(--muted);word-break:break-word">${esc(lg.details || '-')}</div>
+          ${lg.url ? `<button class="btn sm" data-act="buyProd" data-url="${esc(lg.url)}">Open URL ›</button>` : ''}
+        </div>
+      `);
+    }
+    return;
+  }
+
+  const actEl = e.target.closest('[data-act]');
+  if (!actEl) return;
+  const act = actEl.dataset.act;
+
+  try {
+    if (act === 'closeDeal') { closeDeal(); return; }
+    if (act === 'buyProd') { openExt(actEl.dataset.url); return; }
+
+    if (act === 'openTrackModal') {
+      openModal('+ Track Product Link(s)', `
+        <span class="lbl">Paste 1 or multiple Ajio / Myntra / Flipkart / Amazon URLs</span>
+        <textarea class="ta" id="trackUrlsTa" placeholder="https://www.ajio.com/..."></textarea>
+        <button class="btn pri" data-act="submitTrack">Start Tracking</button>
+      `);
       return;
     }
-    if (b.id === 'btnSaveCfg') {
+    if (act === 'submitTrack') {
+      const txt = (document.getElementById('trackUrlsTa')?.value || '').trim();
+      if (!txt) return toast('Link paste karo');
+      actEl.disabled = true; actEl.textContent = 'Tracking...';
+      const ex = await api('POST', 'links', { text: txt });
+      const links = ex.links || [];
+      if (!links.length) { actEl.disabled = false; actEl.textContent = 'Start Tracking'; return toast('Koi valid store link nahi mila'); }
+      let ok = 0;
+      for (const u of links.slice(0, 8)) {
+        try { await api('POST', 'add', { url: u }); ok++; } catch(_){}
+      }
+      closeModal();
+      toast(`Tracked ${ok}/${links.length} product(s)!`);
+      await loadData(true);
+      return;
+    }
+
+    if (act === 'refreshProd') {
+      const pid = Number(actEl.dataset.pid);
+      actEl.disabled = true; actEl.textContent = '...';
+      toast('Live scrape chal raha hai...');
+      await api('POST', 'product/refresh', { pid });
+      await loadData(true);
+      await openDeal(pid);
+      toast('Live price updated!');
+      return;
+    }
+
+    if (act === 'removeProd') {
+      const pid = Number(actEl.dataset.pid);
+      await api('POST', 'product/remove', { pid });
+      closeDeal();
+      toast('Product untracked');
+      await loadData(true);
+      return;
+    }
+
+    if (act === 'openCoupons') {
+      const p = (S.data.products || []).find(x => x.id === Number(actEl.dataset.pid));
+      if (!p) return;
+      const list = p.coupons || [];
+      openModal(`🎟️ Coupons (${list.length})`, !list.length
+        ? '<div class="empty">Is product pe koi active coupon nahi mila.</div>'
+        : list.map(c => `
+          <div class="card" style="background:var(--surface2)">
+            <div class="chead">
+              <strong style="font-size:13px">${esc(c.code)}</strong>
+              <button class="btn sm pri" style="width:74px" data-copy="${esc(c.code)}">Copy</button>
+            </div>
+            <div style="font-size:11.5px;color:var(--ok)">Save ${inr(c.sav)}</div>
+            ${c.desc ? `<div style="font-size:11px;color:var(--muted)">${esc(c.desc)}</div>` : ''}
+          </div>
+        `).join(''));
+      return;
+    }
+
+    if (act === 'openColors') {
+      const p = (S.data.products || []).find(x => x.id === Number(actEl.dataset.pid));
+      if (!p) return;
+      openModal(`🎨 Colours (${(p.colors || []).length})`, (p.colors || []).map(c => `
+        <div class="chkrow">
+          <span>${esc(c.name)}</span>
+          <button class="btn sm pri" style="width:92px" data-act="switchColor" data-url="${esc(c.url)}">Track Colour</button>
+        </div>
+      `).join(''));
+      return;
+    }
+
+    if (act === 'switchColor') {
+      actEl.disabled = true; actEl.textContent = '...';
+      await api('POST', 'product/color', { url: actEl.dataset.url });
+      closeModal();
+      toast('Colour tracked!');
+      await loadData(true);
+      return;
+    }
+
+    if (act === 'openAlertModal') {
+      const pid = Number(actEl.dataset.pid);
+      const p = (S.data.products || []).find(x => x.id === pid) || {};
+      const al = (S.data.alerts || []).find(a => a.pid === pid);
+      openModal(al ? `🔔 Edit Alert #${al.id}` : '🔔 Set Price / Stock Alert', `
+        <div><span class="lbl">Target Price ₹ (0 = Any Drop)</span><input class="inp" id="alTarget" type="number" value="${al ? al.target : (p.price ? Math.max(0, p.price - 1) : 0)}"></div>
+        <div><span class="lbl">Watch Size(s) (e.g. M or M,L or empty = Any)</span><input class="inp" id="alSize" value="${esc(al ? al.size : '')}" placeholder="${esc((p.sizes || []).slice(0,4).join(', ') || 'Any')}"></div>
+        <div><span class="lbl">Check Interval (minutes)</span><input class="inp" id="alInt" type="number" min="1" max="1440" value="${al ? al.interval : 5}"></div>
+        <label class="chkrow"><span>🎟️ Alert on New Coupon</span><input type="checkbox" id="alCpnNew" ${!al || al.cpn_alert ? 'checked' : ''}></label>
+        <label class="chkrow"><span>🚫 Alert on Coupon Removed</span><input type="checkbox" id="alCpnRem" ${al && al.cpn_rem ? 'checked' : ''}></label>
+        <button class="btn pri" data-act="saveAlert" data-pid="${pid}" data-aid="${al ? al.id : 0}">Save Alert</button>
+        ${al ? `
+          <div class="brow c3">
+            <button class="btn sm" data-act="snoozeAlert" data-aid="${al.id}" data-hrs="2">Snooze 2h</button>
+            <button class="btn sm" data-act="snoozeAlert" data-aid="${al.id}" data-hrs="12">Snooze 12h</button>
+            <button class="btn sm err" data-act="delAlert" data-aid="${al.id}">Delete</button>
+          </div>
+        ` : ''}
+      `);
+      return;
+    }
+
+    if (act === 'saveAlert') {
+      const pid = Number(actEl.dataset.pid);
+      const aid = Number(actEl.dataset.aid);
+      const payload = {
+        pid,
+        aid,
+        target: Number(document.getElementById('alTarget')?.value || 0),
+        size: (document.getElementById('alSize')?.value || '').trim(),
+        interval: Number(document.getElementById('alInt')?.value || 5),
+        coupon_alert: !!document.getElementById('alCpnNew')?.checked,
+        coupon_remove_alert: !!document.getElementById('alCpnRem')?.checked
+      };
+      await api('POST', aid > 0 ? 'alert/update' : 'alert', payload);
+      closeModal();
+      toast(aid > 0 ? 'Alert updated!' : 'Alert created!');
+      await loadData(true);
+      return;
+    }
+
+    if (act === 'snoozeAlert') {
+      await api('POST', 'alert/snooze', { aid: Number(actEl.dataset.aid), hours: Number(actEl.dataset.hrs) });
+      closeModal();
+      toast(`Snoozed ${actEl.dataset.hrs}h`);
+      await loadData(true);
+      return;
+    }
+
+    if (act === 'toggleAlert') {
+      await api('POST', 'alert/update', { aid: Number(actEl.dataset.aid), active: actEl.dataset.on === '1' });
+      toast(actEl.dataset.on === '1' ? 'Alert resumed' : 'Alert paused');
+      await loadData(true);
+      return;
+    }
+
+    if (act === 'delAlert') {
+      await api('POST', 'alert/delete', { aid: Number(actEl.dataset.aid) });
+      closeModal();
+      toast('Alert deleted');
+      await loadData(true);
+      return;
+    }
+
+    if (act === 'bulkAlert') {
+      await api('POST', 'alert/bulk', { op: actEl.dataset.op });
+      toast(`Bulk ${actEl.dataset.op} done`);
+      await loadData(true);
+      return;
+    }
+
+    if (act === 'alertAnalyse') {
+      await openDeal(Number(actEl.dataset.pid), true);
+      return;
+    }
+
+    if (act === 'toggleAnScope') {
+      S.detailAnScope = S.detailAnScope === 'all' ? 'auto' : 'all';
+      if (S.detailPid) await openDeal(S.detailPid, true);
+      return;
+    }
+
+    if (act === 'resetAn') {
+      await api('POST', 'product/analytics/reset', { pid: Number(actEl.dataset.pid), aid: Number(actEl.dataset.aid) });
+      toast('Analytics reset!');
+      if (S.detailPid) await openDeal(S.detailPid, true);
+      return;
+    }
+
+    if (act === 'toggleSearchCpn') { S.scpn = !S.scpn; renderMain(); return; }
+    if (act === 'runAjioSearch') { S.sbrand = ''; await runAjioSearch(0); return; }
+    if (act === 'loadMoreAjio') { await runAjioSearch((S.sres && S.sres.next_page) || 1); return; }
+    if (act === 'trackUrl') {
+      actEl.disabled = true; actEl.textContent = '...';
+      await api('POST', 'add', { url: actEl.dataset.url });
+      actEl.textContent = '✓ Tracked';
+      toast('Added to Deals!');
+      loadData(true);
+      return;
+    }
+
+    if (act === 'searchLogs') { S.lq = (document.getElementById('logQInp')?.value || '').trim(); S.lpage = 1; loadLogs(); return; }
+    if (act === 'reloadLogs') { loadLogs(); return; }
+    if (act === 'clearLogUid') { S.luid = 0; S.luidName = ''; S.lpage = 1; loadLogs(); return; }
+    if (act === 'logPage') { S.lpage = Math.max(1, Number(actEl.dataset.p || 1)); loadLogs(); return; }
+    if (act === 'clearAllLogs') { await api('POST', 'admin/logs/clear', {}); toast('Logs cleared'); loadLogs(); return; }
+
+    if (act === 'toggleWebview') { await api('POST', 'mode', { on: actEl.dataset.on === '1' }); toast('Mini-App mode updated'); await loadData(true); return; }
+    if (act === 'toggleWallet') {
+      const c = actEl.dataset.card;
+      const cur = new Set((S.data && S.data.wallet) || []);
+      cur.has(c) ? cur.delete(c) : cur.add(c);
+      await api('POST', 'wallet', { cards: Array.from(cur) });
+      await loadData(true);
+      return;
+    }
+    if (act === 'toggleMon') { await api('POST', 'admin/toggle', { on: actEl.dataset.on === '1' }); toast('Monitor toggled'); await loadData(true); return; }
+    if (act === 'saveInterval') { await api('POST', 'admin/interval', { minutes: Number(document.getElementById('intInp')?.value || 5) }); toast('Interval saved'); await loadData(true); return; }
+    if (act === 'saveCfg') {
       await api('POST', 'admin/config', {
-        aff_amazon_tag: document.getElementById('cAmz').value,
-        aff_flipkart_id: document.getElementById('cFk').value,
-        aff_custom_tpl: document.getElementById('cTpl').value,
-        loot_channel_id: document.getElementById('cLootCh').value,
-        loot_min_discount: parseInt(document.getElementById('cLootMin').value || '60', 10) || 60,
-        fee_delivery: parseInt(document.getElementById('cDel').value || '99', 10) || 0,
-        fee_free_min: parseInt(document.getElementById('cFree').value || '799', 10) || 0,
-        fee_platform: parseInt(document.getElementById('cPfee').value || '23', 10) || 0,
+        ajio_platform_fee: Number(document.getElementById('cfgAjioPf')?.value || 23),
+        myntra_platform_fee: Number(document.getElementById('cfgMynPf')?.value || 20),
+        flipkart_platform_fee: Number(document.getElementById('cfgFkPf')?.value || 3),
+        amazon_tag: (document.getElementById('cfgAmzTag')?.value || '').trim()
       });
-      toast('💾 Settings saved!');
-      return loadData(true);
+      toast('Config saved!');
+      await loadData(true);
+      return;
     }
-    if (b.id === 'btnKeyAdd') {
-      const k = document.getElementById('txtKeys').value.trim();
-      if (!k) return toast('Key paste karo');
-      const r = await api('POST', 'admin/keys/add', {keys: k});
-      toast(`✅ Added ${r.added} key(s)`);
-      return loadData(true);
+
+    if (act === 'openAddKeys') {
+      openModal('+ Add ScraperAPI Keys', `<textarea class="ta" id="keysTa" placeholder="One key per line..."></textarea><button class="btn pri" data-act="submitKeys">Save Keys</button>`);
+      return;
     }
-    if (b.id === 'btnKeyChk') {
-      toast('🔄 Checking live balances...');
+    if (act === 'submitKeys') {
+      await api('POST', 'admin/keys/add', { keys: document.getElementById('keysTa')?.value || '' });
+      closeModal(); toast('Keys added!'); await loadData(true); return;
+    }
+    if (act === 'checkKeys') {
+      toast('Checking live key credits...');
       await api('POST', 'admin/keys/check', {});
-      toast('✅ Live balances updated!');
-      return loadData(true);
+      toast('Credits refreshed!'); await loadData(true); return;
     }
-    if (b.id === 'btnKeyPrune') {
-      toast('🧹 Checking & removing expired keys...');
+    if (act === 'pruneKeys') {
       const r = await api('POST', 'admin/keys/prune_expired', {});
-      toast(r.removed > 0 ? `🧹 Removed ${r.removed} expired (${r.kept} kept)` : `✅ All ${r.kept} keys active!`);
-      return loadData(true);
+      toast(`Removed ${r.removed || 0} expired key(s)`); await loadData(true); return;
     }
-    if (b.id === 'btnPxAdd') {
-      const p = document.getElementById('txtPx').value.trim();
-      if (!p) return toast('Proxy paste karo');
-      const r = await api('POST', 'admin/proxies/add', {proxies: p});
-      toast(`✅ Added ${r.added} (Total ${r.total})`);
-      return loadData(true);
+    if (act === 'rmKey') {
+      await api('POST', 'admin/keys/remove', { idx: Number(actEl.dataset.idx) });
+      toast('Key removed'); await loadData(true); return;
     }
-    if (b.id === 'btnPxClr') {
+
+    if (act === 'openAddProxies') {
+      openModal('+ Add Proxies', `<textarea class="ta" id="pxTa" placeholder="http://user:pass@ip:port (one per line)"></textarea><button class="btn pri" data-act="submitProxies">Save Proxies</button>`);
+      return;
+    }
+    if (act === 'submitProxies') {
+      await api('POST', 'admin/proxies/add', { proxies: document.getElementById('pxTa')?.value || '' });
+      closeModal(); toast('Proxies added!'); await loadData(true); return;
+    }
+    if (act === 'clearProxies') {
       await api('POST', 'admin/proxies/clear', {});
-      toast('🗑️ Proxies cleared');
-      return loadData(true);
+      toast('Proxies cleared'); await loadData(true); return;
     }
-    if (b.id === 'btnLogTxt') {
-      const r = await api('GET', 'logs');
-      const blob = new Blob([r.text || ''], {type: 'text/plain'});
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = 'dmrx_logs.txt';
-      a.click();
-      return toast('📥 Downloaded dmrx_logs.txt');
+
+    if (act === 'userStatus') {
+      await api('POST', 'admin/user', { uid: Number(actEl.dataset.uid), status: actEl.dataset.st });
+      toast('User updated'); await loadData(true); return;
     }
-    if (b.id === 'btnLogClr') {
-      if (!confirm('Clear all activity logs?')) return;
-      await api('POST', 'admin/logs/clear', {});
-      toast('🗑️ Logs cleared');
-      return loadData(true);
+    if (act === 'userLimit') {
+      openModal('Set Daily Credit Limit', `
+        <span class="lbl">0 = Unlimited</span>
+        <input class="inp" id="uLimInp" type="number" min="0" value="${Number(actEl.dataset.cur || 0)}">
+        <button class="btn pri" data-act="saveUserLim" data-uid="${actEl.dataset.uid}">Save Limit</button>
+      `);
+      return;
+    }
+    if (act === 'saveUserLim') {
+      await api('POST', 'admin/user/limit', { uid: Number(actEl.dataset.uid), limit: Number(document.getElementById('uLimInp')?.value || 0) });
+      closeModal(); toast('Limit saved'); await loadData(true); return;
+    }
+    if (act === 'userLinks') {
+      const r = await api('POST', 'admin/user/links', { uid: Number(actEl.dataset.uid) });
+      const ls = r.links || [];
+      openModal(`🔗 ${actEl.dataset.name}'s Links (${ls.length})`, !ls.length ? '<div class="empty">No tracked links.</div>' : ls.map(x => `
+        <div class="card" style="background:var(--surface2)">
+          <div style="font-size:12px;font-weight:700">${esc(x.title)}</div>
+          <div class="tli-sub">${esc(x.store.toUpperCase())} · ${inr(x.price)} (Net ${inr(x.pay)})</div>
+        </div>
+      `).join(''));
+      return;
+    }
+    if (act === 'userLogs') {
+      S.luid = Number(actEl.dataset.uid);
+      S.luidName = actEl.dataset.name;
+      S.tab = 'logs';
+      S.lpage = 1;
+      renderDock();
+      loadLogs();
+      return;
     }
   } catch (err) {
-    toast('❌ ' + err.message);
+    toast(err.message || 'Action failed');
   }
 });
 
-document.getElementById('qDeals').oninput = () => renderDeals();
-loadData(true);
+async function runAjioSearch(startPage) {
+  const qEl = document.getElementById('sqInp');
+  if (qEl) S.sq = qEl.value.trim();
+  const minEl = document.getElementById('sminInp');
+  if (minEl) S.smin = minEl.value.trim();
+  const maxEl = document.getElementById('smaxInp');
+  if (maxEl) S.smax = maxEl.value.trim();
+  const szEl = document.getElementById('sszInp');
+  if (szEl) S.ssz = szEl.value.trim();
+  const sortEl = document.getElementById('ssortSel');
+  if (sortEl) S.ssort = sortEl.value;
+  if (S.sq.length < 2) { toast('Kam se kam 2 letters daalo'); return; }
+  S.sloading = true;
+  renderMain();
+  try {
+    const r = await api('POST', 'admin/ajio_search', {
+      query: S.sq,
+      min_price: Number(S.smin || 0),
+      max_price: Number(S.smax || 0),
+      size: S.ssz,
+      sort: S.ssort,
+      coupon_only: S.scpn,
+      brand: S.sbrand,
+      start_page: startPage
+    });
+    if (startPage > 0 && S.sres) {
+      const seen = new Set((S.sres.items || []).map(x => x.sku || x.url));
+      const merged = [...(S.sres.items || [])];
+      for (const it of (r.items || [])) {
+        const k = it.sku || it.url;
+        if (!seen.has(k)) { seen.add(k); merged.push(it); }
+      }
+      S.sres = { ...r, items: merged };
+    } else {
+      S.sres = r;
+    }
+  } catch (e) {
+    toast(e.message || 'Search failed');
+  } finally {
+    S.sloading = false;
+    renderMain();
+  }
+}
+
+loadData();
 </script>
-</body></html>
+</body>
+</html>
 """
