@@ -10,6 +10,7 @@ from sqlalchemy import (
     DateTime,
     Text,
     ForeignKey,
+    Index,
     UniqueConstraint,
     inspect as sa_inspect,
     text as sa_text,
@@ -95,6 +96,7 @@ class UserWatch(Base):
 
 class PriceSnapshot(Base):
     __tablename__ = "price_snapshots"
+    __table_args__ = (Index("ix_snap_prod_rec", "product_id", "recorded_at"),)
 
     id = Column(Integer, primary_key=True, index=True)
     product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), index=True, nullable=False)
@@ -111,6 +113,7 @@ class PriceSnapshot(Base):
 
 class Alert(Base):
     __tablename__ = "alerts"
+    __table_args__ = (Index("ix_alert_active_prod", "is_active", "product_id"),)
 
     id = Column(Integer, primary_key=True, index=True)
     chat_id = Column(BigInteger, index=True, nullable=False)
@@ -168,6 +171,7 @@ class ActivityLog(Base):
     site_url = Column(Text, default="")
     product_title = Column(String(250), default="")
     details = Column(Text, default="")
+    chat_id = Column(BigInteger, index=True, nullable=True)
     credits_used = Column(Integer, default=0)
     created_at = Column(DateTime(timezone=True), default=utcnow, index=True)
 
@@ -223,6 +227,17 @@ def _auto_migrate_columns():
                 for col_name, col_ddl in product_migrations:
                     if col_name not in pcols:
                         conn.execute(sa_text(f"ALTER TABLE products ADD COLUMN {col_name} {col_ddl}"))
+
+        if "activity_logs" in tables:
+            acols = {c["name"] for c in insp.get_columns("activity_logs")}
+            if "chat_id" not in acols:
+                chat_ddl = "BIGINT NULL" if is_pg else "INTEGER NULL"
+                with engine.begin() as conn:
+                    conn.execute(sa_text(f"ALTER TABLE activity_logs ADD COLUMN chat_id {chat_ddl}"))
+                    try:
+                        conn.execute(sa_text("CREATE INDEX IF NOT EXISTS ix_activity_logs_chat_id ON activity_logs (chat_id)"))
+                    except Exception:
+                        pass
     except Exception:
         pass
 
@@ -258,6 +273,9 @@ def set_setting(db, key: str, value: str) -> None:
     db.commit()
 
 
+_LOG_PRUNE_COUNTER = 0
+
+
 def add_activity_log(
     db,
     event_type: str,
@@ -267,8 +285,10 @@ def add_activity_log(
     details: str = "",
     credits_used: int = 0,
     max_rows: int = 2000,
+    chat_id: int = None,
 ) -> None:
-    """Persists a bot activity log entry (auto-pruned to latest max_rows)."""
+    """Persists a bot activity log entry (auto-pruned periodically to latest max_rows)."""
+    global _LOG_PRUNE_COUNTER
     own_session = db is None
     sess = SessionLocal() if own_session else db
     try:
@@ -279,23 +299,25 @@ def add_activity_log(
                 site_url=(site_url or "")[:400],
                 product_title=(product_title or "")[:240],
                 details=(details or "")[:400],
+                chat_id=(int(chat_id) if chat_id else None),
                 credits_used=max(0, int(credits_used or 0)),
                 created_at=utcnow(),
             )
         )
         sess.commit()
-        # Lightweight prune to keep DB fast
-        total = sess.query(ActivityLog).count()
-        if total > max_rows:
-            cutoff_row = (
-                sess.query(ActivityLog.id)
-                .order_by(ActivityLog.id.desc())
-                .offset(max_rows)
-                .first()
-            )
-            if cutoff_row:
-                sess.query(ActivityLog).filter(ActivityLog.id <= cutoff_row[0]).delete()
-                sess.commit()
+        _LOG_PRUNE_COUNTER += 1
+        if _LOG_PRUNE_COUNTER % 25 == 0:
+            total = sess.query(ActivityLog).count()
+            if total > max_rows:
+                cutoff_row = (
+                    sess.query(ActivityLog.id)
+                    .order_by(ActivityLog.id.desc())
+                    .offset(max_rows)
+                    .first()
+                )
+                if cutoff_row:
+                    sess.query(ActivityLog).filter(ActivityLog.id <= cutoff_row[0]).delete()
+                    sess.commit()
     except Exception:
         try:
             sess.rollback()

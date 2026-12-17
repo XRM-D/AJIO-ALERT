@@ -67,7 +67,6 @@ from scraper import (
     check_all_scraperapi_credits,
     clear_cookies,
     extract_ajio_sku,
-    extract_all_ajio_urls,
     fetch_ajio_product,
     is_product_out_of_stock,
     load_cookie_pool,
@@ -587,7 +586,7 @@ def _get_scraperapi_keys(db) -> List[str]:
                 return [str(k).strip() for k in arr if str(k).strip()]
         except Exception:
             pass
-    legacy = get_setting_str(db, "scraperapi_key", os.getenv("SCRAPERAPI_KEY", "")).strip()
+    legacy = get_setting_str(db, "scraperapi_key", (os.getenv("SCRAPERAPI_KEY") or os.getenv("SCRAPER_API_KEY") or "")).strip()
     if legacy:
         parts = [p.strip() for p in re.split(r"[\s,;]+", legacy) if p.strip()]
         if parts:
@@ -844,7 +843,10 @@ class _HealthHandler(BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(payload)
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_HEAD(self):
         self.send_response(200)
@@ -878,7 +880,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
         qs = parse_qs(parsed.query, keep_blank_values=False)
 
-        if path == "/":
+        if path in ("/", "/health"):
             self._send_bytes(200, b'{"status":"ok","service":"ajiopulse-telegram-bot"}', "application/json")
             return
         if path == "/favicon.ico":
@@ -953,7 +955,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
                     self._send_bytes(403, b"Invalid or expired link.", "text/plain; charset=utf-8", sec_headers)
                     return
                 user = db.query(BotUser).filter(BotUser.chat_id == cid).first()
-                if user and user.status == "blocked":
+                if not _is_admin(cid) and (not user or user.status != "allowed"):
                     self._send_bytes(403, b"Access denied.", "text/plain; charset=utf-8", sec_headers)
                     return
                 html_out = render_dashboard_page(
@@ -1114,6 +1116,7 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
             product_title=extract_ajio_sku(url),
             details=f"{trigger} failed: {str(exc)[:180]}",
             credits_used=0,
+            chat_id=chat_id,
         )
         raise
     # --- ANTI-GLITCH DOUBLE-VERIFY GUARD (Prevents ScraperAPI stale/cached/wrong-price false alerts & chart corruption!) ---
@@ -1256,16 +1259,20 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
         PriceSnapshot.product_id == prod.id, PriceSnapshot.recorded_at < cutoff
     ).delete()
 
-    def _snap_in_stock(snap) -> bool:
+    def _snap_in_stock_raw(sz_raw) -> bool:
         try:
-            arr = json.loads(getattr(snap, "in_stock_sizes", "[]") or "[]")
+            arr = json.loads(sz_raw or "[]")
             return isinstance(arr, list) and len(arr) > 0
         except Exception:
             return False
 
-    snaps = db.query(PriceSnapshot).filter(PriceSnapshot.product_id == prod.id).all()
-    in_stock_prices = [s.selling_price for s in snaps if s.selling_price > 0 and _snap_in_stock(s)]
-    all_prices = [s.selling_price for s in snaps if s.selling_price > 0]
+    snap_rows = (
+        db.query(PriceSnapshot.selling_price, PriceSnapshot.in_stock_sizes)
+        .filter(PriceSnapshot.product_id == prod.id)
+        .all()
+    )
+    in_stock_prices = [int(sp) for sp, sz_raw in snap_rows if int(sp or 0) > 0 and _snap_in_stock_raw(sz_raw)]
+    all_prices = [int(sp) for sp, _ in snap_rows if int(sp or 0) > 0]
     prices = in_stock_prices or all_prices or [price]
     avg_p = int(round(sum(prices) / len(prices)))
     low_p = min(prices)
@@ -1300,6 +1307,11 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
     prod.best_coupon_savings = bill["best_coupon_savings"]
     prod.pre_sale_hike = bool(in_stock) and price > int(avg_p * 1.12) and len(prices) >= 3
     prod.last_checked_at = now
+    if getattr(prod, "consecutive_errors", 0) or getattr(prod, "circuit_paused", False) or getattr(prod, "circuit_open_until", None) is not None:
+        prod.consecutive_errors = 0
+        prod.last_error = ""
+        prod.circuit_open_until = None
+        prod.circuit_paused = False
     try:
         prewarm_history_async(final_url)
     except Exception:
@@ -1351,6 +1363,7 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
             product_title=f"{prod.brand} — {prod.title}"[:120],
             details=det,
             credits_used=cr_used,
+            chat_id=chat_id,
         )
     _LAST_SCRAPE_SEC[prod.id] = max(0.1, round(time.monotonic() - _t0_scrape, 1))
     # Sync discovered real colour name back into sibling colour products' colors_json
@@ -1376,7 +1389,10 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
                 if _dirty:
                     db.commit()
     except Exception:
-        pass
+        try:
+            db.rollback()
+        except Exception:
+            pass
     return prod
 
 
@@ -1384,8 +1400,43 @@ _BANNER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dmrx_ba
 _BANNER_FILE_ID: str = ""
 
 
+def _ui_progress_bar(pct: float, width: int = 8) -> str:
+    p = max(0.0, min(100.0, float(pct or 0.0)))
+    filled = int(round((p / 100.0) * width))
+    return ("▰" * filled) + ("▱" * (width - filled))
+
+
+def _compute_deal_score(cur_p: int, mrp_p: int, avg_p: int, atl_p: int, pre_sale_hike: bool = False, is_oos: bool = False) -> Tuple[int, str]:
+    """Returns (score_0_to_100, human_verdict_label)."""
+    if is_oos or cur_p <= 0:
+        return 0, "⛔ Sold Out"
+    if pre_sale_hike:
+        pct_hi = int(round(((cur_p - avg_p) * 100.0) / avg_p)) if avg_p > 0 else 15
+        return 25, f"⚠️ Pre-Sale Hike (+{max(1, pct_hi)}% vs Avg)"
+    if atl_p > 0 and cur_p <= atl_p:
+        return 96, "🏆 All-Time Low · Best Time to Buy"
+    score = 55
+    if avg_p > 0:
+        diff_pct = ((avg_p - cur_p) * 100.0) / float(avg_p)
+        score += int(round(max(-25.0, min(35.0, diff_pct * 1.4))))
+    if mrp_p > cur_p:
+        disc = ((mrp_p - cur_p) * 100.0) / float(mrp_p)
+        if disc >= 60:
+            score += 12
+        elif disc >= 40:
+            score += 7
+    score = max(10, min(99, score))
+    if score >= 82:
+        return score, "🔥 Great Deal · Below Avg"
+    if score >= 62:
+        return score, "✅ Good Price"
+    if avg_p > 0 and cur_p > int(avg_p * 1.05):
+        return score, "⏳ Above Average · Wait"
+    return score, "⚖️ Fair Price"
+
+
 def main_menu_caption(chat_id: int) -> Tuple[str, InlineKeyboardMarkup]:
-    """Clean, zero-emoji-spam executive caption for the DMRX ALERT dark-luxury banner."""
+    """Clean, high-contrast executive dashboard for the DMRX ALERT Home screen."""
     admin_flag = _is_admin(chat_id)
     db = SessionLocal()
     try:
@@ -1393,24 +1444,30 @@ def main_menu_caption(chat_id: int) -> Tuple[str, InlineKeyboardMarkup]:
         alert_count = db.query(Alert).filter(Alert.chat_id == chat_id, Alert.is_active == True).count()
         pending_count = db.query(BotUser).filter(BotUser.status == "pending").count() if admin_flag else 0
         _, used_today, daily_lim = check_user_credit_limit(db, chat_id, admin_flag, _ist_today_str())
+        wv_on = webapp_app.is_webview_on(db, chat_id)
+        qh_now = _is_in_ist_quiet_hours(db)
+        interval_m = _get_interval_minutes(db)
     finally:
         db.close()
 
-    extra_line = ""
+    status_bits = ["🟢 Live" if not qh_now else "🌙 Quiet Hours", f"⏱️ {interval_m}m"]
     if admin_flag and pending_count > 0:
-        extra_line = f"\n<b>⏳ Pending Requests · {pending_count}</b>"
+        status_bits.append(f"⏳ {pending_count} Pending")
     elif not admin_flag and daily_lim > 0:
-        extra_line = f"\n<b>⚡ Credits Today · {used_today} / {daily_lim}</b>"
+        status_bits.append(f"⚡ {used_today}/{daily_lim} Credits")
 
+    card_lines = [
+        f"📦 Watchlist: <b>{watch_count}</b>   ·   🔔 Active Alerts: <b>{alert_count}</b>",
+        f"⚙️ Status: <b>{' · '.join(status_bits)}</b>",
+        "🛍️ Stores: <b>Ajio · Myntra · Flipkart · Amazon</b>",
+    ]
     caption = (
-        "<b>🚀 DMRX ALERT · PRO</b>\n\n"
-        "<b>🛡️ 24/7 Price Drop, Restock &amp; Coupon Tracker</b>\n"
-        "<b>🌐 Ajio · Myntra · Flipkart · Amazon</b>\n\n"
-        f"<b>📦 Watchlist: {watch_count}   ·   🔔 Alerts: {alert_count}</b>"
-        f"{extra_line}\n\n"
-        "<b>🔗 Send any product link to inspect live pricing.</b>"
+        "<b>⚡ DMRX ALERT · PRO</b>\n"
+        "<i>Smart Indian Price, Stock &amp; Coupon Tracker</i>\n\n"
+        f"<blockquote>{chr(10).join(card_lines)}</blockquote>\n\n"
+        "<b>🔗 Paste any store link below (up to 25 at once) to track live.</b>"
     )
-    return caption, main_menu_keyboard(chat_id, pending_count=pending_count)
+    return caption, main_menu_keyboard(chat_id, pending_count=pending_count, webview_on=wv_on)
 
 
 async def _send_home_screen(bot, chat_id: int, clean_prev: bool = True) -> None:
@@ -1459,27 +1516,56 @@ def main_menu_text(chat_id: int) -> str:
     return caption
 
 
-def main_menu_keyboard(chat_id: int = 0, pending_count: int = 0) -> InlineKeyboardMarkup:
+def main_menu_keyboard(chat_id: int = 0, pending_count: int = 0, webview_on: bool = False) -> InlineKeyboardMarkup:
+    app_u = _build_app_url()
+    dash_u = _build_dashboard_url(chat_id) if chat_id else None
     if chat_id and _is_admin(chat_id):
         adm_lbl = f"👑 Admin ({pending_count})" if pending_count > 0 else "👑 Admin"
-        rows = [
+        rows = []
+        if app_u and webview_on:
+            rows.append([styled_btn("📱 Open DMRX Mini-App", web_app_url=app_u, style="success")])
+        rows.extend([
             [styled_btn("➕ Track Product", callback_data="menu:add", style="success"),
-             styled_btn("🛍️ Ajio", callback_data="exp:store:ajio", style="success")],
+             styled_btn("🛍️ Ajio Live Search", callback_data="exp:store:ajio", style="primary")],
             [styled_btn("📦 Watchlist", callback_data="menu:list", style="primary"),
              styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
             [styled_btn(adm_lbl, callback_data="adm:dash", style="success" if pending_count > 0 else "primary"),
-             styled_btn("📜 Logs", callback_data="menu:logs", style="primary")],
+             styled_btn("📜 Logs & Analytics", callback_data="menu:logs", style="primary")],
             [styled_btn("⚙️ Settings", callback_data="menu:settings", style="primary"),
              styled_btn("⚡ Refresh All", callback_data="menu:checknow", style="primary")],
-            [styled_btn("❓ Help", callback_data="menu:help", style="primary")],
-        ]
+            [styled_btn("📡 Live Status", callback_data="menu:status", style="primary"),
+             styled_btn("❓ Help", callback_data="menu:help", style="primary")],
+        ])
+        if app_u:
+            rows.append([
+                styled_btn(
+                    "📱 Mini-App: ON" if webview_on else "📱 Mini-App: OFF",
+                    callback_data=f"wv:{0 if webview_on else 1}",
+                    style="success" if webview_on else "primary",
+                )
+            ])
     else:
-        rows = [
+        rows = []
+        if app_u and webview_on:
+            rows.append([styled_btn("📱 Open DMRX Mini-App", web_app_url=app_u, style="success")])
+        elif dash_u:
+            rows.append([styled_btn("🔥 Deals Dashboard", web_app_url=dash_u, style="success")])
+        rows.extend([
             [styled_btn("➕ Track Product", callback_data="menu:add", style="success")],
             [styled_btn("📦 Watchlist", callback_data="menu:list", style="primary"),
              styled_btn("🔔 Alerts", callback_data="menu:alerts", style="primary")],
-            [styled_btn("❓ Help", callback_data="menu:help", style="primary")],
-        ]
+        ])
+        if app_u:
+            rows.append([
+                styled_btn(
+                    "📱 Mini-App: ON" if webview_on else "📱 Mini-App: OFF",
+                    callback_data=f"wv:{0 if webview_on else 1}",
+                    style="success" if webview_on else "primary",
+                ),
+                styled_btn("❓ Help", callback_data="menu:help", style="primary"),
+            ])
+        else:
+            rows.append([styled_btn("❓ Help", callback_data="menu:help", style="primary")])
 
     return InlineKeyboardMarkup(rows)
 
@@ -2070,6 +2156,7 @@ async def _run_exp_ajio_search(bot, chat_id: int, query: str, min_p: int, max_p:
                 product_title=f"Ajio Search: {query}"[:120],
                 details=f"Found {len(cache_obj['items'])}/{cache_obj['total_scanned']} ({_fmt_exp_range(min_p, max_p)}) via {res.get('source', 'ajio')}",
                 credits_used=cache_obj["credits_used"],
+                chat_id=chat_id,
             )
         finally:
             ldb.close()
@@ -2448,7 +2535,8 @@ def _render_admin_user_detail_bundle(db, target_chat_id: int) -> Tuple[str, str,
     )
     rows = [
         [styled_btn("🔗 View Links", callback_data=f"adm:links:{target_chat_id}", style="primary"),
-         styled_btn("🎯 Set Daily Limit", callback_data=f"adm:limit:{target_chat_id}", style="primary")],
+         styled_btn("📜 User Logs", callback_data=f"adm:ulogs:{target_chat_id}:all:0", style="success")],
+        [styled_btn("🎯 Set Daily Limit", callback_data=f"adm:limit:{target_chat_id}", style="primary")],
     ]
     if not _is_admin(target_chat_id):
         if u.status == "allowed":
@@ -2492,6 +2580,136 @@ def _render_admin_user_links_bundle(db, target_chat_id: int) -> Tuple[str, str, 
     fb = f"<b>🔗 USER LINKS ({len(watches)})</b>\n<blockquote>" + "\n".join(fb_lines) + "</blockquote>"
     kb = InlineKeyboardMarkup([[styled_btn("⬅️ Back", callback_data=f"adm:user:{target_chat_id}", style="primary")]])
     return rich, fb, kb
+
+
+def _render_admin_user_logs_bundle(
+    db,
+    target_chat_id: int,
+    filter_mode: str = "all",
+    page: int = 0,
+) -> Tuple[str, str, InlineKeyboardMarkup]:
+    """Per-user activity logs viewer for Admin using the clean bold Unicode box layout."""
+    per_page = 8
+    page = max(0, int(page or 0))
+    fm = (filter_mode or "all").strip().lower()
+    if fm not in ("all", "check", "alert", "error"):
+        fm = "all"
+
+    u = db.query(BotUser).filter(BotUser.chat_id == target_chat_id).first()
+    disp_nm = html.escape((u.full_name if u and u.full_name else f"User {target_chat_id}"))
+    disp_un = f" (@{html.escape(u.username)})" if (u and u.username) else ""
+    today = _ist_today_str()
+    cr_today = int(u.credits_used_today or 0) if (u and u.credits_reset_date == today) else 0
+    cr_total = int(u.credits_used_total or 0) if u else 0
+    lim = int(u.daily_credit_limit or 0) if u else 0
+    lim_str = "Unlimited" if (lim == 0 or _is_admin(target_chat_id)) else f"{lim}/day"
+
+    watch_rows = db.query(UserWatch).filter(UserWatch.chat_id == target_chat_id).all()
+    alert_rows = db.query(Alert).filter(Alert.chat_id == target_chat_id).all()
+    user_urls = set()
+    for w in watch_rows:
+        if w.product and w.product.url:
+            user_urls.add(w.product.url.strip())
+    for a in alert_rows:
+        if a.product and a.product.url:
+            user_urls.add(a.product.url.strip())
+
+    active_alerts_cnt = sum(1 for a in alert_rows if a.is_active)
+
+    all_db_logs = db.query(ActivityLog).order_by(ActivityLog.id.desc()).limit(1500).all()
+    user_logs = []
+    for r in all_db_logs:
+        r_cid = getattr(r, "chat_id", None)
+        if r_cid == target_chat_id:
+            user_logs.append(r)
+        elif r_cid is None and r.site_url and r.site_url.strip() in user_urls:
+            user_logs.append(r)
+
+    ok_cnt = sum(1 for r in user_logs if r.status in ("OK", "OOS", "INFO"))
+    alert_cnt = sum(1 for r in user_logs if r.event_type in ("ALERT_HIT", "ALERT_SAVE") or r.status == "ALERT")
+    err_cnt = sum(1 for r in user_logs if r.status in ("ERR", "ERROR", "FAIL") or r.event_type == "ERROR")
+    tot_logs = len(user_logs)
+
+    if fm == "check":
+        filtered = [r for r in user_logs if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "COLOR_SWITCH", "EXP_SEARCH", "EXP_TRACK")]
+        mode_tag = "CHECKS"
+    elif fm == "alert":
+        filtered = [r for r in user_logs if r.event_type in ("ALERT_HIT", "ALERT_SAVE", "ALERT_BULK") or r.status == "ALERT"]
+        mode_tag = "ALERTS"
+    elif fm == "error":
+        filtered = [r for r in user_logs if r.status in ("ERR", "ERROR", "FAIL") or r.event_type == "ERROR"]
+        mode_tag = "ERRORS"
+    else:
+        filtered = user_logs
+        mode_tag = ""
+
+    total_pages = max(1, (len(filtered) + per_page - 1) // per_page)
+    if page >= total_pages:
+        page = total_pages - 1
+    chunk = filtered[page * per_page : (page + 1) * per_page]
+
+    entry_cards = [_format_box_log_entry(r, show_user=False) for r in chunk]
+
+    credits_box = (
+        f"┏━ 💳 {_sans_bold('CREDITS')}\n"
+        f"┃ Today  ▸ -{cr_today:,} cr\n"
+        f"┃ Total  ▸ -{cr_total:,} cr\n"
+        f"┃ Limit  ▸ {lim_str}\n"
+        f"┗━━━━━━━━━━━━━━"
+    )
+    stats_box = (
+        f"┏━ 📊 {_sans_bold('STATS')} ▸ {tot_logs:,}\n"
+        f"┃ 🟢 {ok_cnt} · 🔔 {alert_cnt} · 🔴 {err_cnt}\n"
+        f"┃ 📦 Links ▸ {len(watch_rows)} · 🔔 Alerts ▸ {active_alerts_cnt}\n"
+        f"┗━━━━━━━━━━━━━━"
+    )
+    _ref_hm = datetime.now(IST).strftime("%I:%M %p").lstrip("0")
+    _title_txt = _sans_bold(f"USER LOGS · {mode_tag}" if mode_tag else "USER LOGS")
+    header_part = (
+        f"{_title_txt} ✦ {page + 1}/{total_pages}\n"
+        f"👤 {disp_nm}{disp_un}\n"
+        f"🕑 Updated {_ref_hm}\n\n"
+        f"{credits_box}\n\n"
+        f"{stats_box}\n\n\n"
+    )
+    footer_part = (
+        f"\n\n━━━━━━━━━━━━━━\n"
+        f"📄 Page {page + 1}/{total_pages}" + (" · ⏭️ Next" if page + 1 < total_pages else " · ✅ End")
+    )
+
+    if entry_cards:
+        shown = list(entry_cards)
+        body = "\n\n".join(shown)
+        while len(f"<b>{header_part}{body}{footer_part}</b>") > 3950 and len(shown) > 1:
+            shown.pop()
+            body = "\n\n".join(shown)
+    else:
+        body = f"┏━ 📭 {_sans_bold('NO USER LOGS YET')}\n┃ No activity recorded for this user\n┗━━━━━━━━━━━━━━"
+
+    fb = f"<b>{header_part}{body}{footer_part}</b>"
+
+    row_filters = [
+        styled_btn(("✓ All" if fm == "all" else "All"), callback_data=f"adm:ulogs:{target_chat_id}:all:0", style=("success" if fm == "all" else "primary")),
+        styled_btn(("✓ Checks" if fm == "check" else "Checks"), callback_data=f"adm:ulogs:{target_chat_id}:check:0", style=("success" if fm == "check" else "primary")),
+        styled_btn(("✓ Alerts" if fm == "alert" else "Alerts"), callback_data=f"adm:ulogs:{target_chat_id}:alert:0", style=("success" if fm == "alert" else "primary")),
+        styled_btn(("✓ Errors" if fm == "error" else "Errors"), callback_data=f"adm:ulogs:{target_chat_id}:error:0", style=("success" if fm == "error" else "primary")),
+    ]
+    nav_row = []
+    if page > 0:
+        nav_row.append(styled_btn("◀ Prev", callback_data=f"adm:ulogs:{target_chat_id}:{fm}:{page - 1}", style="primary"))
+    nav_row.append(styled_btn(f"{page + 1} / {total_pages}", callback_data=f"adm:ulogs:{target_chat_id}:{fm}:{page}", style="primary"))
+    if page + 1 < total_pages:
+        nav_row.append(styled_btn("Next ▶", callback_data=f"adm:ulogs:{target_chat_id}:{fm}:{page + 1}", style="primary"))
+
+    kb = InlineKeyboardMarkup([
+        row_filters,
+        nav_row,
+        [styled_btn("🔄 Refresh", callback_data=f"adm:ulogs:{target_chat_id}:{fm}:{page}", style="success"),
+         styled_btn("⬅️ Back to User", callback_data=f"adm:user:{target_chat_id}", style="primary")],
+        [styled_btn("👥 All Users", callback_data="adm:users", style="primary"),
+         styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
+    ])
+    return "", fb, kb
 
 
 def settings_menu_rich_bundle() -> Tuple[str, str, InlineKeyboardMarkup]:
@@ -2995,8 +3213,185 @@ def _fmt_ist_time(dt: Optional[datetime]) -> str:
     return ist_dt.strftime("%d %b %I:%M %p IST")
 
 
+
+_SANS_BOLD_TRANS = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+    "𝗔𝗕𝗖𝗗𝗘𝗙𝗚𝗛𝗜𝗝𝗞𝗟𝗠𝗡𝗢𝗣𝗤𝗥𝗦𝗧𝗨𝗩𝗪𝗫𝗬𝗭𝗮𝗯𝗰𝗱𝗲𝗳𝗴𝗵𝗶𝗷𝗸𝗹𝗺𝗻𝗼𝗽𝗾𝗿𝘀𝘁𝘂𝘃𝘄𝘅𝘆𝘇𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵",
+)
+
+
+def _sans_bold(txt: str) -> str:
+    return (txt or "").translate(_SANS_BOLD_TRANS)
+
+
+def _fmt_ist_short_hm(dt: Optional[datetime]) -> str:
+    if not dt:
+        return "—"
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(IST).strftime("%I:%M %p").lstrip("0")
+
+
+def _short_log_product(title: str, max_len: int = 28) -> str:
+    t = (title or "").strip()
+    if not t:
+        return ""
+    if "—" in t:
+        brand, rest = [x.strip() for x in t.split("—", 1)]
+        rest_clean = re.sub(r"\b(Men|Women|Unisex|Regular Fit|Active Lifestyle|Training|Running)\b", "", rest, flags=re.I)
+        rest_clean = re.sub(r"\s+", " ", rest_clean).strip(" -·,")
+        if not rest_clean:
+            rest_clean = rest
+        comb = f"{brand} {rest_clean}".strip() if brand.lower() not in rest_clean.lower() else rest_clean
+    else:
+        comb = re.sub(r"\s+", " ", t).strip()
+    if len(comb) > max_len:
+        comb = comb[: max_len - 1].rstrip() + "…"
+    return comb
+
+
+def _format_box_log_entry(r, u_map: Optional[Dict[int, str]] = None, show_user: bool = False) -> str:
+    """Formats a single ActivityLog entry as a crisp bold Unicode box card."""
+    et = (r.event_type or "").upper()
+    st = (r.status or "INFO").upper()
+    det = (r.details or "").strip()
+    det_lo = det.lower()
+    cr_n = int(r.credits_used or 0)
+    ts_s = _fmt_ist_short_hm(r.created_at)
+
+    # Actor icon: 🤖 for bot/auto/alert-hit vs 👤 for user-triggered actions
+    is_user_act = et in ("TRACK", "REFRESH", "COLOR_SWITCH", "ALERT_SAVE", "ALERT_BULK", "EXP_SEARCH", "EXP_TRACK", "SETTINGS", "CIRCUIT_RESET")
+    actor_ic = "👤" if is_user_act else "🤖"
+
+    plat_code = detect_platform(r.site_url or "")
+    plat_ic = get_platform_meta(plat_code)["icon"] if plat_code else "🛍️"
+    short_p = _short_log_product(r.product_title or "")
+
+    # Extract structured fields from details string
+    m_live = re.search(r"(?:Live|Now)\s*₹([\d,]+)", det, re.I)
+    m_pay = re.search(r"(?:Payable|Bill|Final)\s*₹([\d,]+)", det, re.I)
+    m_tgt = re.search(r"Target\s*(Any|₹[\d,]+)", det, re.I)
+    m_spd = re.search(r"\((\d+(?:\.\d+)?)s\)", det)
+    m_sz = re.search(r"Size\s+([A-Za-z0-9, /+-]+?)(?:\s*(?:·|\||Out of Stock|$))", det, re.I)
+    m_in = re.search(r"In Stock:\s*([^)]+)\)", det, re.I)
+    m_ev = re.search(r"Every\s+(\d+)\s*m", det, re.I)
+    m_aid = re.search(r"alert\s*#(\d+)", det, re.I)
+
+    rows: List[str] = []
+    if short_p:
+        rows.append(f"┃ {plat_ic} {html.escape(short_p)}")
+
+    # Classify card title & structured key-value lines
+    if et == "ALERT_HIT" or (st == "ALERT" and "alert sent" in det_lo):
+        hdr = f"🔔 {_sans_bold('ALERT SENT')}"
+        if m_live:
+            rows.append(f"┃ 💰 Live    ▸ ₹{m_live.group(1)}")
+        if m_pay:
+            rows.append(f"┃ 🧾 Payable ▸ ₹{m_pay.group(1)}")
+        if m_sz:
+            rows.append(f"┃ 📏 Size    ▸ {html.escape(m_sz.group(1).strip()[:20])}")
+    elif st == "ERR" or et == "ERROR":
+        hdr = f"🔴 {_sans_bold('ERROR')}"
+        clean_err = det.split("|")[-1].strip()[:64] or "Failed"
+        rows.append(f"┃ 📌 Reason ▸ {html.escape(clean_err)}")
+        rows.append(f"┃ 💸 Cost   ▸ {cr_n} cr")
+    elif et == "ALERT_SAVE":
+        if "resumed" in det_lo:
+            hdr = f"▶️ {_sans_bold('ALERT RESUMED')}"
+            if m_aid:
+                rows.append(f"┃ 🔖 Alert   ▸ #{m_aid.group(1)}")
+            elif m_ev:
+                rows.append(f"┃ ⏱️ Every   ▸ {m_ev.group(1)} min")
+            rows.append(f"┃ 💸 Cost    ▸ {cr_n} cr")
+        elif "paused" in det_lo:
+            hdr = f"⏸️ {_sans_bold('ALERT PAUSED')}"
+            if m_aid:
+                rows.append(f"┃ 🔖 Alert   ▸ #{m_aid.group(1)}")
+            rows.append(f"┃ 💸 Cost    ▸ {cr_n} cr")
+        elif "snoozed" in det_lo:
+            hdr = f"🔕 {_sans_bold('ALERT SNOOZED')}"
+            if m_aid:
+                rows.append(f"┃ 🔖 Alert   ▸ #{m_aid.group(1)}")
+            m_unt = re.search(r"until\s+([^)]+)\)", det, re.I)
+            if m_unt:
+                rows.append(f"┃ ⏰ Until   ▸ {html.escape(m_unt.group(1).strip())}")
+        else:
+            hdr = f"⏰ {_sans_bold('ALERT SET')}"
+            if m_sz:
+                rows.append(f"┃ 📏 Size    ▸ {html.escape(m_sz.group(1).strip()[:20])}")
+            if m_tgt:
+                rows.append(f"┃ 🎯 Target  ▸ {html.escape(m_tgt.group(1).strip())}")
+            if m_ev:
+                rows.append(f"┃ ⏱️ Every   ▸ {m_ev.group(1)} min")
+    elif st == "OOS" or "sold out" in det_lo or "completely out of stock" in det_lo:
+        hdr = f"⛔ {_sans_bold('SOLD OUT')}"
+        if m_sz:
+            rows.append(f"┃ 📏 Size   ▸ {html.escape(m_sz.group(1).strip()[:20])}")
+        rows.append(f"┃ 💸 Cost   ▸ {cr_n} cr")
+        if m_spd:
+            rows.append(f"┃ ⏱️ Speed  ▸ {m_spd.group(1)}s")
+    elif "out of stock" in det_lo and m_sz:
+        hdr = f"🟡 {_sans_bold('SIZE MISSING')}"
+        rows.append(f"┃ 📏 Want   ▸ {html.escape(m_sz.group(1).strip()[:20])}")
+        if m_in:
+            rows.append(f"┃ ✅ In     ▸ {html.escape(m_in.group(1).strip()[:24])}")
+        rows.append(f"┃ 💸 Cost   ▸ {cr_n} cr")
+    elif ("price" in det_lo and ">" in det and m_tgt) or ("target" in det_lo and "no alert" in det_lo and m_tgt):
+        hdr = f"💰 {_sans_bold('PRICE HIGH')}"
+        if m_live:
+            rows.append(f"┃ 💰 Live    ▸ ₹{m_live.group(1)}")
+        rows.append(f"┃ 🎯 Target  ▸ {html.escape(m_tgt.group(1).strip())}")
+        rows.append(f"┃ 💸 Cost    ▸ {cr_n} cr")
+    elif "cooldown" in det_lo:
+        hdr = f"⏳ {_sans_bold('COOLDOWN')}"
+        if m_live:
+            rows.append(f"┃ 💰 Live   ▸ ₹{m_live.group(1)}")
+        m_cd = re.search(r"Cooldown\s*\(([^)]+)\)", det, re.I)
+        if m_cd:
+            rows.append(f"┃ ⏱️ Status ▸ {html.escape(m_cd.group(1).strip()[:28])}")
+        rows.append(f"┃ 💸 Cost   ▸ {cr_n} cr")
+    else:
+        ev_map = {
+            "TRACK": ("🟢", "TRACKED"),
+            "REFRESH": ("🔄", "REFRESHED"),
+            "AUTO_CHECK": ("🟢", "CHECK OK"),
+            "CHECK_ALL": ("⚡", "CHECK ALL"),
+            "COLOR_SWITCH": ("🎨", "COLOUR SWITCH"),
+            "EXP_SEARCH": ("🔍", "AJIO SEARCH"),
+            "EXP_TRACK": ("📌", "SEARCH TRACK"),
+            "ALERT_BULK": ("🔔", "ALERTS BULK"),
+            "CIRCUIT_RESET": ("🔄", "LINK RESET"),
+            "CIRCUIT_BACKOFF": ("⏳", "AUTO BACKOFF"),
+            "CIRCUIT_OPEN": ("🛑", "AUTO PAUSED"),
+            "SETTINGS": ("⚙️", "SETTINGS"),
+            "BOOT": ("🚀", "BOT STARTED"),
+            "LOOT_POST": ("📢", "LOOT POSTED"),
+            "KEY_HEALTH": ("🔑", "KEY HEALTH"),
+        }
+        ic_e, lbl_e = ev_map.get(et, ("🔵", et or "LOG"))
+        hdr = f"{ic_e} {_sans_bold(lbl_e)}"
+        if m_live:
+            rows.append(f"┃ 💰 Live    ▸ ₹{m_live.group(1)}")
+        if m_pay:
+            rows.append(f"┃ 🧾 Payable ▸ ₹{m_pay.group(1)}")
+        if not m_live and not m_pay and det:
+            clean_d = det.split("|")[0].strip()[:58]
+            rows.append(f"┃ 📌 Note   ▸ {html.escape(clean_d)}")
+        if cr_n > 0 or et in ("TRACK", "REFRESH", "AUTO_CHECK", "CHECK_ALL", "EXP_SEARCH"):
+            rows.append(f"┃ 💸 Cost   ▸ {cr_n} cr")
+        if m_spd:
+            rows.append(f"┃ ⏱️ Speed  ▸ {m_spd.group(1)}s")
+
+    if show_user:
+        _rcid = getattr(r, "chat_id", None)
+        if _rcid:
+            u_lbl = (u_map or {}).get(_rcid, str(_rcid))
+            rows.append(f"┃ 👤 User   ▸ {html.escape(u_lbl)}")
+
+    return f"┏━ {actor_ic} {hdr} · {ts_s}\n" + "\n".join(rows) + "\n┗━━━━━━━━━━━━━━"
+
 def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, InlineKeyboardMarkup]:
-    per_page = 5
+    per_page = 8
     page = max(0, int(page or 0))
     db = SessionLocal()
     try:
@@ -3025,27 +3420,19 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
             elif r.status in ("OK", "OOS"):
                 ok_cnt += 1
 
-        latest_prod = db.query(Product).order_by(Product.last_checked_at.desc()).first()
-        if latest_prod:
-            lp_sizes = json.loads(latest_prod.sizes_json or "[]")
-            lp_st = "⛔ Sold Out" if is_product_out_of_stock(lp_sizes) else f"🟢 ₹{latest_prod.final_payable:,}"
-            latest_line = f"{html.escape(latest_prod.brand)} ({lp_st}) · {_time_ago(latest_prod.last_checked_at)}"
-        else:
-            latest_line = "No products checked yet"
-
         if filter_mode == "check":
             filtered = [r for r in all_rows if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "COLOR_SWITCH")]
-            mode_label = "🔄 Checks &amp; Visits"
+            mode_tag = "CHECKS"
         elif filter_mode == "alert":
             filtered = [r for r in all_rows if r.event_type in ("ALERT_HIT", "ALERT_SAVE") or r.status == "ALERT"]
-            mode_label = "🔔 Alerts"
+            mode_tag = "ALERTS"
         elif filter_mode == "error":
             filtered = [r for r in all_rows if r.status == "ERR" or r.event_type == "ERROR"]
-            mode_label = "❌ Errors"
+            mode_tag = "ERRORS"
         else:
             filter_mode = "all"
             filtered = all_rows
-            mode_label = "📋 All Activity"
+            mode_tag = ""
 
         total_filtered = len(filtered)
         total_pages = max(1, (total_filtered + per_page - 1) // per_page)
@@ -3053,79 +3440,53 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
             page = total_pages - 1
         chunk = filtered[page * per_page : (page + 1) * per_page]
 
-        icon_map = {
-            "OK": "🟢",
-            "OOS": "🟠",
-            "ALERT": "🔔",
-            "ERR": "🔴",
-            "INFO": "🔵",
-        }
+        _u_map = {}
+        try:
+            for _bu in db.query(BotUser).all():
+                _u_map[_bu.chat_id] = f"@{_bu.username}" if _bu.username else (_bu.full_name or str(_bu.chat_id))[:16]
+        except Exception:
+            pass
 
-        ev_nice_map = {
-            "AUTO_CHECK": "Auto Check",
-            "CHECK_ALL": "Check All",
-            "TRACK": "Tracked",
-            "REFRESH": "Refresh",
-            "COLOR_SWITCH": "Colour Switch",
-            "EXP_SEARCH": "Ajio Search",
-            "EXP_TRACK": "Search Track",
-            "ALERT_HIT": "Alert Sent",
-            "ALERT_SAVE": "Alert Saved",
-            "CIRCUIT_BACKOFF": "Auto Backoff",
-            "CIRCUIT_OPEN": "Auto Paused",
-            "BOOT": "Bot Started",
-            "ERROR": "Error",
-        }
-        entry_cards = []
-        for r in chunk[:5]:
-            ic = icon_map.get(r.status or "INFO", "🔵")
-            ts_str = _fmt_ist_time(r.created_at)
-            ev_lbl = ev_nice_map.get(r.event_type or "", r.event_type or "Log")
-            cr_n = int(r.credits_used or 0)
-            cr_tag = f"<b>{cr_n} cr</b>" if cr_n > 0 else "0 cr"
-            plat_code = detect_platform(r.site_url or "")
-            plat_ic = get_platform_meta(plat_code)["icon"] if plat_code else "📦"
-
-            card_lines = [f"{ic} <b>{html.escape(ev_lbl)}</b>  ·  <code>{html.escape(ts_str)}</code>  ·  {cr_tag}"]
-            if r.product_title:
-                card_lines.append(f"{plat_ic} <b>{html.escape(r.product_title[:58])}</b>")
-
-            det_raw = (r.details or "").strip()
-            if det_raw:
-                if "|" in det_raw:
-                    left_p, right_p = [x.strip() for x in det_raw.split("|", 1)]
-                    if left_p:
-                        card_lines.append(f"💰 <b>Result:</b> {html.escape(left_p[:110])}")
-                    if right_p:
-                        card_lines.append(f"📌 <b>Reason:</b> {html.escape(right_p[:140])}")
-                else:
-                    card_lines.append(f"📌 <b>Reason:</b> {html.escape(det_raw[:180])}")
-            elif r.site_url:
-                card_lines.append(f"🌐 <code>{html.escape(_short_site_url(r.site_url))}</code>")
-            entry_cards.append("<blockquote>" + "\n".join(card_lines) + "</blockquote>")
+        entry_cards = [_format_box_log_entry(r, u_map=_u_map, show_user=True) for r in chunk]
     finally:
         db.close()
 
     _pool_rem_sum = sum(v for v in _KEY_LAST_REMAINING.values() if isinstance(v, int) and v >= 0)
-    _pool_txt = f"  ·  Left: <b>{_pool_rem_sum:,} cr</b>" if _pool_rem_sum > 0 else ""
-    summary_card = (
-        f"<blockquote>"
-        f"💳 Today: <b>-{credits_today:,} cr</b>  ·  Total: <b>-{credits_total:,} cr</b>{_pool_txt}\n"
-        f"📊 Total: <b>{len(all_rows):,}</b>  (🟢 {ok_cnt} · 🔔 {alert_cnt} · 🔴 {err_cnt})\n"
-        f"⚡ Latest: <b>{latest_line}</b>"
-        f"</blockquote>"
+    _cr_lines = []
+    if _pool_rem_sum > 0:
+        _cr_lines.append(f"┃ Left   ▸ {_pool_rem_sum:,} cr")
+    _cr_lines.append(f"┃ Today  ▸ -{credits_today:,} cr")
+    _cr_lines.append(f"┃ Total  ▸ -{credits_total:,} cr")
+
+    credits_box = f"┏━ 💳 {_sans_bold('CREDITS')}\n" + "\n".join(_cr_lines) + "\n┗━━━━━━━━━━━━━━"
+    stats_box = (
+        f"┏━ 📊 {_sans_bold('STATS')} ▸ {len(all_rows):,}\n"
+        f"┃ 🟢 {ok_cnt} · 🔔 {alert_cnt} · 🔴 {err_cnt}\n"
+        f"┗━━━━━━━━━━━━━━"
     )
-    cards_body = "\n\n".join(entry_cards) if entry_cards else "<blockquote><b>No log entries yet. Paste any store link or tap Check All Live.</b></blockquote>"
-    _log_ref_ist = datetime.now(IST).strftime("%I:%M:%S %p IST").lstrip("0")
+    _ref_hm = datetime.now(IST).strftime("%I:%M %p").lstrip("0")
+    _title_txt = _sans_bold(f"ACTIVITY LOGS · {mode_tag}" if mode_tag else "ACTIVITY LOGS")
     header_part = (
-        f"<b>📜 ACTIVITY LOGS  ·  {mode_label}</b>\n"
-        f"<i>🇮🇳 Delhi IST · Page {page + 1}/{total_pages} · Updated {_log_ref_ist}</i>\n\n"
-        f"{summary_card}\n\n"
+        f"{_title_txt} ✦ {page + 1}/{total_pages}\n"
+        f"🕑 Updated {_ref_hm}\n\n"
+        f"{credits_box}\n\n"
+        f"{stats_box}\n\n\n"
     )
-    text = header_part + cards_body
-    while len(text) > 3920 and len(entry_cards) > 1:
-        entry_cards.pop()
-        text = header_part + "\n\n".join(entry_cards)
+    footer_part = (
+        f"\n\n━━━━━━━━━━━━━━\n"
+        f"📄 Page {page + 1}/{total_pages}" + (" · ⏭️ Next" if page + 1 < total_pages else " · ✅ End")
+    )
+
+    if entry_cards:
+        shown = list(entry_cards)
+        body = "\n\n".join(shown)
+        while len(f"<b>{header_part}{body}{footer_part}</b>") > 3950 and len(shown) > 1:
+            shown.pop()
+            body = "\n\n".join(shown)
+    else:
+        body = f"┏━ 📭 {_sans_bold('NO LOGS YET')}\n┃ Paste any link or tap Refresh All\n┗━━━━━━━━━━━━━━"
+
+    text = f"<b>{header_part}{body}{footer_part}</b>"
 
     row_filters = [
         styled_btn(("✓ All" if filter_mode == "all" else "All"), callback_data="logs:all:0", style=("success" if filter_mode == "all" else "primary")),
@@ -3141,10 +3502,9 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
     if page + 1 < total_pages:
         nav_row.append(styled_btn("Next ▶", callback_data=f"logs:{filter_mode}:{page + 1}", style="primary"))
 
-    # Build compact 1-tap clipboard snapshot (strictly <= 250 chars for Telegram CopyTextButton limit)
     _cp_lines = [f"DMRX Logs | Today: -{credits_today}cr | Left: {_pool_rem_sum:,}cr" if _pool_rem_sum > 0 else f"DMRX Logs | Today: -{credits_today}cr"]
     for _r in chunk[:4]:
-        _ts = _fmt_ist_time(_r.created_at).replace(" IST", "")
+        _ts = _fmt_ist_short_hm(_r.created_at)
         _pt = (_r.product_title or _r.event_type or "Log").split("—")[0].strip()[:14]
         _cr_t = f"-{int(_r.credits_used or 0)}cr" if int(_r.credits_used or 0) > 0 else "0cr"
         _det = re.sub(r"\s+", " ", (_r.details or "")).strip()[:26]
@@ -3168,7 +3528,7 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
 
 
 def _render_logs_analytics_bundle(db, range_key: str = "all") -> Tuple[str, str, InlineKeyboardMarkup]:
-    """Comprehensive Bot Logs Analytics in single-blockquote aligned tree UI: uptime, work breakdown, platform & top credit spenders."""
+    """Easy-to-read Bot Logs Analytics with Health Verdict, visual bars, store error breakdown & top spenders."""
     now = datetime.now(timezone.utc)
     now_ist = now.astimezone(IST)
     rk = (range_key or "all").strip().lower()
@@ -3213,7 +3573,6 @@ def _render_logs_analytics_bundle(db, range_key: str = "all") -> Tuple[str, str,
 
     rows = [r for r in all_rows if cutoff is None or _aware(r.created_at) >= cutoff]
 
-    # Latest BOOT timestamp for uptime
     boot_rows = [r for r in all_rows if (r.event_type or "").upper() == "BOOT"]
     if boot_rows:
         uptime_sec = max(0.0, (now - _aware(boot_rows[-1].created_at)).total_seconds())
@@ -3223,12 +3582,9 @@ def _render_logs_analytics_bundle(db, range_key: str = "all") -> Tuple[str, str,
         uptime_sec = 0.0
 
     if rows:
-        first_dt = _aware(rows[0].created_at)
         last_dt = _aware(rows[-1].created_at)
-        span_sec = max(0.0, (now - first_dt).total_seconds())
         last_act_str = last_dt.astimezone(IST).strftime("%I:%M %p").lstrip("0")
     else:
-        span_sec = 0.0
         last_act_str = "None"
 
     total_ev = len(rows)
@@ -3242,10 +3598,10 @@ def _render_logs_analytics_bundle(db, range_key: str = "all") -> Tuple[str, str,
     ref_cnt, ref_cr = 0, 0
     alert_cnt = 0
 
-    active_hour_buckets = set()
     hour_counts: Dict[int, int] = {}
-    plat_stats: Dict[str, List[int]] = {}  # plat -> [checks, credits]
+    plat_stats: Dict[str, List[int]] = {}  # plat -> [checks, credits, errors]
     prod_spend: Dict[str, List[int]] = {}  # title -> [checks, credits]
+    recent_errs: List[str] = []
 
     for r in rows:
         et = (r.event_type or "").upper()
@@ -3254,13 +3610,17 @@ def _render_logs_analytics_bundle(db, range_key: str = "all") -> Tuple[str, str,
         total_cr += cr
         if cr > 0:
             cr_checks += 1
-        if st in ("ERR", "ERROR", "FAIL") or et == "ERROR":
+        is_err = st in ("ERR", "ERROR", "FAIL") or et == "ERROR"
+        if is_err:
             err_ev += 1
+            if len(recent_errs) < 8:
+                _et_t = (r.product_title or "").split("—")[0].strip()[:18]
+                _ed = re.sub(r"\s+", " ", (r.details or "Failed")).strip()[:44]
+                recent_errs.append(f"{_et_t}: {_ed}" if _et_t else _ed)
         else:
             ok_ev += 1
 
         dt_ist = _aware(r.created_at).astimezone(IST)
-        active_hour_buckets.add(dt_ist.strftime("%Y-%m-%d-%H"))
         hour_counts[dt_ist.hour] = hour_counts.get(dt_ist.hour, 0) + 1
 
         if et == "AUTO_CHECK":
@@ -3275,7 +3635,6 @@ def _render_logs_analytics_bundle(db, range_key: str = "all") -> Tuple[str, str,
         elif et in ("ALERT_HIT", "PRICE_DROP", "RESTOCK") or (st == "ALERT" and et != "ALERT_SAVE"):
             alert_cnt += 1
 
-        # Platform classification
         u = (r.site_url or "").lower()
         if u:
             if "ajio" in u or "ajiio" in u:
@@ -3288,16 +3647,17 @@ def _render_logs_analytics_bundle(db, range_key: str = "all") -> Tuple[str, str,
                 pk = "Amazon"
             else:
                 pk = "Other"
-            ps = plat_stats.setdefault(pk, [0, 0])
+            ps = plat_stats.setdefault(pk, [0, 0, 0])
             ps[0] += 1
             ps[1] += cr
+            if is_err:
+                ps[2] += 1
 
-        # Top credit spenders by product
         if cr > 0:
             raw_t = (r.product_title or "").strip()
             if not raw_t:
-                raw_t = (r.site_url or et or "Unknown").split("/")[-1][:18]
-            short_t = re.sub(r"\s+", " ", raw_t.split("—")[0]).strip()[:12] or "Product"
+                raw_t = (r.site_url or et or "Unknown").split("/")[-1][:22]
+            short_t = re.sub(r"\s+", " ", raw_t.split("—")[0]).strip()[:20] or "Product"
             sp_item = prod_spend.setdefault(short_t, [0, 0])
             sp_item[0] += 1
             sp_item[1] += cr
@@ -3309,67 +3669,75 @@ def _render_logs_analytics_bundle(db, range_key: str = "all") -> Tuple[str, str,
         pk_h, pk_c = max(hour_counts.items(), key=lambda kv: kv[1])
         h12 = pk_h % 12 or 12
         ampm = "AM" if pk_h < 12 else "PM"
-        peak_str = f"{h12} {ampm} ({pk_c})"
+        peak_str = f"{h12} {ampm} ({pk_c} events)"
     else:
-        peak_str = "None"
+        peak_str = "No activity yet"
 
-    W = 24
-    sep = "─" * W
+    if total_ev == 0:
+        health_lbl = "⚪ No Activity Yet"
+    elif ok_pct >= 90:
+        health_lbl = f"🟢 System Healthy · {ok_pct}% OK"
+    elif ok_pct >= 72:
+        health_lbl = f"🟡 Minor Issues · {ok_pct}% OK ({err_ev} err)"
+    else:
+        health_lbl = f"🔴 Needs Attention · {ok_pct}% OK ({err_ev} err)"
 
-    def _tree_sec(title_html: str, lines: List[str]) -> str:
-        inner = "\n".join("│ " + html.escape(ln) for ln in lines)
-        return f"<b>┌ {title_html}</b>\n<b><code>│ {sep}\n{inner}</code></b>\n<b>└</b>"
+    def _box(title_txt: str, body_lines: List[str]) -> str:
+        return f"┏━ {title_txt}\n" + "\n".join(f"┃ {ln}" for ln in body_lines) + "\n┗━━━━━━━━━━━━━━"
 
-    # Section 1: Bot Uptime & Activity
-    c1 = [
-        _receipt_line("Bot Uptime", _exact_dur(uptime_sec), W),
-        _receipt_line("Active Span", _exact_dur(span_sec), W),
-        _receipt_line("Active Hrs", f"{len(active_hour_buckets)} hrs", W),
-        _receipt_line("Last Event", last_act_str, W),
-        _receipt_line("Events", f"{total_ev:,} ({ok_pct}% OK)", W),
-        _receipt_line("Credits", f"{total_cr:,}cr ({avg_cr:.1f}/c)" if cr_checks else f"{total_cr:,} cr", W),
-        _receipt_line("Peak Hour", peak_str, W),
+    c_overview = [
+        health_lbl,
+        f"{_ui_progress_bar(ok_pct, 10)}  {ok_ev:,} OK · {err_ev:,} Err",
+        f"⏱️ Uptime  ▸ {_exact_dur(uptime_sec)}",
+        f"🕑 Last    ▸ {last_act_str} IST",
+        f"💳 Credits ▸ {total_cr:,} cr ({avg_cr:.1f}/chk)",
+        f"🔥 Peak    ▸ {peak_str}",
     ]
 
-    # Section 2: Work Breakdown
-    c2 = [
-        _receipt_line("Auto Checks", f"{auto_cnt:,} · {auto_cr:,}cr", W),
-        _receipt_line("Tracks", f"{track_cnt:,} · {track_cr:,}cr", W),
-        _receipt_line("Refreshes", f"{ref_cnt:,} · {ref_cr:,}cr", W),
-        _receipt_line("Alerts Hit", f"{alert_cnt:,} hits", W),
-        _receipt_line("Errors", f"{err_ev:,} err", W),
+    c_work = [
+        f"🤖 Auto    ▸ {auto_cnt:,} ({auto_cr:,} cr)",
+        f"➕ Tracks  ▸ {track_cnt:,} ({track_cr:,} cr)",
+        f"🔄 Refresh ▸ {ref_cnt:,} ({ref_cr:,} cr)",
+        f"🔔 Alerts  ▸ {alert_cnt:,}",
     ]
 
-    # Section 3: Platform Spend
-    c3 = []
+    c_stores = []
     if plat_stats:
-        for pk, (pc, pcr) in sorted(plat_stats.items(), key=lambda kv: (kv[1][1], kv[1][0]), reverse=True)[:4]:
-            c3.append(_receipt_line(pk, f"{pc:,} · {pcr:,}cr", W))
+        total_plat_cr = sum(v[1] for v in plat_stats.values()) or 1
+        total_plat_ev = sum(v[0] for v in plat_stats.values()) or 1
+        for pk, (pc, pcr, perr) in sorted(plat_stats.items(), key=lambda kv: (kv[1][1], kv[1][0]), reverse=True)[:4]:
+            share = int(round((pcr * 100.0) / total_plat_cr)) if total_cr > 0 else int(round((pc * 100.0) / total_plat_ev))
+            err_tag = f" · ⚠️ {perr} err" if perr > 0 else ""
+            c_stores.append(f"{html.escape(pk)} ▸ {share}% · {pc:,} chk · {pcr:,} cr{err_tag}")
     else:
-        c3.append(_receipt_line("Platforms", "No data yet", W))
+        c_stores.append("No store activity in this range")
 
-    # Section 4: Top Credit Spenders
-    c4 = []
+    c_top = []
     if prod_spend:
         top_p = sorted(prod_spend.items(), key=lambda kv: (kv[1][1], kv[1][0]), reverse=True)[:4]
         for idx_p, (pt, (pc, pcr)) in enumerate(top_p, 1):
             pct_s = int(round((pcr * 100.0) / total_cr)) if total_cr > 0 else 0
-            lbl_p = f"{idx_p}.{pt[:10]}"
-            val_p = f"{pcr:,}cr ({pct_s}%)"
-            c4.append(_receipt_line(lbl_p, val_p, W))
+            c_top.append(f"{idx_p}. {html.escape(pt)} ▸ {pcr:,} cr ({pct_s}%)")
     else:
-        c4.append(_receipt_line("Top Spend", "0 credits used", W))
+        c_top.append("0 credits spent in this period")
 
-    inner_q = "\n\n".join([
-        _tree_sec("⏱️ BOT ACTIVITY", c1),
-        _tree_sec("⚡ WORK BREAKDOWN", c2),
-        _tree_sec("🛍️ PLATFORM SPEND", c3),
-        _tree_sec("💳 TOP CREDIT SPENDERS", c4),
-    ])
-    fb = (
-        f"<b>📊 BOT LOGS ANALYTICS · {range_lbl}</b>\n\n"
-        f"<blockquote>{inner_q}</blockquote>"
-    )
+    cards = [
+        _box(f"🩺 {_sans_bold('BOT HEALTH')}", c_overview),
+        _box(f"⚡ {_sans_bold('WORK BREAKDOWN')}", c_work),
+        _box(f"🏪 {_sans_bold('STORES')}", c_stores),
+        _box(f"💳 {_sans_bold('TOP SPENDERS')}", c_top),
+    ]
+    if recent_errs:
+        c_err = [f"• {html.escape(e)}" for e in recent_errs[-3:][::-1]]
+        cards.append(_box(f"⚠️ {_sans_bold('RECENT ERRORS')}", c_err))
+
+    ref_hm = now_ist.strftime("%I:%M %p").lstrip("0")
+    hdr_txt = f"{_sans_bold('LOGS ANALYSE')} ✦ {_sans_bold(range_lbl)}\n🕑 Updated {ref_hm}\n\n"
+    fb = "<b>" + hdr_txt + "\n\n".join(cards) + "</b>"
+    while len(fb) > 3950 and len(cards) > 2:
+        cards.pop()
+        fb = "<b>" + hdr_txt + "\n\n".join(cards) + "</b>"
+
     kb = InlineKeyboardMarkup(
         [
             [
@@ -3505,85 +3873,77 @@ def format_product_card(p: Product, db=None, selected_coupon: str = "", active_a
     oos = [s["size"] for s in sizes if not s.get("in_stock")]
     if sizes:
         if len(in_stock) == 1 and in_stock[0].lower() in ("one size", "free size") and not oos:
-            size_line = "<b>📦 In Stock</b>"
+            size_line = "🟢 <b>In Stock</b>"
         elif in_stock and oos:
             in_txt = " · ".join(in_stock[:8])
             out_txt = " · ".join(oos[:8])
-            size_line = f"<b>📦 Sizes: {html.escape(in_txt)}</b>\n<b>⛔ Unavailable: {html.escape(out_txt)}</b>"
+            size_line = f"🟢 <b>Live Sizes:</b> {html.escape(in_txt)}\n⛔ <b>Sold Out:</b> {html.escape(out_txt)}"
         elif in_stock:
             in_txt = " · ".join(in_stock[:8])
             _is_pack = any(w in in_txt.lower() for w in ("pack", " g", "kg", "ml", "ltr", "gm", "pcs", "gb", "tb"))
-            _sz_lbl = "📦 Pack" if _is_pack else "📦 Sizes"
-            size_line = f"<b>{_sz_lbl}: {html.escape(in_txt)}</b>"
+            _sz_lbl = "📦 Pack" if _is_pack else "🟢 Live Sizes"
+            size_line = f"{_sz_lbl}: <b>{html.escape(in_txt)}</b>"
         else:
             out_txt = " · ".join(oos[:8]) if oos else "All"
-            size_line = f"<b>⛔ Unavailable: {html.escape(out_txt)}</b>"
+            size_line = f"⛔ <b>Unavailable:</b> {html.escape(out_txt)}"
     else:
-        size_line = "<b>📦 In Stock</b>"
+        size_line = "🟢 <b>In Stock</b>"
 
-    sep = "─" * 24
-    plat_k = (getattr(p, "platform", "") or "").strip().lower()
-    sp_val = f"₹{bill['selling_price']:,}"
     has_cpn = bool(bill["best_coupon_code"] and bill["best_coupon_savings"] > 0)
-    rec_rows = [
-        f"<b>🧾 {pm['badge']} ORDER BILL</b>",
-        f"<b><code>{sep}</code></b>",
-    ]
-    rec_rows.append(f"<b><code>{html.escape(_receipt_line('Selling Price', sp_val, 24))}</code></b>")
-    if has_cpn:
-        c_lbl = f"Coupon ({bill['best_coupon_code'][:8]})"
-        sav_val = f"-₹{bill['best_coupon_savings']:,}"
-        rec_rows.append(f"<b><code>{html.escape(_receipt_line(c_lbl, sav_val, 24))}</code></b>")
-
     deliv_val = "FREE" if bill["delivery_fee"] == 0 else f"₹{bill['delivery_fee']}"
-    rec_rows.append(f"<b><code>{html.escape(_receipt_line('Delivery Fee', deliv_val, 24))}</code></b>")
-
+    rec_rows = [
+        f"<b>🧾 {pm['badge']} BILL BREAKDOWN</b>",
+        f"• Selling Price: <b>₹{bill['selling_price']:,}</b>",
+    ]
+    if has_cpn:
+        rec_rows.append(f"• Coupon (<code>{html.escape(bill['best_coupon_code'][:12])}</code>): <b>-₹{bill['best_coupon_savings']:,}</b>")
+    fee_line = f"• Delivery: <b>{deliv_val}</b>"
     if bill["platform_fee"] > 0:
-        plat_val = f"₹{bill['platform_fee']}"
-        rec_rows.append(f"<b><code>{html.escape(_receipt_line('Platform Fee', plat_val, 24))}</code></b>")
-
-    fp_val = f"₹{bill['final_payable']:,}"
-    rec_rows.extend([
-        f"<b><code>{sep}</code></b>",
-        f"<b><code>{html.escape(_receipt_line('FINAL PAYABLE', fp_val, 24))}</code></b>",
-    ])
+        fee_line += f"  ·  Platform Fee: <b>₹{bill['platform_fee']}</b>"
+    rec_rows.append(fee_line)
+    rec_rows.append(f"➜ <b>Final Payable: ₹{bill['final_payable']:,}</b>")
     receipt_block = "<blockquote>" + "\n".join(rec_rows) + "</blockquote>"
 
     al_badge = (
-        f"<b>🎯 Alert Active: {_fmt_price_cond(active_alert.target_price)} · {html.escape(_fmt_size_cond(active_alert.target_size))} · {active_alert.check_interval_min or 5}m</b>\n"
+        f"🎯 <b>Alert Active:</b> {_fmt_price_cond(active_alert.target_price)} · {html.escape(_fmt_size_cond(active_alert.target_size))} · {active_alert.check_interval_min or 5}m\n"
         if active_alert
         else ""
     )
 
-    _hist_badge = ""
     _atl = int(getattr(p, "all_time_low", 0) or 0)
-    if getattr(p, "pre_sale_hike", False):
-        _hist_badge = "\n\n<b>⚠️ Pre-Sale Hike Detected</b>"
-    elif _atl > 0 and p.current_price > 0 and p.current_price <= _atl:
-        _hist_badge = "\n\n<b>🏆 ALL-TIME LOW PRICE!</b>"
+    _avg = int(getattr(p, "avg_price", 0) or 0)
+    _score, _verdict = _compute_deal_score(
+        int(p.current_price or 0),
+        int(p.mrp or 0),
+        _avg,
+        _atl,
+        pre_sale_hike=bool(getattr(p, "pre_sale_hike", False)),
+        is_oos=False,
+    )
+    _hist_badge = f"\n<b>{_verdict}</b> · Deal Score <b>{_score}/100</b>"
 
     if p.mrp and p.mrp > p.current_price:
-        price_hdr = f"<b>🏷️ ₹{p.current_price:,}</b> <s>₹{p.mrp:,}</s> <b>· {p.discount_pct}% OFF</b>{_hist_badge}"
+        price_hdr = f"🏷️ <b>₹{p.current_price:,}</b> <s>₹{p.mrp:,}</s> · <b>{p.discount_pct}% OFF</b>{_hist_badge}"
     else:
-        price_hdr = f"<b>🏷️ ₹{p.current_price:,}</b>{_hist_badge}"
+        price_hdr = f"🏷️ <b>₹{p.current_price:,}</b>{_hist_badge}"
 
     _br_raw = (p.brand or "").strip()
     if _br_raw and not title_clean.lower().startswith(_br_raw.lower()):
-        full_title = f"{_br_raw.upper()} {title_clean}"
+        full_title = f"{_br_raw.upper()} — {title_clean}"
     else:
         full_title = title_clean
 
-    col_part = f"{col_line}\n" if col_line else ""
-    al_part = f"\n{al_badge}" if al_badge else ""
+    col_part = f"{col_line}" if col_line else ""
+    al_part = f"{al_badge}" if al_badge else ""
     return (
-        f"<b>{pm['icon']} {pm['badge']}</b>\n\n"
-        f"<b>{html.escape(full_title)}</b>\n\n"
-        f"{col_part}"
+        f"<b>{pm['icon']} {pm['badge']}</b>\n"
+        f"<b>{html.escape(full_title)}</b>\n"
+        f"{col_part}\n"
         f"{price_hdr}\n\n"
         f"{size_line}\n\n"
         f"{receipt_block}\n"
         f"{al_part}"
-        f"<b>⏱️ {checked_ist}{f' · ⚡ {scrape_sec:.1f}s' if scrape_sec > 0 else ''}</b>"
+        f"<i>⏱️ {checked_ist}{f' · ⚡ {scrape_sec:.1f}s' if scrape_sec > 0 else ''}</i>"
     )
 
 def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_code: str = "") -> InlineKeyboardMarkup:
@@ -3595,7 +3955,10 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
     is_oos = is_product_out_of_stock(sizes)
     has_coupons = bool(coupons)
     lid = _logo_id(eff_plat)
-    col_row = [styled_btn(f"🎨 Colours ({len(colors)}) · Switch / Track All", callback_data=f"colors:{p.id}", style="primary")] if len(colors) > 1 else []
+    col_row = [
+        styled_btn(f"🎨 Colours ({len(colors)})", callback_data=f"colors:{p.id}", style="primary"),
+        styled_btn("⚖️ Compare Stores", callback_data=f"cmp:{p.id}", style="primary"),
+    ] if len(colors) > 1 else [styled_btn("⚖️ Compare Stores", callback_data=f"cmp:{p.id}", style="primary")]
     rm_lbl = "🔕 Stop & Remove" if active_alert else "🗑️ Remove"
     buy_url = _wrap_affiliate_url(p.url, eff_plat)
     hist_url = _build_history_url(p.id)
@@ -3606,15 +3969,14 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
             else styled_btn("🔔 Notify Back in Stock", callback_data=f"al_start:{p.id}", style="success")
         )
         rows = [[al_btn]]
-        if col_row:
-            rows.append(col_row)
         if hist_url:
             rows.append([
                 styled_btn("📈 Price History", web_app_url=hist_url, style="primary"),
                 styled_btn("📊 Insights", callback_data=f"p_stats:{p.id}:0", style="primary"),
             ])
         else:
-            rows.append([styled_btn("📊 Track Insights", callback_data=f"p_stats:{p.id}:0", style="primary")])
+            rows.append([styled_btn("📊 Insights", callback_data=f"p_stats:{p.id}:0", style="primary")])
+        rows.append(col_row)
         rows.extend([
             [styled_btn("🔄 Refresh Live", callback_data=f"refresh:{p.id}", style="primary"),
              styled_btn(f"View on {pm['name']}" if lid else f"🛒 View on {pm['name']}", url=buy_url, style="primary", icon_custom_emoji_id=lid)],
@@ -3624,34 +3986,26 @@ def product_keyboard(p: Product, active_alert: Optional[Alert] = None, coupon_co
         return InlineKeyboardMarkup(rows)
 
     al_btn = (
-        styled_btn(f"✅ Active ({active_alert.check_interval_min or 5}m) · Edit", callback_data=f"al_mg:{active_alert.id}", style="success")
+        styled_btn(f"✅ Active ({active_alert.check_interval_min or 5}m)", callback_data=f"al_mg:{active_alert.id}", style="success")
         if active_alert
         else styled_btn("🔔 Set Alert", callback_data=f"al_start:{p.id}", style="primary")
     )
-    rows = [
-        [styled_btn(f"Buy on {pm['name']}" if lid else f"🛒 Buy on {pm['name']}", url=buy_url, style="success", icon_custom_emoji_id=lid)],
-    ]
+    buy_btn = styled_btn(f"Buy on {pm['name']}" if lid else f"🛒 Buy on {pm['name']}", url=buy_url, style="success", icon_custom_emoji_id=lid)
+    rows = [[buy_btn, styled_btn("📈 Chart", web_app_url=hist_url, style="primary")]] if hist_url else [[buy_btn]]
+
+    mid_row = []
     if has_coupons:
         c_cnt = len(coupons)
         _has_bank = any(c.get("is_bank_offer") for c in coupons)
         if _has_bank or eff_plat in ("flipkart", "amazon"):
-            c_lbl = f"💳 Bank & Offers ({c_cnt})" if c_cnt > 1 else "💳 View Bank Offer"
+            c_lbl = f"💳 Offers ({c_cnt})" if c_cnt > 1 else "💳 Bank Offer"
         else:
-            c_lbl = f"🎟️ Coupons ({c_cnt})" if c_cnt > 1 else "🎟️ View Coupon"
-        rows.append([styled_btn(c_lbl, callback_data=f"bill:{p.id}", style="primary")])
-    if hist_url:
-        rows.append([
-            styled_btn("📈 Price History", web_app_url=hist_url, style="primary"),
-            styled_btn("📊 Insights", callback_data=f"p_stats:{p.id}:0", style="primary"),
-        ])
-    else:
-        rows.append([styled_btn("📊 Track Insights", callback_data=f"p_stats:{p.id}:0", style="primary")])
-    rows.append([
-        al_btn,
-        styled_btn("🔄 Refresh", callback_data=f"refresh:{p.id}", style="primary"),
-    ])
-    if col_row:
-        rows.append(col_row)
+            c_lbl = f"🎟️ Coupons ({c_cnt})" if c_cnt > 1 else "🎟️ Coupon"
+        mid_row.append(styled_btn(c_lbl, callback_data=f"bill:{p.id}", style="primary"))
+    mid_row.append(styled_btn("📊 Insights", callback_data=f"p_stats:{p.id}:0", style="primary"))
+    rows.append(mid_row)
+    rows.append([al_btn, styled_btn("🔄 Refresh", callback_data=f"refresh:{p.id}", style="primary")])
+    rows.append(col_row)
     rows.append([
         styled_btn(rm_lbl, callback_data=f"untrack:{p.id}", style="danger"),
         styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
@@ -3864,147 +4218,6 @@ def _render_logs_rich_bundle(filter_mode: str = "all", page: int = 0) -> Tuple[s
     """Returns clean multi-card Logs UI with exact reasons and Delhi IST timestamps."""
     fallback_html, kb = _render_logs_viewer(filter_mode, page)
     return "", fallback_html, kb
-    per_page = 6
-    page = max(0, int(page or 0))
-    db = SessionLocal()
-    try:
-        now_ist = datetime.now(IST)
-        start_today_utc = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
-        all_rows = db.query(ActivityLog).order_by(ActivityLog.id.desc()).all()
-
-        credits_today = 0
-        credits_total = 0
-        latest_left = ""
-        for r in all_rows:
-            cr = int(r.credits_used or 0)
-            credits_total += cr
-            dt = r.created_at
-            if dt:
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                if dt >= start_today_utc:
-                    credits_today += cr
-            if not latest_left and r.details:
-                m_l = re.search(r"Left:\s*([0-9,]+/[0-9,]+)", r.details)
-                if m_l:
-                    latest_left = m_l.group(1)
-
-        latest_prod = db.query(Product).order_by(Product.last_checked_at.desc()).first()
-        if latest_prod:
-            lp_sizes = json.loads(latest_prod.sizes_json or "[]")
-            lp_st = "⛔ Sold Out" if is_product_out_of_stock(lp_sizes) else f"🟢 ₹{latest_prod.final_payable:,}"
-            latest_line = f"{html.escape(latest_prod.brand)} ({lp_st} · {_time_ago(latest_prod.last_checked_at)})"
-        else:
-            latest_line = "No product checked yet"
-
-        if filter_mode == "check":
-            filtered = [r for r in all_rows if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "COLOR_SWITCH")]
-            mode_label = "🔄 Checks"
-        elif filter_mode == "alert":
-            filtered = [r for r in all_rows if r.event_type in ("ALERT_HIT", "ALERT_SAVE") or r.status == "ALERT"]
-            mode_label = "🔔 Alerts"
-        elif filter_mode == "error":
-            filtered = [r for r in all_rows if r.status == "ERR" or r.event_type == "ERROR"]
-            mode_label = "❌ Errors"
-        else:
-            filter_mode = "all"
-            filtered = all_rows
-            mode_label = "📋 All Activity"
-
-        total_pages = max(1, (len(filtered) + per_page - 1) // per_page)
-        if page >= total_pages:
-            page = total_pages - 1
-        chunk = filtered[page * per_page : (page + 1) * per_page]
-
-        ev_labels = {
-            "AUTO_CHECK": "Auto Check",
-            "CHECK_ALL": "Check All",
-            "TRACK": "Tracked",
-            "REFRESH": "Refresh",
-            "COLOR_SWITCH": "Colour",
-            "SCREENSHOT": "Screenshot",
-            "ALERT_HIT": "Alert Sent",
-            "ALERT_SAVE": "Alert Saved",
-            "BOOT": "Bot Started",
-            "ERROR": "Error",
-        }
-
-        t_rows = ["<tr><th><b>Time</b></th><th><b>Product &amp; Reason</b></th><th><b>Status</b></th><th><b>Credits</b></th></tr>"]
-        for r in chunk:
-            dt = r.created_at
-            if dt:
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                t_str = dt.astimezone(IST).strftime("%I:%M %p")
-            else:
-                t_str = "—"
-
-            ev_nice = ev_labels.get(r.event_type or "", r.event_type or "Log")
-            det = r.details or ""
-
-            # Parse clean status cell
-            m_bill = re.search(r"Bill\s*(₹[0-9,]+)", det)
-            if r.status == "ERR":
-                st_cell = "🔴 Error"
-            elif r.status == "OOS":
-                st_cell = "⛔ Sold Out"
-            elif r.event_type == "ALERT_HIT":
-                st_cell = "🔔 Sent"
-            elif r.event_type == "ALERT_SAVE":
-                st_cell = "🔔 Saved"
-            elif r.event_type == "BOOT":
-                st_cell = "🔵 Online"
-            elif m_bill:
-                st_cell = f"🟢 {m_bill.group(1)}"
-            else:
-                st_cell = "🟢 OK"
-
-            # Parse clean reason cell
-            prod_short = (r.product_title or "").split("—")[0].strip()[:22]
-            if "|" in det:
-                reason_part = det.split("|", 1)[1].strip()
-            else:
-                reason_part = re.sub(r"·\s*Key\s+[^|]+", "", det).strip()
-            reason_part = reason_part.replace("OOS", "Out of Stock").replace("⏭️ ", "").strip()[:58]
-            desc = f"{prod_short} · {ev_nice}" if prod_short else ev_nice
-            if reason_part:
-                desc += f" — {reason_part}"
-
-            # Parse actual credits & remaining
-            m_rem = re.search(r"Left:\s*([0-9,]+)", det)
-            cr_val = int(r.credits_used or 0)
-            if cr_val > 0 and m_rem:
-                cr_cell = f"-{cr_val} cr (Left {m_rem.group(1)})"
-            elif cr_val > 0:
-                cr_cell = f"-{cr_val} cr"
-            else:
-                cr_cell = "0 cr (Free)"
-
-            t_rows.append(
-                f"<tr>"
-                f"<td><b>{html.escape(t_str)}</b></td>"
-                f"<td><b>{html.escape(desc)}</b></td>"
-                f"<td><b>{html.escape(st_cell)}</b></td>"
-                f"<td><b>{html.escape(cr_cell)}</b></td>"
-                f"</tr>"
-            )
-    finally:
-        db.close()
-
-    _pool_sum = sum(v for v in _KEY_LAST_REMAINING.values() if isinstance(v, int) and v >= 0)
-    left_str = f"  |  🏦 Pool Left: {_pool_sum:,} cr" if _pool_sum > 0 else (f"  |  Left: {latest_left}" if latest_left else "")
-    if len(t_rows) == 1:
-        table_html = "<p><b>No log entries yet. Paste any store link to start.</b></p>"
-    else:
-        table_html = f"<table>{''.join(t_rows)}</table>"
-
-    rich_html = (
-        f"<p><b>📜 BOT LOGS  ·  {mode_label}</b></p>"
-        f"<p><b>💳 Used Today: -{credits_today:,} cr  |  Total: -{credits_total:,} cr{left_str}</b></p>"
-        f"<p><b>📦 Latest Task: {latest_line}</b></p>"
-        f"{table_html}"
-    )
-    return rich_html, fallback_html, kb
 
 
 def _render_status_rich_bundle(chat_id: int) -> Tuple[str, str, InlineKeyboardMarkup]:
@@ -4300,7 +4513,7 @@ async def _send_rich_html(
                     return mid
             logger.debug("sendRichMessage fallback (%s): %s", resp.status_code, resp.text[:160])
         except Exception as exc:
-            logger.debug("sendRichMessage error fallback: %s", exc)
+            logger.debug("sendRichMessage error fallback: %s", str(exc).replace(TELEGRAM_BOT_TOKEN, "***"))
     msg = await bot.send_message(
         chat_id=chat_id,
         text=fallback_html,
@@ -4346,7 +4559,7 @@ async def _edit_rich_html(
                     return True
             logger.debug("editRichMessage fallback (%s): %s", resp.status_code, resp.text[:160])
         except Exception as exc:
-            logger.debug("editRichMessage error fallback: %s", exc)
+            logger.debug("editRichMessage error fallback: %s", str(exc).replace(TELEGRAM_BOT_TOKEN, "***"))
     await _edit_card(msg, fallback_html, reply_markup)
     return False
 
@@ -5242,7 +5455,7 @@ def _collect_product_analytics_data(db, product_id: int, alert_id: int = 0, scop
 
 
 def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, scope: str = "auto") -> Tuple[str, str, InlineKeyboardMarkup]:
-    """Super-readable per-product/per-alert tracking analytics inside clean Telegram blockquotes."""
+    """Clean vertical timeline Product/Alert Analytics in bold Unicode style."""
     d = _collect_product_analytics_data(db, product_id, alert_id=alert_id, scope=scope)
     if not d:
         kb_nf = InlineKeyboardMarkup([[styled_btn("🏠 Home", callback_data="menu:home", style="primary")]])
@@ -5256,104 +5469,128 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
     _ist_hm = d["_ist_hm"]
     _exact_dur = d["_exact_dur"]
 
-    def _card(title_html: str, lines: List[str]) -> str:
-        return f"<blockquote><b>{title_html}</b>\n" + "\n".join(lines) + "</blockquote>"
+    def _fmt_dt_dot(dt_val: Optional[datetime]) -> str:
+        if not dt_val:
+            return "—"
+        if dt_val.tzinfo is None:
+            dt_val = dt_val.replace(tzinfo=timezone.utc)
+        ist_d = dt_val.astimezone(IST)
+        return f"{ist_d.strftime('%d %b').lstrip('0')} · {ist_d.strftime('%I:%M %p').lstrip('0')}"
 
-    # Card 1: Overview
-    s1 = [
-        f"Started: <b>{html.escape(d['started_str'])}</b>",
-        f"Tracked: <b>{_exact_dur(d['tracked_sec'])}</b>  ·  Last: <b>{html.escape(d['last_chk_str'])}</b>",
-        f"Checks: <b>{d['total_checks']:,}</b>  ·  Credits: <b>{d['total_credits']:,} cr</b>",
+    now_ist = d["now_ist"]
+    upd_str = f"{now_ist.strftime('%d %b').lstrip('0')} · {now_ist.strftime('%I:%M %p').lstrip('0')}"
+
+    # Started & Last check timestamps in compact "17 Dec · 12:51 PM" style
+    if d["snaps"]:
+        start_dt = d["snaps"][0].recorded_at
+        last_dt = d["snaps"][-1].recorded_at
+    else:
+        start_dt = getattr(al_obj, "created_at", None) if use_alert_scope and al_obj else getattr(p, "created_at", None)
+        last_dt = getattr(p, "last_checked_at", None) or start_dt
+    started_dot = _fmt_dt_dot(start_dt)
+    last_dot = _fmt_dt_dot(last_dt)
+
+    interval_m = int(getattr(al_obj, "check_interval_min", 0) or 0) if al_obj else _get_interval_minutes(db)
+    if interval_m <= 0:
+        interval_m = _get_interval_minutes(db)
+
+    is_live_now = bool(d["cur_live_sizes"])
+    avg_p = int(getattr(p, "avg_price", 0) or 0)
+    if not avg_p and d["valid_snaps"]:
+        avg_p = int(round(sum(x[1] for x in d["valid_snaps"]) / len(d["valid_snaps"])))
+    score, verdict = _compute_deal_score(
+        d["cur_p"],
+        int(getattr(p, "mrp", 0) or 0),
+        avg_p,
+        d["min_p"],
+        pre_sale_hike=bool(getattr(p, "pre_sale_hike", False)),
+        is_oos=(not is_live_now),
+    )
+
+    short_name = _short_log_product(f"{p.brand or ''} — {p.title or ''}", max_len=34) or d["pname"]
+
+    lines: List[str] = [
+        f"{_sans_bold('ANALYTICS')} ✦ {d['scope_badge']}",
+        f"{pm['icon']} {html.escape(short_name)}",
+        f"🕑 Updated {upd_str}",
+        "",
+        f"🚀 {started_dot} ━ Started",
+        " ┊",
+        f" ┊ ⏳ {_exact_dur(d['tracked_sec'])} tracked",
+        f" ┊ 🔎 {d['total_checks']:,} checks · 💸 {d['total_credits']:,} cr",
+        f" ┊ 🔁 Every {interval_m} min",
+        " ┊",
+        f"🕑 {last_dot} ━ Last check",
     ]
 
-    # Card 2: Price History (In-Stock Verified)
+    if is_live_now:
+        v_short = verdict.split("·")[0].strip() if verdict else ""
+        v_tail = f" · {v_short}" if v_short else ""
+        lines.append(f" ┊ 🟢 In Stock · ₹{d['cur_p']:,}{v_tail}")
+    else:
+        lines.append(" ┊ ⛔ Out of Stock")
+    lines.append(" ┊")
+
+    # 📦 SIZES
+    lines.append(f"📦 {_sans_bold('SIZES')}")
+    if d["target_sizes_set"]:
+        lines.append(f" ┊ 🎯 Watching: {html.escape(', '.join(sorted(d['target_sizes_set'])))}")
     if d["cur_live_sizes"]:
-        live_lbl = f"<b>₹{d['cur_p']:,}</b>"
-    elif d["valid_snaps"]:
-        live_lbl = f"<b>⛔ OOS</b> (Last In-Stock ₹{d['last_instock_p']:,})"
-    else:
-        live_lbl = "<b>⛔ Out of Stock</b>"
-    range_lbl = f"<b>₹{d['min_p']:,} – ₹{d['max_p']:,}</b>" if d["valid_snaps"] else "<b>No in-stock data yet</b>"
-    s2 = [
-        f"Live: {live_lbl}  ·  Range: {range_lbl}",
-    ]
-    if d["flicks"]:
-        s2.append(f"Moves: <b>{d['drops_cnt']} Drop{'s' if d['drops_cnt'] != 1 else ''} · {d['hikes_cnt']} Hike{'s' if d['hikes_cnt'] != 1 else ''}</b>")
-        for new_p, diff_r, f_st, f_en, f_dur, f_live in reversed(d["flicks"][-3:]):
-            arrow = "▼" if diff_r < 0 else "▲"
-            sign = "-" if diff_r < 0 else "+"
-            en_s = "Now" if f_live else _ist_hm(f_en)
-            s2.append(f"{arrow} <b>₹{new_p:,}</b> ({sign}₹{abs(diff_r):,}) · <code>{_ist_hm(f_st)} → {en_s} ({_exact_dur(f_dur)})</code>")
-    elif d["is_cleared_baseline"] and not d["snaps"]:
-        s2.append("Status: <b>🧹 Freshly cleared — tracking from now</b>")
-    elif not d["valid_snaps"] and d["oos_snap_cnt"] > 0:
-        s2.append("Status: <b>⛔ Product was Out of Stock (fake MRP ignored)</b>")
-    else:
-        s2.append("Status: <b>Stable (no in-stock price change)</b>")
-    if d["oos_snap_cnt"] > 0:
-        s2.append(f"<i>🛡️ Ignored {d['oos_snap_cnt']} Out-of-Stock check{'s' if d['oos_snap_cnt'] != 1 else ''}</i>")
+        lines.append(f" ┊ 🟢 {html.escape(' · '.join(d['cur_live_sizes'][:10]))}")
+    if d["cur_oos_sizes"]:
+        lines.append(f" ┊ ⛔ {html.escape(' · '.join(d['cur_oos_sizes'][:10]))}")
+    elif not d["cur_live_sizes"]:
+        lines.append(" ┊ ⛔ All Out of Stock")
+    restocked_list = [k for k, v in d["sz_restocks"].items() if v > 0]
+    if restocked_list:
+        top_rs = ", ".join(f"{rsz} ({d['sz_restocks'][rsz]}×)" for rsz in restocked_list[:4])
+        lines.append(f" ┊ 🔄 Restocks: {html.escape(top_rs)}")
+    lines.append(" ┊")
 
-    # Card 3: Coupons
-    s3 = []
+    # 💰 PRICE
+    lines.append(f"💰 {_sans_bold('PRICE')}")
+    if d["valid_snaps"]:
+        now_txt = f"Now ₹{d['cur_p']:,}" if is_live_now else f"Last ₹{d['last_instock_p']:,}"
+        lines.append(f" ┊ {now_txt} · Low ₹{d['min_p']:,} · High ₹{d['max_p']:,}")
+        if d["flicks"]:
+            lines.append(f" ┊ 📉 {d['drops_cnt']} drops · 📈 {d['hikes_cnt']} hikes" + (f" · Avg ₹{avg_p:,}" if avg_p > 0 else ""))
+        elif avg_p > 0:
+            lines.append(f" ┊ Avg ₹{avg_p:,} · Steady")
+    elif d["is_cleared_baseline"] and not d["snaps"]:
+        lines.append(" ┊ 🧹 Freshly reset — tracking from now")
+    else:
+        lines.append(" ┊ No in-stock data yet")
+    if d["oos_snap_cnt"] > 0:
+        lines.append(f" ┊ 🛡️ {d['oos_snap_cnt']:,} OOS check{'s' if d['oos_snap_cnt'] != 1 else ''} ignored")
+    lines.append(" ┊")
+
+    # 🎟️ COUPON (final section closes with ┗)
+    lines.append(f"🎟️ {_sans_bold('COUPON')}")
     cur_c_code = (getattr(p, "best_coupon_code", "") or "").strip().upper()
     cur_c_sav = int(getattr(p, "best_coupon_savings", 0) or 0)
     cpn_runs = d["cpn_runs"]
+    cpn_lines: List[str] = []
     if cpn_runs:
         last_r = cpn_runs[-1]
-        cur_dur = _exact_dur(max(0.0, (last_r[5] - last_r[4]).total_seconds()))
         if last_r[0]:
-            s3.append(f"Now: 🟢 <b>{html.escape(last_r[0])}</b> (-₹{last_r[1]:,}) · <b>{cur_dur}</b>")
+            cpn_lines.append(f"🟢 {html.escape(last_r[0])} · -₹{last_r[1]:,}")
         else:
-            s3.append(f"Now: ⚪ <b>No Coupon</b> ({cur_dur})")
-
+            cpn_lines.append("⚪ None active")
         active_runs = [r for r in cpn_runs if r[0]]
         if active_runs:
             best_r = max(active_runs, key=lambda x: (x[1], -x[3] if x[3] > 0 else 0))
-            s3.append(f"Best: 🏆 <b>{html.escape(best_r[0])} (-₹{best_r[1]:,})</b>")
-            for idx_cr, cr in enumerate(reversed(cpn_runs[-4:])):
-                r_code, r_sav, r_sp, _r_fp, r_st, r_en = cr
-                r_dur = _exact_dur(max(0.0, (r_en - r_st).total_seconds()))
-                en_s = "Now" if idx_cr == 0 else _ist_hm(r_en)
-                if r_code:
-                    sav_txt = f" (-₹{r_sav:,})" if r_sav > 0 else ""
-                    s3.append(f"🟢 <b>{html.escape(r_code)}</b>{sav_txt} · <code>{_ist_hm(r_st)} → {en_s} ({r_dur})</code>")
-                else:
-                    s3.append(f"🔴 <b>Removed</b> @ ₹{r_sp:,} · <code>{_ist_hm(r_st)} → {en_s} ({r_dur})</code>")
-        else:
-            s3.append("History: <b>No coupon detected yet</b>")
+            if best_r[0] != last_r[0] or best_r[1] != last_r[1]:
+                cpn_lines.append(f"🏆 Best: {html.escape(best_r[0])} · -₹{best_r[1]:,}")
     elif cur_c_code and cur_c_sav > 0:
-        s3.append(f"Now: 🟢 <b>{html.escape(cur_c_code)} (-₹{cur_c_sav:,})</b>")
-        if d["is_cleared_baseline"]:
-            s3.append("History: <b>Tracking fresh from now</b>")
+        cpn_lines.append(f"🟢 {html.escape(cur_c_code)} · -₹{cur_c_sav:,}")
     else:
-        s3.append("Now: ⚪ <b>No coupon detected yet</b>")
+        cpn_lines.append("⚪ No coupon detected yet")
 
-    # Card 4: Sizes
-    s4 = []
-    restocked_list = [k for k, v in d["sz_restocks"].items() if v > 0]
-    for rsz in restocked_list[:4]:
-        rc = d["sz_restocks"][rsz]
-        dur_s = _exact_dur(d["sz_total_sec"].get(rsz, 0.0))
-        st_lbl = "Live" if d["sz_live"].get(rsz, False) else "Sold Out"
-        s4.append(f"★ <b>{html.escape(rsz)}</b> (Restocked {rc}×) · {st_lbl} {dur_s}")
-    if d["cur_live_sizes"]:
-        s4.append(f"🟢 Live: <b>{html.escape(', '.join(d['cur_live_sizes'][:10]))}</b>")
-    else:
-        s4.append("🔴 Live: <b>None (All OOS)</b>")
-    if d["cur_oos_sizes"]:
-        s4.append(f"⛔ OOS: <b>{html.escape(', '.join(d['cur_oos_sizes'][:10]))}</b>")
+    for idx_c, cl in enumerate(cpn_lines):
+        prefix = " ┗ " if idx_c == len(cpn_lines) - 1 else " ┊ "
+        lines.append(prefix + cl)
 
-    fb = (
-        f"<b>📊 ANALYTICS · {d['scope_badge']}</b>\n"
-        f"<b>{pm['icon']} {html.escape(d['pname'])}</b>\n"
-        f"<i>🇮🇳 Delhi IST · Updated {d['refreshed_ist']}</i>\n\n"
-        + "\n\n".join([
-            _card("⏱️ OVERVIEW", s1),
-            _card("💰 PRICE HISTORY", s2),
-            _card("🎟️ COUPONS", s3),
-            _card("📦 SIZES", s4),
-        ])
-    )
+    fb = "<b>" + "\n".join(lines) + "</b>"
     rich = ""
 
     hist_url = _build_history_url(p.id)
@@ -5362,14 +5599,14 @@ def _render_product_analytics_bundle(db, product_id: int, alert_id: int = 0, sco
         if alert_id > 0
         else styled_btn("← Back to Product", callback_data=f"open:{p.id}", style="primary")
     )
-    row_det = [styled_btn("📋 Detail Analytics", callback_data=f"p_stats_det:{p.id}:{alert_id}:{cur_scope_arg}:all:0", style="primary")]
-    row_top = [styled_btn("🔄 Refresh", callback_data=f"p_stats:{p.id}:{alert_id}:{cur_scope_arg}", style="success")]
+    row_det = [styled_btn("📋 Full Timeline & Restock Log", callback_data=f"p_stats_det:{p.id}:{alert_id}:{cur_scope_arg}:all:0", style="success")]
+    row_top = [styled_btn("🔄 Refresh", callback_data=f"p_stats:{p.id}:{alert_id}:{cur_scope_arg}", style="primary")]
     if hist_url:
-        row_top.append(styled_btn("📈 Chart", web_app_url=hist_url, style="primary"))
+        row_top.append(styled_btn("📈 Interactive Chart", web_app_url=hist_url, style="primary"))
     row_mid = []
     if al_obj is not None:
         row_mid.append(styled_btn("📅 All-Time" if use_alert_scope else "🔔 Since Alert", callback_data=f"p_stats:{p.id}:{alert_id}:{'all' if use_alert_scope else 'alert'}", style="primary"))
-    row_mid.append(styled_btn("🧹 Clear Stats", callback_data=f"p_stats_clr:{p.id}:{alert_id}:{cur_scope_arg}", style="danger"))
+    row_mid.append(styled_btn("🧹 Reset Stats", callback_data=f"p_stats_clr:{p.id}:{alert_id}:{cur_scope_arg}", style="danger"))
     kb_rows = [
         row_det,
         row_top,
@@ -5387,7 +5624,7 @@ def _render_product_detail_analytics_bundle(
     tab: str = "all",
     page: int = 0,
 ) -> Tuple[str, str, InlineKeyboardMarkup]:
-    """Deep timestamped Detail Analytics: exact size restock/removal times + durations, coupon active/removed windows, and in-stock price history."""
+    """Bold Box + Vertical Timeline Detail Analytics: Sizes, Recent Events, Coupons, Price."""
     d = _collect_product_analytics_data(db, product_id, alert_id=alert_id, scope=scope)
     if not d:
         kb_nf = InlineKeyboardMarkup([[styled_btn("🏠 Home", callback_data="menu:home", style="primary")]])
@@ -5398,66 +5635,50 @@ def _render_product_detail_analytics_bundle(
     al_obj = d["al_obj"]
     use_alert_scope = d["use_alert_scope"]
     cur_scope_arg = d["cur_scope_arg"]
-    _ist_hm = d["_ist_hm"]
     _exact_dur = d["_exact_dur"]
+    now_ist = d["now_ist"]
+    today_date = now_ist.date()
 
     tab = (tab or "all").lower()
     if tab not in ("all", "sizes", "coupons", "price"):
         tab = "all"
     page = max(0, int(page or 0))
 
-    def _card(title_html: str, lines: List[str]) -> str:
-        return f"<blockquote><b>{title_html}</b>\n" + "\n".join(lines) + "</blockquote>"
+    def _fmt_rel_dot(dt_val: Optional[datetime]) -> str:
+        if not dt_val:
+            return "—"
+        if dt_val.tzinfo is None:
+            dt_val = dt_val.replace(tzinfo=timezone.utc)
+        ist_d = dt_val.astimezone(IST)
+        hm = ist_d.strftime("%I:%M %p").lstrip("0")
+        if ist_d.date() == today_date:
+            return f"Today · {hm}"
+        return f"{ist_d.strftime('%d %b').lstrip('0')} · {hm}"
 
-    def _fmt_size_ev(ev: Dict[str, Any]) -> str:
-        sz = html.escape(ev["size"])
-        star = "🎯 " if ev["size"].upper() in d["target_sizes_set"] else ""
-        if ev["type"] == "IN":
-            en_s = "Now" if ev.get("is_live") else _ist_hm(ev["end"])
-            dur_s = _exact_dur(ev.get("dur", 0.0))
-            st_word = "Live" if ev.get("is_live") else "Stayed"
-            return f"🟢 {star}<b>{sz} Restocked</b> · <code>{_ist_hm(ev['time'])} → {en_s}</code> ({st_word} <b>{dur_s}</b>)"
-        else:
-            stayed_s = _exact_dur(ev.get("stayed_sec", 0.0))
-            return f"⛔ {star}<b>{sz} Removed (OOS)</b> · <code>{_ist_hm(ev['time'])}</code> (Was live <b>{stayed_s}</b>)"
+    def _box(title_txt: str, body_lines: List[str]) -> str:
+        return f"┏━ {title_txt}\n" + "\n".join(f"┃{(' ' + ln) if ln else ''}" for ln in body_lines) + "\n┗━━━━━━━━━━━━━━"
 
-    def _fmt_cpn_run(cr: List[Any], is_latest: bool) -> str:
-        r_code, r_sav, r_sp, r_fp, r_st, r_en = cr
-        r_dur = _exact_dur(max(0.0, (r_en - r_st).total_seconds()))
-        en_s = "Now" if is_latest else _ist_hm(r_en)
-        if r_code:
-            sav_txt = f" (-₹{r_sav:,})" if r_sav > 0 else ""
-            pay_txt = f" · ₹{r_fp:,}" if r_fp > 0 else ""
-            if is_latest:
-                return f"🟢 <b>{html.escape(r_code)}</b>{sav_txt}{pay_txt}\n   <code>{_ist_hm(r_st)} → Now</code> (Active <b>{r_dur}</b>)"
-            return f"🟡 <b>{html.escape(r_code)}</b>{sav_txt}{pay_txt}\n   <code>{_ist_hm(r_st)} → {en_s}</code> (Removed · lasted <b>{r_dur}</b>)"
-        else:
-            if is_latest:
-                return f"🔴 <b>No Coupon / Removed</b> @ ₹{r_sp:,}\n   <code>{_ist_hm(r_st)} → Now</code> (<b>{r_dur}</b>)"
-            return f"🔴 <b>No Coupon / Removed</b> @ ₹{r_sp:,}\n   <code>{_ist_hm(r_st)} → {en_s}</code> (<b>{r_dur}</b>)"
+    # Build clean brand + title lines
+    brand_up = (p.brand or pm["name"] or "PRODUCT").strip().upper()
+    clean_t = _clean_display_title(p.brand, p.title, max_len=38)
+    if brand_up.lower() in clean_t.lower():
+        clean_t = re.sub(re.escape(brand_up), "", clean_t, flags=re.I).strip(" -·|") or clean_t
 
-    def _fmt_price_run(pr: List[Any], is_latest: bool) -> str:
-        rp, r_st, r_en, prev_rp = pr
-        r_dur = _exact_dur(max(0.0, (r_en - r_st).total_seconds()))
-        en_s = "Now" if is_latest else _ist_hm(r_en)
-        if prev_rp is None:
-            return f"🏷️ <b>₹{rp:,}</b> (Start) · <code>{_ist_hm(r_st)} → {en_s}</code> (<b>{r_dur}</b>)"
-        diff_r = rp - prev_rp
-        arrow = "▼" if diff_r < 0 else "▲"
-        sign = "-" if diff_r < 0 else "+"
-        return f"{arrow} <b>₹{rp:,}</b> ({sign}₹{abs(diff_r):,}) · <code>{_ist_hm(r_st)} → {en_s}</code> (<b>{r_dur}</b>)"
+    if d["snaps"]:
+        start_dt = d["snaps"][0].recorded_at
+    else:
+        start_dt = getattr(al_obj, "created_at", None) if use_alert_scope and al_obj else getattr(p, "created_at", None)
+    since_dot = _fmt_rel_dot(start_dt)
+    upd_dot = _fmt_rel_dot(d["now"])
 
-    # Prepare newest-first lists
     size_events_rev = list(reversed(d["size_events"]))
     cpn_runs_rev = [(cr, idx == len(d["cpn_runs"]) - 1) for idx, cr in enumerate(d["cpn_runs"])]
     cpn_runs_rev.reverse()
     price_runs_rev = [(pr, idx == len(d["price_runs"]) - 1) for idx, pr in enumerate(d["price_runs"])]
     price_runs_rev.reverse()
 
-    # Per-size summary lines (sizes that restocked or got removed, or target sizes)
-    changed_sizes = []
     all_tracked_sz = list(dict.fromkeys(list(d["sz_restocks"].keys()) + list(d["sz_removals"].keys()) + list(d["sz_intervals"].keys())))
-    # Prioritize: target sizes first, then restocked, then removed, then others
+
     def _sz_sort_key(sz_n: str):
         return (
             0 if sz_n.upper() in d["target_sizes_set"] else 1,
@@ -5465,133 +5686,189 @@ def _render_product_detail_analytics_bundle(
             -d["sz_removals"].get(sz_n, 0),
             sz_n,
         )
-    all_tracked_sz.sort(key=_sz_sort_key)
-    for sz_n in all_tracked_sz:
-        rc = d["sz_restocks"].get(sz_n, 0)
-        rm = d["sz_removals"].get(sz_n, 0)
-        if rc > 0 or rm > 0 or sz_n.upper() in d["target_sizes_set"]:
-            changed_sizes.append(sz_n)
 
-    cards: List[str] = []
+    all_tracked_sz.sort(key=_sz_sort_key)
+    changed_sizes = [
+        sz_n for sz_n in all_tracked_sz
+        if d["sz_restocks"].get(sz_n, 0) > 0 or d["sz_removals"].get(sz_n, 0) > 0 or sz_n.upper() in d["target_sizes_set"]
+    ]
+
+    def _build_size_card(sizes_to_show: List[str], max_wins: int = 2) -> str:
+        lines_s: List[str] = []
+        if sizes_to_show:
+            for sz_n in sizes_to_show:
+                ic_sz = "🎯" if sz_n.upper() in d["target_sizes_set"] else "★"
+                rc = d["sz_restocks"].get(sz_n, 0)
+                rm = d["sz_removals"].get(sz_n, 0)
+                tot_d = _exact_dur(d["sz_total_sec"].get(sz_n, 0.0))
+                now_st = "🟢 Live" if d["sz_live"].get(sz_n, False) else "⛔ OOS"
+                lines_s.append("")
+                lines_s.append(f"{ic_sz} {html.escape(sz_n)} · {now_st}")
+                lines_s.append(f"🔁 {rc}× in · {rm}× out")
+                lines_s.append(f"⏳ Live total ▸ {tot_d}")
+                wins = d["sz_intervals"].get(sz_n) or []
+                for w in reversed(wins[-max_wins:]):
+                    st_lbl = _fmt_rel_dot(w["start"]) + (" (start)" if w.get("is_initial") else "")
+                    en_lbl = "Now" if w.get("is_live") else _fmt_rel_dot(w["end"])
+                    dur_lbl = _exact_dur(w.get("dur", 0.0))
+                    lines_s.append(f" ↳ {st_lbl}")
+                    lines_s.append(f"   → {en_lbl}")
+                    lines_s.append(f"   ⏳ {dur_lbl}")
+        else:
+            live_txt = ", ".join(d["cur_live_sizes"][:8]) if d["cur_live_sizes"] else "None"
+            lines_s.append("No restocks or OOS changes yet")
+            lines_s.append(f"🟢 Live now ▸ {html.escape(live_txt)}")
+        ev_cnt = len(size_events_rev)
+        ev_w = "event" if ev_cnt == 1 else "events"
+        return _box(f"📦 {_sans_bold('SIZE TIMELINE')} ▸ {ev_cnt} {ev_w}", lines_s)
+
+    def _build_recent_events_card(ev_slice: List[Dict[str, Any]], title_lbl: str, rem_more: int = 0) -> str:
+        ev_lines: List[str] = []
+        if ev_slice:
+            for ev in ev_slice:
+                sz = html.escape(ev["size"])
+                tm = _fmt_rel_dot(ev["time"])
+                if ev["type"] == "IN":
+                    ev_lines.append(f"🟢 {tm}")
+                    ev_lines.append(f"   {sz} restocked")
+                else:
+                    stayed_s = _exact_dur(ev.get("stayed_sec", 0.0))
+                    ev_lines.append(f"⛔ {tm}")
+                    ev_lines.append(f"   {sz} removed · was live {stayed_s}")
+            if rem_more > 0:
+                ev_lines.append(f"➕ {rem_more} more · tap 📦 Sizes")
+        else:
+            ev_lines.append("No size events recorded yet")
+        return _box(title_lbl, ev_lines)
+
+    def _build_coupon_timeline_block(runs_slice: List[Tuple[List[Any], bool]], total_cnt: int, pg_tag: str = "") -> str:
+        out = [f"🎟️ {_sans_bold('COUPON TIMELINE')} ▸ {total_cnt}{pg_tag}"]
+        if not runs_slice:
+            out.append(" ┗ ⚪ No coupon history recorded yet")
+            return "\n".join(out)
+        for idx_c, (cr, is_lat) in enumerate(runs_slice):
+            r_code, r_sav, r_sp, r_fp, r_st, r_en = cr
+            r_dur = _exact_dur(max(0.0, (r_en - r_st).total_seconds()))
+            is_last_item = (idx_c == len(runs_slice) - 1)
+            st_s = _fmt_rel_dot(r_st)
+            en_s = "Now" if is_lat else _fmt_rel_dot(r_en)
+            if r_code:
+                dot = "🟢" if is_lat else "🟡"
+                now_tag = "  ◀ now" if is_lat else ""
+                sav_part = f" · -₹{r_sav:,}" if r_sav > 0 else ""
+                pay_part = f" · ₹{r_fp:,}" if r_fp > 0 else ""
+                out.append(f" {dot} {html.escape(r_code)}{sav_part}{pay_part}{now_tag}")
+                if is_lat:
+                    out.append(f" ┊ {st_s} → Now")
+                    dur_line = f"⏳ {r_dur} · active"
+                else:
+                    out.append(f" ┊ {st_s}")
+                    out.append(f" ┊    → {en_s}")
+                    dur_line = f"⏳ {r_dur} · removed"
+            else:
+                out.append(f" 🔴 No Coupon · ₹{r_sp:,}" + ("  ◀ now" if is_lat else ""))
+                if is_lat:
+                    out.append(f" ┊ {st_s} → Now")
+                    dur_line = f"⏳ {r_dur} · active"
+                else:
+                    out.append(f" ┊ {st_s}")
+                    out.append(f" ┊    → {en_s}")
+                    dur_line = f"⏳ {r_dur} · ended"
+            out.append((" ┗ " if is_last_item else " ┊ ") + dur_line)
+            if not is_last_item:
+                out.append(" ┊")
+        return "\n".join(out)
+
+    def _build_price_timeline_card(runs_slice: List[Tuple[List[Any], bool]], total_cnt: int, pg_tag: str = "") -> str:
+        pr_lines: List[str] = []
+        if runs_slice:
+            for pr, is_lat in runs_slice:
+                rp, r_st, r_en, prev_rp = pr
+                r_dur = _exact_dur(max(0.0, (r_en - r_st).total_seconds()))
+                st_s = _fmt_rel_dot(r_st)
+                en_s = "Now" if is_lat else _fmt_rel_dot(r_en)
+                if prev_rp is None:
+                    pr_lines.append(f"🏷️ ₹{rp:,} (start)")
+                else:
+                    diff_r = rp - prev_rp
+                    pct_r = int(round((abs(diff_r) * 100.0) / prev_rp)) if prev_rp > 0 else 0
+                    arrow = "📉" if diff_r < 0 else "📈"
+                    sign = "-" if diff_r < 0 else "+"
+                    pr_lines.append(f"{arrow} ₹{rp:,} ({sign}₹{abs(diff_r):,} / {sign}{pct_r}%)")
+                pr_lines.append(f"   {st_s} → {en_s}")
+                pr_lines.append(f"   ⏳ {r_dur}")
+        else:
+            pr_lines.append("No verified in-stock price data yet")
+        if d["oos_snap_cnt"] > 0:
+            pr_lines.append(f"🛡️ {d['oos_snap_cnt']:,} OOS check{'s' if d['oos_snap_cnt'] != 1 else ''} ignored")
+        lvl_w = "level" if total_cnt == 1 else "levels"
+        return _box(f"💰 {_sans_bold('PRICE TIMELINE')} ▸ {total_cnt} {lvl_w}{pg_tag}", pr_lines)
+
+    blocks: List[str] = []
     total_pages = 1
 
     if tab == "all":
-        # Card 1: Per-Size Stock & Restock Summary + Recent Size Events
-        sz_lines: List[str] = []
-        if changed_sizes:
-            for sz_n in changed_sizes[:4]:
-                star = "🎯" if sz_n.upper() in d["target_sizes_set"] else "★"
-                rc = d["sz_restocks"].get(sz_n, 0)
-                rm = d["sz_removals"].get(sz_n, 0)
-                tot_d = _exact_dur(d["sz_total_sec"].get(sz_n, 0.0))
-                now_st = "🟢 Live" if d["sz_live"].get(sz_n, False) else "⛔ OOS"
-                meta_parts = []
-                if rc:
-                    meta_parts.append(f"Restocked {rc}×")
-                if rm:
-                    meta_parts.append(f"Removed {rm}×")
-                if not meta_parts:
-                    meta_parts.append("No change")
-                sz_lines.append(f"{star} <b>{html.escape(sz_n)}</b> ({', '.join(meta_parts)}) · Total: <b>{tot_d}</b> · {now_st}")
-                # Show latest 2 intervals for this size
-                wins = d["sz_intervals"].get(sz_n, [])
-                for w in reversed(wins[-2:]):
-                    en_w = "Now" if w["is_live"] else _ist_hm(w["end"])
-                    tag_w = "Start" if w["is_initial"] else "Restock"
-                    sz_lines.append(f"   └ {tag_w}: <code>{_ist_hm(w['start'])} → {en_w}</code> (<b>{_exact_dur(w['dur'])}</b>)")
+        show_sz = changed_sizes[:3] if changed_sizes else all_tracked_sz[:3]
+        blocks.append(_build_size_card(show_sz, max_wins=2))
         if size_events_rev:
-            if sz_lines:
-                sz_lines.append("")
-            sz_lines.append("<b>Recent Stock Events:</b>")
-            for ev in size_events_rev[:6]:
-                sz_lines.append(_fmt_size_ev(ev))
-            if len(size_events_rev) > 6:
-                sz_lines.append(f"<i>+{len(size_events_rev) - 6} more events → tap 📦 Sizes</i>")
-        elif not sz_lines:
-            live_txt = ", ".join(d["cur_live_sizes"][:10]) if d["cur_live_sizes"] else "None"
-            sz_lines.append(f"No size restock/removal yet. Live: <b>{html.escape(live_txt)}</b>")
-        cards.append(_card(f"📦 SIZE STOCK TIMELINE ({len(size_events_rev)} events)", sz_lines))
-
-        # Card 2: Coupons Timeline
-        cpn_lines: List[str] = []
-        if cpn_runs_rev:
-            for cr, is_lat in cpn_runs_rev[:5]:
-                cpn_lines.append(_fmt_cpn_run(cr, is_lat))
-            if len(cpn_runs_rev) > 5:
-                cpn_lines.append(f"<i>+{len(cpn_runs_rev) - 5} older coupon windows → tap 🎟️ Coupons</i>")
-        else:
-            cpn_lines.append("No coupon timeline recorded yet.")
-        cards.append(_card(f"🎟️ COUPON TIMELINE ({len(cpn_runs_rev)} windows)", cpn_lines))
-
-        # Card 3: Price Timeline
-        pr_lines: List[str] = []
-        if price_runs_rev:
-            for pr, is_lat in price_runs_rev[:5]:
-                pr_lines.append(_fmt_price_run(pr, is_lat))
-            if len(price_runs_rev) > 5:
-                pr_lines.append(f"<i>+{len(price_runs_rev) - 5} older price levels → tap 💰 Price</i>")
-        else:
-            pr_lines.append("No verified in-stock price data yet.")
-        if d["oos_snap_cnt"] > 0:
-            pr_lines.append(f"<i>🛡️ Ignored {d['oos_snap_cnt']} Out-of-Stock check{'s' if d['oos_snap_cnt'] != 1 else ''}</i>")
-        cards.append(_card(f"💰 PRICE TIMELINE ({len(price_runs_rev)} levels)", pr_lines))
+            rem_ev = max(0, len(size_events_rev) - 6)
+            blocks.append(_build_recent_events_card(size_events_rev[:6], f"⚡ {_sans_bold('RECENT EVENTS')}", rem_more=rem_ev))
+        blocks.append(_build_coupon_timeline_block(cpn_runs_rev[:3], len(cpn_runs_rev)))
+        blocks.append(_build_price_timeline_card(price_runs_rev[:3], len(price_runs_rev)))
 
     elif tab == "sizes":
-        per_page = 12
+        per_page = 10
         total_pages = max(1, (len(size_events_rev) + per_page - 1) // per_page)
         page = min(page, total_pages - 1)
-        # Per-size breakdown card on page 0
         if page == 0:
-            sum_lines: List[str] = []
-            show_sz = changed_sizes if changed_sizes else all_tracked_sz[:8]
-            for sz_n in show_sz[:8]:
-                star = "🎯" if sz_n.upper() in d["target_sizes_set"] else ("★" if d["sz_restocks"].get(sz_n, 0) else "•")
-                rc = d["sz_restocks"].get(sz_n, 0)
-                rm = d["sz_removals"].get(sz_n, 0)
-                tot_d = _exact_dur(d["sz_total_sec"].get(sz_n, 0.0))
-                now_st = "🟢 Live" if d["sz_live"].get(sz_n, False) else "⛔ OOS"
-                sum_lines.append(f"{star} <b>{html.escape(sz_n)}</b> · +{rc} in / -{rm} out · Stayed <b>{tot_d}</b> · {now_st}")
-            if not sum_lines:
-                sum_lines.append("No size tracking data recorded yet.")
-            cards.append(_card("📦 PER-SIZE SUMMARY", sum_lines))
-
+            show_sz = changed_sizes[:6] if changed_sizes else all_tracked_sz[:6]
+            blocks.append(_build_size_card(show_sz, max_wins=3))
         ev_slice = size_events_rev[page * per_page : (page + 1) * per_page]
-        ev_lines = [_fmt_size_ev(ev) for ev in ev_slice] if ev_slice else ["No size restock or removal events recorded in this period."]
-        pg_lbl = f" · Page {page + 1}/{total_pages}" if total_pages > 1 else ""
-        cards.append(_card(f"🕒 SIZE EVENTS LOG ({len(size_events_rev)} total{pg_lbl})", ev_lines))
+        pg_lbl = f" · {page + 1}/{total_pages}" if total_pages > 1 else ""
+        blocks.append(_build_recent_events_card(ev_slice, f"⚡ {_sans_bold('SIZE EVENTS')} ▸ {len(size_events_rev)}{pg_lbl}"))
 
     elif tab == "coupons":
-        per_page = 10
+        per_page = 6
         total_pages = max(1, (len(cpn_runs_rev) + per_page - 1) // per_page)
         page = min(page, total_pages - 1)
         cpn_slice = cpn_runs_rev[page * per_page : (page + 1) * per_page]
-        cpn_lines = [_fmt_cpn_run(cr, is_lat) for cr, is_lat in cpn_slice] if cpn_slice else ["No coupon history recorded in this period."]
-        pg_lbl = f" · Page {page + 1}/{total_pages}" if total_pages > 1 else ""
-        cards.append(_card(f"🎟️ FULL COUPON TIMELINE ({len(cpn_runs_rev)} windows{pg_lbl})", cpn_lines))
+        pg_lbl = f" · {page + 1}/{total_pages}" if total_pages > 1 else ""
+        blocks.append(_build_coupon_timeline_block(cpn_slice, len(cpn_runs_rev), pg_tag=pg_lbl))
 
     elif tab == "price":
-        per_page = 12
+        per_page = 8
         total_pages = max(1, (len(price_runs_rev) + per_page - 1) // per_page)
         page = min(page, total_pages - 1)
         pr_slice = price_runs_rev[page * per_page : (page + 1) * per_page]
-        pr_lines = [_fmt_price_run(pr, is_lat) for pr, is_lat in pr_slice] if pr_slice else ["No verified in-stock price history in this period."]
-        if d["oos_snap_cnt"] > 0:
-            pr_lines.append(f"<i>🛡️ Ignored {d['oos_snap_cnt']} Out-of-Stock check{'s' if d['oos_snap_cnt'] != 1 else ''}</i>")
-        pg_lbl = f" · Page {page + 1}/{total_pages}" if total_pages > 1 else ""
-        cards.append(_card(f"💰 FULL PRICE TIMELINE ({len(price_runs_rev)} levels{pg_lbl})", pr_lines))
+        pg_lbl = f" · {page + 1}/{total_pages}" if total_pages > 1 else ""
+        blocks.append(_build_price_timeline_card(pr_slice, len(price_runs_rev), pg_tag=pg_lbl))
 
-    tab_titles = {"all": "ALL", "sizes": "SIZES", "coupons": "COUPONS", "price": "PRICE"}
-    header = (
-        f"<b>📋 DETAIL ANALYTICS · {tab_titles[tab]} · {d['scope_badge']}</b>\n"
-        f"<b>{pm['icon']} {html.escape(d['pname'])}</b>\n"
-        f"<i>🇮🇳 Delhi IST · Since {html.escape(d['started_str'])} · Updated {d['refreshed_ist']}</i>\n\n"
-    )
-    fb = header + "\n\n".join(cards)
-    # Telegram hard limit safety (4096 chars)
-    if len(fb) > 3980:
-        fb = fb[:3940].rsplit("\n", 1)[0] + "\n<i>…more in individual tabs</i></blockquote>"
+    tab_hdr = {
+        "all": _sans_bold("DETAIL ANALYTICS"),
+        "sizes": _sans_bold("SIZE ANALYTICS"),
+        "coupons": _sans_bold("COUPON ANALYTICS"),
+        "price": _sans_bold("PRICE ANALYTICS"),
+    }[tab]
 
-    # Tabs row
+    hdr_lines = [
+        f"{tab_hdr} ✦ {d['scope_badge']}",
+        "",
+        f"{pm['icon']} {html.escape(brand_up)}",
+        f"{html.escape(clean_t)}",
+        "",
+        f"🚀 Since {since_dot}",
+    ]
+    if d["is_cleared_baseline"]:
+        hdr_lines.append("🧹 Cleared")
+    hdr_lines.append(f"🕑 Updated {upd_dot}")
+    header_txt = "\n".join(hdr_lines) + "\n\n\n"
+
+    shown_blocks = list(blocks)
+    fb = "<b>" + header_txt + "\n\n\n".join(shown_blocks) + "</b>"
+    while len(fb) > 3950 and len(shown_blocks) > 1:
+        shown_blocks.pop()
+        fb = "<b>" + header_txt + "\n\n\n".join(shown_blocks) + "\n\n➕ Tap tabs below for full history</b>"
+
     def _tab_btn(key: str, label: str):
         is_cur = (tab == key)
         return styled_btn(
@@ -5633,6 +5910,7 @@ def _render_product_detail_analytics_bundle(
 
     return "", fb, InlineKeyboardMarkup(kb_rows)
 
+
 def _render_single_alert_manager(a: Alert) -> Tuple[str, InlineKeyboardMarkup]:
     _, fb, kb = _render_single_alert_manager_bundle(a)
     return fb, kb
@@ -5656,7 +5934,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     PENDING_INPUT.pop(chat_id, None)
-    PENDING_SIZE_PICK.pop(chat_id, None)
+    for _pk in [k for k in list(PENDING_SIZE_PICK.keys()) if isinstance(k, tuple) and k[0] == chat_id]:
+        PENDING_SIZE_PICK.pop(_pk, None)
     ok = await _ensure_access(chat_id, update.effective_user, context, reply_fn=update.message.reply_text, is_start=True)
     if not ok:
         return
@@ -6359,6 +6638,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         if mode == "proxy_add":
+            if not _is_admin(chat_id):
+                return
             db = SessionLocal()
             try:
                 added, total = _add_proxies(db, text)
@@ -6403,7 +6684,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 rich_h, fb_h, kb = _render_affiliate_menu_bundle(db_a)
             finally:
                 db_a.close()
-            await _send_rich(context.bot, chat_id, "<p><b>✅ Saved &amp; Affiliate Links Enabled!</b></p>" + rich_h, "<b>✅ Saved &amp; Affiliate Links Enabled!</b>\n\n" + fb_h, reply_markup=kb)
+            await _send_rich_html(context.bot, chat_id, "<p><b>✅ Saved &amp; Affiliate Links Enabled!</b></p>" + rich_h, "<b>✅ Saved &amp; Affiliate Links Enabled!</b>\n\n" + fb_h, reply_markup=kb)
             return
 
         if mode == "wv_set_link":
@@ -6526,8 +6807,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         if mode == "fees":
+            if not _is_admin(chat_id):
+                return
             nums = re.findall(r"\d+", text)
             if len(nums) != 3:
+                PENDING_INPUT[chat_id] = state_obj
                 await update.message.reply_text("<b>❌ Send 3 numbers: <code>delivery free_min platform</code> (e.g. <code>49 799 23</code>)</b>", parse_mode=ParseMode.HTML)
                 return
             db = SessionLocal()
@@ -6573,6 +6857,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         if mode == "custom_speed":
+            if not _is_admin(chat_id):
+                return
             digits = re.sub(r"[^\d]", "", text)
             if not digits:
                 PENDING_INPUT[chat_id] = state_obj
@@ -6906,11 +7192,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     db = SessionLocal()
     try:
         if action == "wv":
-            if not _is_admin(chat_id):
-                await q.answer("🔒 Web View abhi sirf Owner ke liye hai.", show_alert=True)
-                return
             on_flag = (len(parts) > 1 and parts[1] == "1")
             webapp_app.set_webview(db, chat_id, on_flag)
+            try:
+                await q.answer("📱 Mini-App ON" if on_flag else "📱 Mini-App OFF")
+            except Exception:
+                pass
             _, kb = main_menu_caption(chat_id)
             try:
                 await q.message.edit_reply_markup(reply_markup=kb)
@@ -6938,6 +7225,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif sub == "links" and len(parts) >= 3:
                 uid = int(parts[2])
                 r_h, f_h, kb = _render_admin_user_links_bundle(db, uid)
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
+            elif sub == "ulogs" and len(parts) >= 3:
+                uid = int(parts[2])
+                u_fm = parts[3] if len(parts) >= 4 else "all"
+                u_pg = int(parts[4]) if (len(parts) >= 5 and parts[4].isdigit()) else 0
+                r_h, f_h, kb = _render_admin_user_logs_bundle(db, uid, filter_mode=u_fm, page=u_pg)
                 await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
             elif sub in ("allow", "deny", "block") and len(parts) >= 3:
                 uid = int(parts[2])
@@ -7183,7 +7476,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif sub == "quiet_toggle":
                 new_val = "0" if _is_quiet_hours_enabled(db) else "1"
                 set_setting(db, "quiet_hours_enabled", new_val)
-                add_activity_log(db, event_type="SETTINGS", status="INFO", details=f"IST Quiet Hours (1–7 AM) {'ENABLED' if new_val == '1' else 'DISABLED'}", credits_used=0)
+                add_activity_log(db, event_type="SETTINGS", status="INFO", details=f"IST Quiet Hours (1–7 AM) {'ENABLED' if new_val == '1' else 'DISABLED'}", credits_used=0, chat_id=chat_id)
                 rich_h, fb_h, kb = settings_menu_rich_bundle()
                 await _navigate_rich(context.bot, chat_id, q.message, rich_h, fb_h, kb)
             elif sub == "aff_menu":
@@ -7267,6 +7560,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif sub == "latex":
                 await _send_latex_export(chat_id, context.bot)
             elif sub == "checknow":
+                if not _is_admin(chat_id):
+                    await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+                    return
                 _ck_frames = [
                     "<b>⚡ ▰▱▱▱▱ Connecting to store live...</b>",
                     "<b>⚡ ▰▰▱▱▱ Scraping prices &amp; sizes...</b>",
@@ -7290,10 +7586,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     ]),
                 )
             elif sub == "speed":
+                if not _is_admin(chat_id):
+                    await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+                    return
                 cur = _get_interval_minutes(db)
                 await _send_ui_text(context.bot, chat_id, f"<b>⏱️ Default Auto-Check Speed\nCurrent: Every {cur} min</b>", reply_markup=speed_keyboard(cur))
 
         elif action == "logs":
+            if not _is_admin(chat_id):
+                await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+                return
             sub = parts[1] if len(parts) > 1 else "all"
             if sub == "noop":
                 return
@@ -7359,6 +7661,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
 
         elif action == "speed":
+            if not _is_admin(chat_id):
+                await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+                return
             if parts[1] == "custom":
                 PENDING_INPUT[chat_id] = {"mode": "custom_speed"}
                 await q.message.reply_text(
@@ -7405,7 +7710,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if new_state:
                     a.snoozed_until = None
             db.commit()
-            add_activity_log(db, event_type="ALERT_BULK", status="INFO", details=f"{'▶️ Resumed' if new_state else '⏸️ Paused'} {len(targets)} alert(s) [{st_f.upper()}]", credits_used=0)
+            add_activity_log(db, event_type="ALERT_BULK", status="INFO", details=f"{'▶️ Resumed' if new_state else '⏸️ Paused'} {len(targets)} alert(s) [{st_f.upper()}]", credits_used=0, chat_id=chat_id)
             rich_a, fb_a, kb_a = _render_alerts_bundle(db, chat_id, store=st_f, page=pg_n)
             await _navigate_rich(context.bot, chat_id, q.message, rich_a, fb_a, kb_a)
 
@@ -7814,6 +8119,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await q.message.reply_text("<b>⚠️ Product not found. Paste the link again.</b>", parse_mode=ParseMode.HTML)
 
         elif action == "refresh":
+            _ok_cr, _u_cr, _l_cr = check_user_credit_limit(db, chat_id, _is_admin(chat_id), _ist_today_str())
+            if not _ok_cr:
+                await q.answer(f"⛔ Daily limit reached ({_u_cr}/{_l_cr}).", show_alert=True)
+                return
             p = db.query(Product).filter(Product.id == int(parts[1])).first()
             if p:
                 _rf_frames = [
@@ -7972,7 +8281,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             p.colors_json = json.dumps(colors)
                             db.commit()
                     except Exception:
-                        pass
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
                     ok_c = 0
                     eff_plat = getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio"
                     pm = get_platform_meta(eff_plat)
@@ -8090,6 +8402,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     product_title=f"{p.brand} — {p.title}"[:120],
                     details=f"Alert saved · Target {'Any' if target <= 0 else f'₹{target:,}'} · Size {sz} · Every {mins}m",
                     credits_used=0,
+                    chat_id=chat_id,
                 )
                 db.refresh(al)
                 await _show_alert_manager_card(context.bot, chat_id, q.message, al, prefix_html="<b>✅ Alert Saved!</b>")
@@ -8117,6 +8430,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pid = int(parts[1])
             aid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
             sc_arg = parts[3] if len(parts) > 3 else "auto"
+            _owns_al = bool(aid > 0 and db.query(Alert).filter(Alert.id == aid, Alert.chat_id == chat_id).first())
+            _owns_pr = bool(db.query(UserWatch).filter(UserWatch.chat_id == chat_id, UserWatch.product_id == pid).first())
+            if not (_is_admin(chat_id) or _owns_al or _owns_pr):
+                await q.answer("⛔ Only your own tracked items can be reset.", show_alert=True)
+                return
             rst_key = f"stats_reset:a:{aid}" if (aid > 0 and sc_arg != "all") else f"stats_reset:p:{pid}"
             set_setting(db, rst_key, str(time.time()))
             rich_h, fb_h, kb = _render_product_analytics_bundle(db, pid, alert_id=aid, scope=sc_arg)
@@ -8255,6 +8573,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     product_title=(f"{al.product.brand} — {al.product.title}"[:120] if al.product else ""),
                     details=f"{st_lbl} alert #{al.id}",
                     credits_used=0,
+                    chat_id=chat_id,
                 )
                 await _show_alert_manager_card(context.bot, chat_id, q.message, al)
 
@@ -8273,6 +8592,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     product_title=p_title,
                     details="⏸️ Alert Paused — Auto-check band (0 credits use honge)",
                     credits_used=0,
+                    chat_id=chat_id,
                 )
                 kb = InlineKeyboardMarkup(
                     [
@@ -8301,7 +8621,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 db.commit()
                 wake_ist = wake_utc.astimezone(IST).strftime("%I:%M %p IST")
                 p_title = f"{al.product.brand} — {al.product.title}"[:120] if al.product else f"Alert #{aid}"
-                add_activity_log(db, event_type="ALERT_SAVE", status="INFO", site_url=al.product.url if al.product else "", product_title=p_title, details=f"🔕 Alert #{aid} snoozed 6h (until {wake_ist})", credits_used=0)
+                add_activity_log(db, event_type="ALERT_SAVE", status="INFO", site_url=al.product.url if al.product else "", product_title=p_title, details=f"🔕 Alert #{aid} snoozed 6h (until {wake_ist})", credits_used=0, chat_id=chat_id)
                 kb = InlineKeyboardMarkup([
                     [styled_btn("🔔 Unsnooze Now", callback_data=f"al_unsnooze:{al.id}", style="success"),
                      styled_btn("⏸️ Pause Alert", callback_data=f"al_pause:{al.id}", style="danger")],
@@ -8332,6 +8652,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         elif action == "cb_reset":
             pid = int(parts[1])
+            _owns_cb = bool(db.query(UserWatch).filter(UserWatch.chat_id == chat_id, UserWatch.product_id == pid).first())
+            if not (_is_admin(chat_id) or _owns_cb):
+                await q.answer("⛔ Access denied.", show_alert=True)
+                return
             p_cb = db.query(Product).filter(Product.id == pid).first()
             if p_cb:
                 p_cb.consecutive_errors = 0
@@ -8339,7 +8663,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 p_cb.circuit_open_until = None
                 p_cb.circuit_paused = False
                 db.commit()
-                add_activity_log(db, event_type="CIRCUIT_RESET", status="INFO", site_url=p_cb.url, product_title=f"{p_cb.brand} — {p_cb.title}"[:120], details="🔄 Dead-link circuit breaker reset manually", credits_used=0)
+                add_activity_log(db, event_type="CIRCUIT_RESET", status="INFO", site_url=p_cb.url, product_title=f"{p_cb.brand} — {p_cb.title}"[:120], details="🔄 Dead-link circuit breaker reset manually", credits_used=0, chat_id=chat_id)
                 await q.message.reply_text(
                     f"<b>🔄 Link Reactivated!</b>\n<blockquote><b>{html.escape(p_cb.brand)} — {html.escape(p_cb.title[:60])}\nScheduled checks resumed.</b></blockquote>",
                     parse_mode=ParseMode.HTML,
@@ -8365,6 +8689,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     product_title=p_title,
                     details=f"▶️ Alert Resumed · Every {al.check_interval_min or 5}m",
                     credits_used=0,
+                    chat_id=chat_id,
                 )
                 kb = InlineKeyboardMarkup(
                     [
@@ -8424,9 +8749,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ==================== FAST CONCURRENT PER-ALERT BACKGROUND MONITOR ====================
 _IN_FLIGHT_PIDS: set = set()
+_SCHED_LOCK = asyncio.Lock()
 
 
 async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bool = False) -> int:
+    if _SCHED_LOCK.locked() and not force_all:
+        return 0
+    async with _SCHED_LOCK:
+        return await _run_scheduled_checks_inner(context, force_all=force_all)
+
+
+async def _run_scheduled_checks_inner(context: ContextTypes.DEFAULT_TYPE, force_all: bool = False) -> int:
     now = datetime.now(timezone.utc)
     db = SessionLocal()
     due_urls: List[Tuple[int, str]] = []
@@ -8440,8 +8773,11 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
         cooldown_min = _get_alert_cooldown_min(db)
         coupon_min_delta = _get_coupon_drop_min_delta(db)
         global_interval = _get_interval_minutes(db)
+        adaptive_on = get_setting_str(db, "adaptive_polling", "1") == "1"
         products = db.query(Product).all()
         for prod in products:
+            if prod.id in _IN_FLIGHT_PIDS:
+                continue
             active_alerts = db.query(Alert).filter(Alert.product_id == prod.id, Alert.is_active == True).all()
             if not force_all:
                 if not active_alerts:
@@ -8453,6 +8789,14 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                     continue
                 intervals = [a.check_interval_min for a in active_alerts if a.check_interval_min and a.check_interval_min > 0]
                 due_min = min(intervals) if intervals else global_interval
+                # Adaptive Smart Polling: if product price is >15% above target & unchanged, save credits by doubling interval (capped at 60m)
+                if adaptive_on and prod.current_price and prod.avg_price and due_min < 30:
+                    _has_near_target = any(
+                        a.target_price and a.target_price > 0 and prod.current_price <= int(a.target_price * 1.12)
+                        for a in active_alerts
+                    )
+                    if not _has_near_target and prod.current_price >= prod.avg_price and not getattr(prod, "pre_sale_hike", False):
+                        due_min = min(60, due_min * 2)
                 last_chk = _as_utc(prod.last_checked_at)
                 if last_chk and (now - last_chk) < timedelta(minutes=due_min):
                     continue
@@ -8469,7 +8813,11 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
 
     async def _check_one(pid: int, url: str):
         nonlocal checked
-        async with sem:
+        if pid in _IN_FLIGHT_PIDS:
+            return
+        _IN_FLIGHT_PIDS.add(pid)
+        try:
+          async with sem:
             ldb = SessionLocal()
             try:
                 pre_prod = ldb.query(Product).filter(Product.id == pid).first()
@@ -8496,7 +8844,7 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                 sizes = json.loads(prod.sizes_json or "[]")
                 is_oos = is_product_out_of_stock(sizes)
                 in_stock_raw = [str(s.get("size") or "").strip() for s in sizes if s.get("in_stock") and str(s.get("size") or "").strip()]
-                in_stock_norm = {x.upper().replace(":", "")[:12] for x in in_stock_raw}
+                in_stock_norm = {_normalize_size_token(x) for x in in_stock_raw if _normalize_size_token(x)}
                 avail_preview = ", ".join(in_stock_raw[:6]) if in_stock_raw else "None"
 
                 # Loot Channel Auto-Poster hook
@@ -8694,6 +9042,7 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                             product_title=f"{prod.brand} — {prod.title}"[:120],
                             details=f"🔔 Alert sent! Live ₹{prod.current_price:,} · Payable ₹{new_payable:,} · Size {tgt_sz_raw}",
                             credits_used=0,
+                            chat_id=al.chat_id,
                         )
                     except Exception as exc:
                         verdicts.append(f"❌ Alert Send Failed: {str(exc)[:60]}")
@@ -8707,6 +9056,8 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                     full_det = f"{base_det} | ℹ️ No active alert"
                 else:
                     full_det = base_det
+                _log_owners = {a.chat_id for a in alerts if getattr(a, "chat_id", None)}
+                _single_owner = next(iter(_log_owners)) if len(_log_owners) == 1 else None
                 add_activity_log(
                     ldb,
                     event_type=trig_name,
@@ -8715,6 +9066,7 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                     product_title=f"{prod.brand} — {prod.title}"[:120],
                     details=full_det,
                     credits_used=int(lmeta.get("credits_used") or 0),
+                    chat_id=_single_owner,
                 )
             except Exception as exc:
                 MONITOR_STATS["total_err"] += 1
@@ -8762,6 +9114,8 @@ async def run_scheduled_checks(context: ContextTypes.DEFAULT_TYPE, force_all: bo
                     pass
             finally:
                 ldb.close()
+        finally:
+            _IN_FLIGHT_PIDS.discard(pid)
 
     await asyncio.gather(*(_check_one(pid, url) for pid, url in due_urls))
     MONITOR_STATS["last_run_at"] = datetime.now(timezone.utc)

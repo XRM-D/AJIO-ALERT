@@ -33,6 +33,8 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 
 _HIST_CACHE: Dict[str, Tuple[float, float, Dict[str, object]]] = {}
+_HIST_CACHE_LOCK = threading.Lock()
+_HIST_CACHE_MAX = 400
 _HIST_TTL_OK = 86400.0   # 24 hours for valid history
 _HIST_TTL_EMPTY = 180.0  # 3 min for transient empty/timeout
 
@@ -1071,8 +1073,10 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
                             # 200 OK received with HTML but no chart data -> move to next tier (e.g. render)
                             break
                         elif st_s in (401, 403):
-                            # Exhausted/expired key (fast ~0.15s) -> mark dead and keep rotating through ALL remaining keys!
-                            if st_s == 401 or tname == "sapi_ssr" or any(w in (html_s or "").lower() for w in ("credit", "exhaust", "limit", "expired", "invalid", "suspended")):
+                            # Only mark key dead on 401 or explicit ScraperAPI account/credit exhaustion (NEVER on BuyHatke 403!)
+                            _hs_low = (html_s or "")[:1200].lower()
+                            _sapi_dead_words = ("request limit", "credits exhausted", "out of credits", "plan limit", "account suspended", "invalid api key", "api key is invalid")
+                            if st_s == 401 or any(w in _hs_low for w in _sapi_dead_words):
                                 _mark_key_dead(ak)
                             continue
                         elif st_s == 500:
@@ -1095,11 +1099,19 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
         )
 
         has_useful = bool(res.get("points") or res.get("compare") or res.get("atl"))
+        with _HIST_CACHE_LOCK:
+            if len(_HIST_CACHE) >= _HIST_CACHE_MAX:
+                _now_hc = time.time()
+                for _hk in [k for k, (ts_h, ttl_h, _) in _HIST_CACHE.items() if (_now_hc - ts_h) >= ttl_h]:
+                    _HIST_CACHE.pop(_hk, None)
+                while len(_HIST_CACHE) >= _HIST_CACHE_MAX:
+                    _HIST_CACHE.pop(next(iter(_HIST_CACHE)), None)
+            if has_useful:
+                _HIST_CACHE[clean_u] = (time.time(), _HIST_TTL_OK, res)
+            elif allow_paid and db is not None:
+                _HIST_CACHE[clean_u] = (time.time(), 5.0, res)
         if has_useful:
-            _HIST_CACHE[clean_u] = (time.time(), _HIST_TTL_OK, res)
             _db_set_hist_cache(db, clean_u, res)
-        elif allow_paid and db is not None:
-            _HIST_CACHE[clean_u] = (time.time(), 5.0, res)
         return res
     finally:
         if own_ev is not None:
@@ -1332,7 +1344,6 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
         "compare": bh_compare,
         "has_bh": has_bh,
         "bh_pts": len(bh_pts),
-        "diag": str(bh_data.get("diag") or ""),
         "elapsed_s": round(time.monotonic() - t0, 1),
     }
 
@@ -1488,7 +1499,7 @@ def render_history_page(
         desc_esc = html.escape(desc[:110])
         save_badge = f'<span class="badge pill-green">Save ₹{save_amt:,}</span>' if save_amt > 0 else ""
         copy_btn = (
-            f'<button class="cp-btn" onclick="copyCode({json.dumps(code)})">Copy</button>'
+            f'<button class="cp-btn" type="button" data-copy="{html.escape(code, quote=True)}">Copy</button>'
             if code and code.upper() not in ("OFFER", "BANK", "BANKOFFER")
             else ""
         )
@@ -1530,7 +1541,7 @@ def render_history_page(
         compare_cards.append(
             f'<div class="cp-row"><div class="cp-info"><div class="cp-head"><span class="cp-code">{st_n}</span>'
             f'<span class="num" style="font-weight:800;color:var(--green)">₹{pr_v:,}</span>{diff_badge}</div></div>'
-            f'<button class="cp-btn" onclick=\'openExt({json.dumps(u_v)})\'>View</button></div>'
+            f'<button class="cp-btn" type="button" data-ext="{html.escape(u_v, quote=True)}">View</button></div>'
         )
     compare_section = (
         f'<div class="card"><div class="sec-t">🔎 Compare Other Stores ({len(compare_cards)})</div>'
@@ -1747,7 +1758,7 @@ body {{
       </div>
     </div>
     <div class="chart-box" id="chartBox">
-      <svg class="chart-svg" id="chartSvg" viewBox="0 0 360 216" preserveAspectRatio="none"></svg>
+      <svg class="chart-svg" id="chartSvg" viewBox="0 0 360 216" preserveAspectRatio="xMidYMid meet"></svg>
     </div>
     <div class="pan-track" id="panTrack" title="Drag to scroll timeline">
       <div class="pan-rail"><div class="pan-thumb" id="panThumb"></div></div>
@@ -1793,29 +1804,53 @@ document.addEventListener("DOMContentLoaded", () => {{
   if (DATA.needAsync) loadAsyncHistory();
 }});
 
+let _toastTm = 0;
 function showToast(msg) {{
   const t = document.getElementById("toast");
   t.textContent = msg; t.classList.add("show");
-  setTimeout(() => t.classList.remove("show"), 1600);
+  clearTimeout(_toastTm);
+  _toastTm = setTimeout(() => t.classList.remove("show"), 1800);
 }}
-function copyCode(code) {{
-  if (navigator.clipboard && navigator.clipboard.writeText) {{
-    navigator.clipboard.writeText(code).catch(() => {{}});
+function escHtml(s) {{
+  return String(s ?? "").replace(/[&<>"']/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[c]));
+}}
+async function copyCode(code) {{
+  let ok = false;
+  try {{
+    if (navigator.clipboard && navigator.clipboard.writeText) {{
+      await navigator.clipboard.writeText(code);
+      ok = true;
+    }}
+  }} catch (e) {{}}
+  if (!ok) {{
+    try {{
+      const ta = document.createElement("textarea");
+      ta.value = code; ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.focus(); ta.select();
+      ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+    }} catch (e2) {{}}
   }}
   if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
-  showToast("Copied " + code);
+  showToast(ok ? ("Copied " + code) : "Copy failed — select code manually");
 }}
 function openExt(u) {{
-  if (tg && tg.openLink) tg.openLink(u);
-  else window.open(u, "_blank", "noopener");
+  if (!u || !/^https?:\/\//i.test(u)) return;
+  try {{ if (tg && tg.openLink) return tg.openLink(u); }} catch (e) {{}}
+  window.open(u, "_blank", "noopener");
 }}
 function openBuy() {{
-  if (tg && tg.openLink) tg.openLink(DATA.buyUrl);
-  else window.open(DATA.buyUrl, "_blank", "noopener");
+  openExt(DATA.buyUrl);
 }}
+document.addEventListener("click", (e) => {{
+  const cp = e.target.closest("[data-copy]");
+  if (cp) {{ copyCode(cp.getAttribute("data-copy") || ""); return; }}
+  const ex = e.target.closest("[data-ext]");
+  if (ex) {{ openExt(ex.getAttribute("data-ext") || ""); }}
+}});
 
 // ==================== SMOOTH ZOOM + PAN + SCRUB ENGINE ====================
-const W = 360, H = 216, PL = 46, PR = 12, PT = 14, PB = 24;
+const W = 360, H = 216, PL = 54, PR = 12, PT = 14, PB = 24;
 let basePts = [];
 let visPts = [];
 let curDays = 0;
@@ -1884,12 +1919,14 @@ function setRangeDays(days) {{
     for (let i = allPts.length - 1; i >= 0; i--) {{
       if (allPts[i].t < cut) {{ prevPt = allPts[i]; break; }}
     }}
-    if (prevPt) {{
+    if (prevPt && inside.length >= 1) {{
       const dCut = new Date(cut);
       const lblCut = days === 1
         ? dCut.toLocaleTimeString("en-IN", {{hour: "2-digit", minute: "2-digit", hour12: true}})
         : dCut.toLocaleDateString("en-IN", {{day: "2-digit", month: "short"}});
       pts = [{{...prevPt, t: cut, lbl: lblCut}}, ...inside];
+    }} else if (prevPt) {{
+      pts = [{{...prevPt, t: cut}}, {{...prevPt, t: now}}];
     }} else if (inside.length >= 1) {{
       pts = inside;
     }} else {{
@@ -1974,8 +2011,7 @@ async function loadAsyncHistory() {{
         if (bw) bw.innerHTML = '<span class="badge pill-green">⚡ Full History</span>';
         setTimeout(() => {{ box.style.display = "none"; }}, 1200);
       }} else {{
-        const dg = d.diag ? ` · ${{d.diag}}` : "";
-        txt.textContent = `⚠️ Archive empty (${{totalS}}s${{dg}}) — tap to retry`;
+        txt.textContent = `⚠️ Archive empty (${{totalS}}s) — tap to retry`;
         bar.style.background = "#f59e0b";
         box.style.cursor = "pointer";
         box.onclick = () => {{ box.onclick = null; bar.style.background = ""; loadAsyncHistory(); }};
@@ -1984,6 +2020,8 @@ async function loadAsyncHistory() {{
     }} else {{
       txt.textContent = `⚠️ Archive empty (${{totalS}}s) — tap to retry`;
       bar.style.background = "#f59e0b";
+      box.style.cursor = "pointer";
+      box.onclick = () => {{ box.onclick = null; bar.style.background = ""; loadAsyncHistory(); }};
     }}
   }} catch (e) {{
     clearInterval(iv);
@@ -2128,9 +2166,9 @@ function scrubAt(clientX) {{
 function updateTip(p) {{
   if (!p) return;
   const tip = document.getElementById("tip");
-  const payPart = (p.fp > 0 && p.fp !== p.sp) ? ` <span style="color:var(--green)">(Pay ₹${{p.fp.toLocaleString("en-IN")}})</span>` : "";
-  const ccPart = p.cc ? ` · <span style="color:#fbbf24">🎟️ ${{p.cc}}</span>` : "";
-  tip.innerHTML = `<span class="num"><b style="color:#fff">₹${{p.sp.toLocaleString("en-IN")}}</b>${{payPart}}${{ccPart}}</span><span style="color:var(--muted);margin-left:auto">${{p.lbl}}</span>`;
+  const payPart = (p.fp > 0 && p.fp !== p.sp) ? ` <span style="color:var(--green)">(Pay ₹${{Number(p.fp).toLocaleString("en-IN")}})</span>` : "";
+  const ccPart = p.cc ? ` · <span style="color:#fbbf24">🎟️ ${{escHtml(p.cc)}}</span>` : "";
+  tip.innerHTML = `<span class="num"><b style="color:#fff">₹${{Number(p.sp).toLocaleString("en-IN")}}</b>${{payPart}}${{ccPart}}</span><span style="color:var(--muted);margin-left:auto">${{escHtml(p.lbl)}}</span>`;
 }}
 
 // Touch pinch-to-zoom + smooth drag pan + double-tap zoom + mouse wheel
@@ -2224,6 +2262,7 @@ function updateTip(p) {{
     }}
     pinching = false; dragging = false;
   }});
+  svg.addEventListener("touchcancel", () => {{ pinching = false; dragging = false; }});
 
   // Mouse pan / scrub / wheel zoom (desktop)
   let mDown = false;
@@ -2270,6 +2309,7 @@ function updateTip(p) {{
     if (trackDrag) scrollToTrackX(e.clientX);
   }});
   track.addEventListener("pointerup", () => {{ trackDrag = false; }});
+  track.addEventListener("pointercancel", () => {{ trackDrag = false; }});
 }})();
 </script>
 </body>
@@ -2420,9 +2460,14 @@ function esc(s) {{
   return String(s || "").replace(/[&<>"']/g, m => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[m]));
 }}
 function openBuy(u) {{
-  if (tg && tg.openLink) tg.openLink(u);
-  else window.open(u, "_blank", "noopener");
+  if (!u || !/^https?:\/\//i.test(u)) return;
+  try {{ if (tg && tg.openLink) return tg.openLink(u); }} catch (e) {{}}
+  window.open(u, "_blank", "noopener");
 }}
+document.addEventListener("click", e => {{
+  const b = e.target.closest("[data-buy]");
+  if (b) openBuy(b.getAttribute("data-buy") || "");
+}});
 function buildTabs() {{
   const counts = {{ all: DATA.items.length, ajio: 0, myntra: 0, flipkart: 0, amazon: 0 }};
   DATA.items.forEach(it => {{ if (counts[it.plat] !== undefined) counts[it.plat]++; }});
@@ -2474,7 +2519,7 @@ function renderList() {{
       </div>
       <div class="p-acts">
         <a class="btn btn-hist" href="${{esc(it.hist)}}">📈 History</a>
-        <button class="btn btn-buy" onclick='openBuy(${{JSON.stringify(it.buy)}})'>🛒 Buy</button>
+        <button class="btn btn-buy" type="button" data-buy="${{esc(it.buy)}}">🛒 Buy</button>
       </div>
     </div>`;
   }}).join("");
