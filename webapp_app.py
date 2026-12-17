@@ -1255,8 +1255,10 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 matched = []
                 for it in raw_items:
                     sz_list = [str(x).upper() for x in (it.get("sizes") or []) if str(x).strip()]
-                    if size_f and size_f not in ("ANY", "ALL") and sz_list and size_f not in sz_list:
-                        continue
+                    if size_f and size_f not in ("ANY", "ALL") and sz_list:
+                        want_sz = [tok for tok in re.split(r'[\s,]+', size_f) if tok]
+                        if want_sz and not any(ws in sz_list for ws in want_sz):
+                            continue
                     if brand_f and str(it.get("brand") or "").strip().lower() != brand_f:
                         continue
                     has_cpn = int(it.get("coupon_savings") or 0) > 0 or bool(it.get("coupon_status")) or bool(it.get("coupon_code"))
@@ -1624,7 +1626,7 @@ const S = {
   detailAnScope: 'auto',
   detailAnTab: 'all',
   sq: '', smin: '', smax: '', ssz: '', ssort: 'prce-asc', scpn: false, sbrand: '',
-  sres: null, sloading: false,
+  sres: null, sresAll: [], sloading: false, pvCoupons: [],
   lrange: 'today', ldate: '', lflt: 'all', lq: '', lpage: 1, luid: 0, luidName: '',
   ldata: null, lloading: false,
   admSub: 'keys',
@@ -2172,7 +2174,7 @@ function viewSearch() {
     ${S.sloading ? '<div class="empty">Searching Ajio live catalog...</div>' : !sr ? '<div class="empty">Keyword daalke <b>Search</b> dabao.</div>' : !sr.items.length ? '<div class="empty">Koi item match nahi hua. Filter loose karke try karo.</div>' : `
       ${sr.items.map((it, idx) => `
         <div class="dcard" style="cursor:default">
-          <div class="dthumb" style="cursor:pointer" data-act="previewSearchItem" data-sidx="${idx}">
+          <div class="dthumb" style="cursor:pointer" data-act="openSearchFull" data-sidx="${idx}">
             ${it.img ? `<img src="${esc(it.img)}" loading="lazy" alt="">` : '<span style="font-size:20px">🛍️</span>'}
             <span class="dplat">AJIO</span>
           </div>
@@ -2181,7 +2183,7 @@ function viewSearch() {
               <span class="dbrand">${esc(it.brand || 'AJIO')}</span>
               ${it.coupon ? `<span class="fresh">🎟️ ${esc(it.coupon)}</span>` : ''}
             </div>
-            <div class="dtitle" style="cursor:pointer" data-act="previewSearchItem" data-sidx="${idx}">${esc(it.title)}</div>
+            <div class="dtitle" style="cursor:pointer" data-act="openSearchFull" data-sidx="${idx}">${esc(it.title)}</div>
             <div class="dprow">
               <div class="dprices">
                 <span class="pnow">${inr(it.price)}</span>
@@ -2190,6 +2192,7 @@ function viewSearch() {
               </div>
               <span class="netpill">Net ${inr(it.pay)}</span>
             </div>
+            ${(it.sizes || []).length ? `<div class="dsz" style="color:var(--ok)">Sizes: ${esc(it.sizes.slice(0, 7).join(', '))}${it.sizes.length > 7 ? ' +' + (it.sizes.length - 7) : ''}</div>` : ''}
             <div class="brow c2" style="margin-top:4px">
               <button class="btn sm pri" data-act="trackUrl" data-url="${esc(it.url)}">+ Track</button>
               <button class="btn sm" data-act="previewSearchItem" data-sidx="${idx}">👁️ Preview</button>
@@ -2579,6 +2582,7 @@ document.getElementById('modalBack').onclick = (e) => { if (e.target.id === 'mod
 document.addEventListener('input', (e) => {
   if (e.target.id === 'dealSearch') { S.q = e.target.value; const dl = document.getElementById('dealsList'); if (dl) dl.innerHTML = renderDealsCards(); }
   if (e.target.id === 'logDateInp') { S.ldate = e.target.value; S.lpage = 1; loadLogs(); }
+  if (e.target.id === 'ssortSel') { S.ssort = e.target.value; if (S.sres) applySearchFilters(true); }
 });
 
 document.addEventListener('click', async (e) => {
@@ -2613,7 +2617,7 @@ document.addEventListener('click', async (e) => {
   if (lflt) { S.lflt = lflt.dataset.lflt; S.lpage = 1; loadLogs(); return; }
 
   const sbrand = e.target.closest('[data-sbrand]');
-  if (sbrand) { S.sbrand = sbrand.dataset.sbrand; runAjioSearch(0); return; }
+  if (sbrand) { S.sbrand = sbrand.dataset.sbrand; if (S.sresAll.length) applySearchFilters(true); else runAjioSearch(0); return; }
 
   const admsub = e.target.closest('[data-admsub]');
   if (admsub) {
@@ -2674,6 +2678,45 @@ document.addEventListener('click', async (e) => {
     if (act === 'closeDeal') { closeDeal(); return; }
     if (act === 'buyProd') { if (actEl._holdCopied) { actEl._holdCopied = false; return; } openExt(actEl.dataset.url); return; }
 
+    if (act === 'openPvCoupons') {
+      const list = S.pvCoupons || [];
+      openModal(`🎟️ Coupons (${list.length})`, !list.length
+        ? '<div class="empty">Koi active coupon nahi mila.</div>'
+        : list.map(c => `
+          <div class="card" style="background:var(--surface2)">
+            <div class="chead">
+              <strong style="font-size:13.5px">${esc(c.code)}</strong>
+              <button class="btn sm pri" style="width:68px" data-copy="${esc(c.code)}">Copy</button>
+            </div>
+            <div style="font-size:12px;color:${c.sav > 0 || c.note === 'Free Delivery' ? 'var(--ok)' : 'var(--warn)'}">${c.sav > 0 ? 'Save ' + inr(c.sav) : esc(c.note || 'Applicable at checkout')}</div>
+            ${c.desc ? `<div style="font-size:11px;color:var(--muted)">${esc(c.desc)}</div>` : ''}
+          </div>
+        `).join(''));
+      return;
+    }
+
+    if (act === 'openSearchFull') {
+      const it = S.sres && S.sres.items && S.sres.items[Number(actEl.dataset.sidx)];
+      if (!it || !it.url) return;
+      const existing = (S.data && S.data.products || []).find(p =>
+        (it.sku && p.url && p.url.includes(it.sku)) || (p.url && p.url === it.url)
+      );
+      if (existing) {
+        openDeal(existing.id);
+        return;
+      }
+      toast('⏳ Full product & price history load ho raha hai...');
+      try {
+        const res = await api('POST', 'add', { text: it.url, url: it.url });
+        await loadData(true);
+        if (res && res.pid) openDeal(Number(res.pid));
+        else toast('Product loaded!');
+      } catch (err) {
+        toast(err.message || 'Product load fail ho gaya');
+      }
+      return;
+    }
+
     if (act === 'previewSearchItem') {
       const it = S.sres && S.sres.items && S.sres.items[Number(actEl.dataset.sidx)];
       if (!it) return;
@@ -2698,6 +2741,7 @@ document.addEventListener('click', async (e) => {
       try {
         const pv = await api('POST', 'search/preview', { url: it.url });
         const cList = pv.coupons || [];
+        S.pvCoupons = cList;
         openModal(pv.brand ? `${pv.brand} · ${pv.platform.toUpperCase()}` : mTitle, `
           <div style="display:flex;gap:12px;align-items:flex-start">
             <div class="dthumb" style="width:88px;height:110px">
@@ -2724,30 +2768,17 @@ document.addEventListener('click', async (e) => {
               ${pv.best_coupon ? `<button class="mpill" style="border:none;cursor:pointer" data-copy="${esc(pv.best_coupon)}">${esc(pv.best_coupon)} 📋</button>` : '<span class="mpill">No Coupon</span>'}
             </div>
             <div class="bill">
-              <div class="brow-t"><span>Selling Price</span><b>${inr(pv.price)}</b></div>
-              ${pv.coupon_sav > 0 ? `<div class="brow-t"><span>Coupon (${esc(pv.best_coupon)})</span><b style="color:var(--ok)">-${inr(pv.coupon_sav)}</b></div>` : ''}
-              <div class="brow-t"><span>Delivery Fee</span><b>${pv.deliv > 0 ? inr(pv.deliv) : 'FREE'}</b></div>
-              ${pv.pfee > 0 ? `<div class="brow-t"><span>Platform Fee</span><b>${inr(pv.pfee)}</b></div>` : ''}
-              <div class="brow-t tot"><span>FINAL PAYABLE</span><b>${inr(pv.pay)}</b></div>
+              <div class="bline"><span>Selling Price</span><b>${inr(pv.price)}</b></div>
+              ${pv.coupon_sav > 0 ? `<div class="bline ok"><span>Coupon (${esc(pv.best_coupon)})</span><b>-${inr(pv.coupon_sav)}</b></div>` : ''}
+              <div class="bline"><span>Delivery Fee</span><b>${pv.deliv > 0 ? inr(pv.deliv) : 'FREE'}</b></div>
+              <div class="bline"><span>Platform Fee</span><b>${pv.pfee > 0 ? inr(pv.pfee) : 'FREE'}</b></div>
+              <div class="btot"><span>FINAL PAYABLE</span><span>${inr(pv.pay)}</span></div>
             </div>
           </div>
-          ${cList.length ? `
-            <div style="display:flex;flex-direction:column;gap:6px">
-              <div class="ctitle">🎟️ Active Coupons (${cList.length})</div>
-              ${cList.slice(0, 5).map(c => `
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 9px;border-radius:var(--rs);background:var(--surface2);border:1px solid var(--border)">
-                  <div style="min-width:0">
-                    <div style="font-size:12px;font-weight:900">${esc(c.code)} <span style="color:${c.sav > 0 ? 'var(--ok)' : 'var(--warn)'}">· ${c.sav > 0 ? 'Save ' + inr(c.sav) : esc(c.note || 'Checkout')}</span></div>
-                    ${c.desc ? `<div style="font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(c.desc)}</div>` : ''}
-                  </div>
-                  <button class="btn sm pri" style="width:58px;flex-shrink:0" data-copy="${esc(c.code)}">Copy</button>
-                </div>
-              `).join('')}
-            </div>
-          ` : ''}
-          <div class="brow c2">
-            <button class="btn pri" data-act="trackUrl" data-url="${esc(pv.url)}">+ Track & Set Alert</button>
-            <button class="btn" data-act="buyProd" data-url="${esc(pv.buy)}">🛒 Buy Now</button>
+          <div class="brow ${cList.length ? 'c3' : 'c2'}">
+            <button class="btn pri" data-act="trackUrl" data-url="${esc(pv.url)}">+ Track</button>
+            ${cList.length ? `<button class="btn" data-act="openPvCoupons">🎟️ Cpn (${cList.length})</button>` : ''}
+            <button class="btn" data-act="buyProd" data-url="${esc(pv.buy)}">🛒 Buy</button>
           </div>
         `);
       } catch (err) {
@@ -2960,7 +2991,7 @@ document.addEventListener('click', async (e) => {
       return;
     }
 
-    if (act === 'toggleSearchCpn') { S.scpn = !S.scpn; renderMain(); return; }
+    if (act === 'toggleSearchCpn') { S.scpn = !S.scpn; if (S.sres) applySearchFilters(true); else renderMain(); return; }
     if (act === 'runAjioSearch') { S.sbrand = ''; await runAjioSearch(0); return; }
     if (act === 'loadMoreAjio') { await runAjioSearch((S.sres && S.sres.next_page) || 1); return; }
     if (act === 'trackUrl') {
@@ -3115,6 +3146,33 @@ document.addEventListener('click', async (e) => {
   }
 });
 
+function applySearchFilters(doRender = true) {
+  if (!S.sres) return;
+  const minP = Number(S.smin || 0);
+  const maxP = Number(S.smax || 0);
+  const wantSz = (S.ssz || '').trim().toUpperCase().split(/[\s,]+/).filter(x => x && x !== 'ANY' && x !== 'ALL');
+  const brandF = (S.sbrand || '').trim().toLowerCase();
+  let list = [...(S.sresAll || S.sres.items || [])];
+  list = list.filter(it => {
+    const pr = Number(it.price || 0);
+    if (minP > 0 && pr < minP) return false;
+    if (maxP > 0 && pr > maxP) return false;
+    if (brandF && String(it.brand || '').trim().toLowerCase() !== brandF) return false;
+    if (S.scpn && !(Number(it.sav || 0) > 0 || (it.coupon && String(it.coupon).trim()))) return false;
+    if (wantSz.length && (it.sizes || []).length) {
+      const szU = it.sizes.map(s => String(s).toUpperCase());
+      if (!wantSz.some(ws => szU.includes(ws))) return false;
+    }
+    return true;
+  });
+  if (S.ssort === 'prce-asc') list.sort((a, b) => Number(a.price || 0) - Number(b.price || 0));
+  else if (S.ssort === 'prce-desc') list.sort((a, b) => Number(b.price || 0) - Number(a.price || 0));
+  else if (S.ssort === 'discount-desc') list.sort((a, b) => (Number(b.off || 0) - Number(a.off || 0)) || (Number(a.price || 0) - Number(b.price || 0)));
+  else if (S.ssort === 'deal') list.sort((a, b) => (Number(a.pay || a.price || 0) - Number(b.pay || b.price || 0)) || (Number(b.off || 0) - Number(a.off || 0)));
+  S.sres = { ...S.sres, items: list };
+  if (doRender && S.tab === 'search') renderMain();
+}
+
 async function runAjioSearch(startPage) {
   const qEl = document.getElementById('sqInp');
   if (qEl) S.sq = qEl.value.trim();
@@ -3140,17 +3198,20 @@ async function runAjioSearch(startPage) {
       brand: S.sbrand,
       start_page: startPage
     });
-    if (startPage > 0 && S.sres) {
-      const seen = new Set((S.sres.items || []).map(x => x.sku || x.url));
-      const merged = [...(S.sres.items || [])];
+    if (startPage > 0 && S.sresAll.length) {
+      const seen = new Set(S.sresAll.map(x => x.sku || x.url));
+      const merged = [...S.sresAll];
       for (const it of (r.items || [])) {
         const k = it.sku || it.url;
         if (!seen.has(k)) { seen.add(k); merged.push(it); }
       }
+      S.sresAll = merged;
       S.sres = { ...r, items: merged };
     } else {
-      S.sres = r;
+      S.sresAll = [...(r.items || [])];
+      S.sres = { ...r, items: [...S.sresAll] };
     }
+    applySearchFilters(false);
   } catch (e) {
     toast(e.message || 'Search failed');
   } finally {
