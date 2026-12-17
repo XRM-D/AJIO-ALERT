@@ -121,7 +121,7 @@ def _rotate_keys(keys: List[str]) -> List[str]:
             seen.add(kk)
             clean.append(kk)
     if not clean:
-        env_k = os.getenv("SCRAPERAPI_KEY", "").strip()
+        env_k = (os.getenv("SCRAPERAPI_KEY") or os.getenv("SCRAPER_API_KEY") or "").strip()
         if env_k:
             for part in re.split(r"[\s,;]+", env_k):
                 if part.strip() and part.strip() not in seen:
@@ -1230,8 +1230,16 @@ async def _fetch_via_scraperapi(
                 params=params,
                 headers=base_headers if send_hdrs else None,
             )
-            if resp.status_code in (401, 403, 429):
-                return None, f"{label}: HTTP {resp.status_code} (key limit/auth)"
+            if resp.status_code == 401:
+                _KEY_LAST_REMAINING[scraperapi_key] = 0
+                return None, f"{label}: HTTP 401 (key invalid/exhausted)"
+            if resp.status_code == 403:
+                _b_low = (resp.text or "")[:600].lower()
+                if any(w in _b_low for w in ("credit", "exhaust", "plan", "limit", "suspended")):
+                    _KEY_LAST_REMAINING[scraperapi_key] = 0
+                return None, f"{label}: HTTP 403 (key limit/auth)"
+            if resp.status_code == 429:
+                return None, f"{label}: HTTP 429 (rate limit)"
             if resp.status_code != 200:
                 last_err = f"{label}: HTTP {resp.status_code}"
                 continue
@@ -1419,7 +1427,8 @@ async def verify_ajio_cart_coupons(
     if ck_hdr:
         headers["Cookie"] = ck_hdr
 
-    targets: List[Optional[str]] = [None] + [px for px in (proxies or [])[:1] if px]
+    px_targets = [px for px in (proxies or [])[:2] if px]
+    targets: List[Optional[str]] = px_targets + [None]
     for px in targets:
         try:
             client_kw: Dict[str, Any] = {"timeout": 3.5, "follow_redirects": True}
@@ -1552,14 +1561,6 @@ async def fetch_ajio_product(
     sapi_err = ""
     for key in ([k for k in key_list if _KEY_LAST_REMAINING.get(k, 1) > 0] or key_list):
         before_rem = _KEY_LAST_REMAINING.get(key)
-        if before_rem is None:
-            try:
-                pre = {'ok': False}
-                if pre.get("ok"):
-                    before_rem = int(pre["remaining"])
-                    _KEY_LAST_REMAINING[key] = before_rem
-            except Exception:
-                pass
 
         res, err = await _fetch_via_scraperapi(sku, resolved_url, key, cookies)
         if res and res.get("current_price", 0) > 0:
@@ -1569,24 +1570,20 @@ async def fetch_ajio_product(
             _a_cnt = _AJIO_KEY_RECONCILE_CTR.get(raw_k, 0) + 1
             _AJIO_KEY_RECONCILE_CTR[raw_k] = _a_cnt
             _est_a = int(res.get("credits_used") or 1)
-            if before_rem is None or (_a_cnt % 20 == 0) or before_rem < 100:
-                try:
-                    post = {'ok': False}
-                    if post.get("ok"):
-                        after_rem = int(post["remaining"])
-                        res["credits_remaining"] = after_rem
-                        res["credits_limit"] = int(post["limit"])
-                        if before_rem is not None and before_rem >= after_rem:
-                            delta = before_rem - after_rem
-                            if delta > 0:
-                                res["credits_used"] = max(_est_a, delta)
-                        _KEY_LAST_REMAINING[raw_k] = after_rem
-                except Exception:
-                    pass
-            else:
+            if before_rem is not None:
                 after_rem = max(0, int(before_rem) - _est_a)
                 res["credits_remaining"] = after_rem
                 _KEY_LAST_REMAINING[raw_k] = after_rem
+            if before_rem is None or (_a_cnt % 20 == 0) or (before_rem is not None and before_rem < 100):
+                async def _bg_reconcile_ajio(_rk=raw_k):
+                    try:
+                        await asyncio.wait_for(check_scraperapi_key_detail(_rk), timeout=4.0)
+                    except Exception:
+                        pass
+                try:
+                    asyncio.create_task(_bg_reconcile_ajio())
+                except Exception:
+                    pass
             if verify_cart and res.get("first_in_stock_variant_sku"):
                 try:
                     cv = await asyncio.wait_for(
@@ -1904,6 +1901,8 @@ def _parse_ajio_search_json(
     total_on_ajio = _parse_int(pagination.get("totalResults")) or len(raw_products)
 
     items: List[Dict[str, Any]] = []
+    relaxed_items: List[Dict[str, Any]] = []
+    fallback_items: List[Dict[str, Any]] = []
     seen_skus = set()
 
     for prod in raw_products:
@@ -1934,10 +1933,12 @@ def _parse_ajio_search_json(
 
         if price <= 0:
             continue
-        if min_price > 0 and price < min_price:
-            continue
-        if max_price > 0 and price > max_price:
-            continue
+        eff_p = offer_price if (0 < offer_price < price) else price
+        in_price_range = True
+        if min_price > 0 and price < min_price and eff_p < min_price:
+            in_price_range = False
+        if max_price > 0 and price > max_price and eff_p > max_price:
+            in_price_range = False
 
         disc_pct = _parse_int(prod.get("discountPercent"))
         if disc_pct <= 0 and mrp > price:
@@ -1952,11 +1953,36 @@ def _parse_ajio_search_json(
         color = raw_col.replace("-", " ").strip().title() if raw_col else ""
 
         seg_txt = _clean_html_text(str(prod.get("segmentNameText") or prod.get("gender") or ""))
-        if query and not _matches_strict_query(query, brand, title, color, brick_txt, seg_txt):
-            continue
+        strict_ok = (not query) or _matches_strict_query(query, brand, title, color, brick_txt, seg_txt)
+        q_gen = _detect_query_gender((query or "").lower()) if query else ""
+        hay_g = f" {brand} {title} {brick_txt} {seg_txt} ".lower()
+        gender_ok = True
+        if q_gen == "men" and re.search(r"\b(?:women|womens|woman|ladies|female|girl|girls)\b", hay_g):
+            gender_ok = False
+        elif q_gen == "women" and re.search(r"(?<!wo)\b(?:men|mens|man|male|gents|boy|boys)\b", hay_g):
+            gender_ok = False
 
         coupon_savings = (price - offer_price) if (0 < offer_price < price) else 0
         coupon_status = str(prod.get("couponStatus") or "").strip()
+        coupon_code = str(
+            prod.get("couponCode")
+            or prod.get("voucherCode")
+            or (off_obj.get("couponCode") if isinstance(off_obj, dict) else "")
+            or ""
+        ).strip()
+        prod_sizes = []
+        for sz_key in ("sizes", "availableSizes", "variantOptions"):
+            sv = prod.get(sz_key)
+            if isinstance(sv, list):
+                for entry in sv:
+                    if isinstance(entry, dict):
+                        sn = str(entry.get("size") or entry.get("name") or entry.get("scDisplaySize") or "").strip()
+                        if sn and entry.get("stock", {}).get("stockLevelStatus", "inStock") != "outOfStock":
+                            prod_sizes.append(sn)
+                    elif isinstance(entry, str) and entry.strip():
+                        prod_sizes.append(entry.strip())
+                if prod_sizes:
+                    break
 
         img_url = ""
         for img_list in (prod.get("images"), prod.get("extraImages")):
@@ -1995,7 +2021,7 @@ def _parse_ajio_search_json(
         rating_str = f"{float(rating):.1f}" if rating not in (None, "", 0, "0") else ""
         rating_cnt = _parse_int(prod.get("ratingCount"))
 
-        items.append({
+        item_obj = {
             "sku": sku,
             "brand": brand,
             "title": title,
@@ -2003,14 +2029,28 @@ def _parse_ajio_search_json(
             "mrp": mrp,
             "discount_pct": disc_pct,
             "offer_price": offer_price,
+            "coupon_code": coupon_code,
             "coupon_savings": coupon_savings,
             "coupon_status": coupon_status,
+            "sizes": list(dict.fromkeys(prod_sizes))[:12],
             "color": color,
             "image_url": img_url,
             "url": full_url,
             "rating": rating_str,
             "rating_count": rating_cnt,
-        })
+        }
+        if strict_ok and in_price_range:
+            items.append(item_obj)
+        elif gender_ok and in_price_range:
+            relaxed_items.append(item_obj)
+        elif gender_ok:
+            fallback_items.append(item_obj)
+
+    if not items:
+        if relaxed_items:
+            items = relaxed_items
+        elif fallback_items:
+            items = fallback_items
 
     all_scanned_prices = []
     for prod in raw_products:

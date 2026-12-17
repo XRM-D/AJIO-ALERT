@@ -1242,6 +1242,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                         min_price=min_p,
                         max_price=max_p,
                         page_size=45,
+                        sort_by=sort_by,
                         scraperapi_keys=keys_now,
                         proxies=px_now,
                         start_page=start_page,
@@ -1256,7 +1257,11 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 for it in raw_items:
                     sz_list = [str(x).upper() for x in (it.get("sizes") or []) if str(x).strip()]
                     if size_f and size_f not in ("ANY", "ALL") and sz_list:
-                        want_sz = [tok for tok in re.split(r'[\s,]+', size_f) if tok]
+                        _sz_eq = {"38": ("38", "S"), "39": ("39", "M"), "40": ("40", "M", "L"), "42": ("42", "L"), "44": ("44", "XL"), "46": ("46", "XXL"), "S": ("S", "38"), "M": ("M", "39", "40"), "L": ("L", "40", "42"), "XL": ("XL", "44"), "XXL": ("XXL", "46")}
+                        want_sz = []
+                        for tok in re.split(r'[\s,]+', size_f):
+                            if tok:
+                                want_sz.extend(_sz_eq.get(tok, (tok,)))
                         if want_sz and not any(ws in sz_list for ws in want_sz):
                             continue
                     if brand_f and str(it.get("brand") or "").strip().lower() != brand_f:
@@ -3155,8 +3160,9 @@ function applySearchFilters(doRender = true) {
   let list = [...(S.sresAll || S.sres.items || [])];
   list = list.filter(it => {
     const pr = Number(it.price || 0);
-    if (minP > 0 && pr < minP) return false;
-    if (maxP > 0 && pr > maxP) return false;
+    const py = Number(it.pay || pr);
+    if (minP > 0 && pr < minP && py < minP) return false;
+    if (maxP > 0 && pr > maxP && py > maxP) return false;
     if (brandF && String(it.brand || '').trim().toLowerCase() !== brandF) return false;
     if (S.scpn && !(Number(it.sav || 0) > 0 || (it.coupon && String(it.coupon).trim()))) return false;
     if (wantSz.length && (it.sizes || []).length) {
