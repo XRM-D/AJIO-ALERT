@@ -23,6 +23,8 @@ AJIO_URL_REGEX = re.compile(
 # Stores last raw Ajio API response keys for /debug_last
 LAST_RAW_DEBUG: Dict[str, Any] = {}
 _KEY_LAST_REMAINING: Dict[str, int] = {}  # Tracks real ScraperAPI credit delta (0-cost /account)
+_KEY_COOLDOWN: Dict[str, float] = {}      # 10-min cooldown for keys returning HTTP 401/403
+_AJIO_INFLIGHT_TASKS: Dict[str, asyncio.Future] = {}  # Deduplicate concurrent identical PDP scrapes
 
 
 def _estimate_sapi_credits(params: Dict[str, Any], resp_headers: Optional[Any] = None, endpoint: str = "") -> int:
@@ -1302,8 +1304,10 @@ async def _fetch_via_scraperapi(
             )
             if resp.status_code == 401:
                 _KEY_LAST_REMAINING[scraperapi_key] = 0
+                _KEY_COOLDOWN[scraperapi_key] = time.time() + 600
                 return None, f"{label}: HTTP 401 (key invalid/exhausted)"
             if resp.status_code == 403:
+                _KEY_COOLDOWN[scraperapi_key] = time.time() + 600
                 _b_low = (resp.text or "")[:600].lower()
                 if any(w in _b_low for w in ("credit", "exhaust", "plan", "limit", "suspended")):
                     _KEY_LAST_REMAINING[scraperapi_key] = 0
@@ -1630,7 +1634,8 @@ async def fetch_ajio_product(
             return res
 
     sapi_err = ""
-    for key in ([k for k in key_list if _KEY_LAST_REMAINING.get(k, 1) > 0] or key_list):
+    _now_ts = time.time()
+    for key in ([k for k in key_list if _KEY_LAST_REMAINING.get(k, 1) > 0 and _KEY_COOLDOWN.get(k, 0) <= _now_ts] or key_list):
         before_rem = _KEY_LAST_REMAINING.get(key)
 
         res, err = await _fetch_via_scraperapi(sku, resolved_url, key, cookies)
@@ -2318,7 +2323,9 @@ async def search_ajio_products(
 
     errors: List[str] = []
     client = _get_http_client()
-    keys = [k.strip() for k in (scraperapi_keys or []) if k and k.strip()]
+    _raw_sk = [k.strip() for k in (scraperapi_keys or []) if k and k.strip()]
+    _now_sk = time.time()
+    keys = [k for k in _raw_sk if _KEY_LAST_REMAINING.get(k, 1) > 0 and _KEY_COOLDOWN.get(k, 0) <= _now_sk] or _raw_sk
 
     first_parsed: Optional[Dict[str, Any]] = None
     win_backend: Optional[Dict[str, Any]] = None
@@ -2326,11 +2333,11 @@ async def search_ajio_products(
 
     # 1. Fetch first page (or ALL pages in parallel when fast tier is warm!) for minimum live latency
     _tiers = [
-        ("sapi_ajio_search", {"country_code": "in", "device_type": "desktop"}, 12.0),
-        ("sapi_ajio_search_prem", {"country_code": "in", "device_type": "desktop", "premium": "true"}, 22.0),
+        ("sapi_ajio_search_prem", {"country_code": "in", "device_type": "desktop", "premium": "true"}, 18.0),
+        ("sapi_ajio_search", {"country_code": "in", "device_type": "desktop"}, 10.0),
     ]
     _last_m = globals().get("_AJIO_SEARCH_FAST_TIER")
-    if _last_m and (time.time() - _last_m[0]) < 900 and _last_m[1] == "sapi_ajio_search_prem":
+    if _last_m and (time.time() - _last_m[0]) < 900 and _last_m[1] == "sapi_ajio_search":
         _tiers.reverse()
 
     # Parallel turbo path: if fast tier is warm and we have keys + multiple pages, fire pages concurrently right away!

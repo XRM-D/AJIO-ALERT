@@ -1238,16 +1238,37 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 keys_now = _CTX["get_keys"](db)
                 px_now = _CTX["get_proxies"](db)
                 d_cfg, free_min, p_cfg = _CTX["plat_fees"](db, "ajio", "") if "plat_fees" in _CTX else (0, 499, 23)
-                # Read live active Ajio coupons from DB products to label search offerPrice with real coupon code (zero hardcoding!)
+                # Read live active Ajio coupons + real recent SKU sizes from DB (zero hardcoding, zero fake sizes!)
                 _db_ajio_cpns = []
+                _db_sku_stock = {}
                 try:
-                    _recent_aj = db.query(Product.coupons_json).filter(Product.platform == "ajio", Product.coupons_json != "[]").order_by(Product.id.desc()).limit(12).all()
+                    _recent_aj = (
+                        db.query(Product.url, Product.coupons_json, Product.sizes_json, Product.last_checked)
+                        .filter(Product.platform == "ajio")
+                        .order_by(Product.id.desc())
+                        .limit(80)
+                        .all()
+                    )
                     _seen_c = set()
-                    for (_cj,) in _recent_aj:
-                        for _co in (json.loads(_cj or "[]") or []):
-                            if isinstance(_co, dict) and _co.get("code") and _co["code"].upper() not in _seen_c:
-                                _seen_c.add(_co["code"].upper())
-                                _db_ajio_cpns.append(_co)
+                    for (_pu, _cj, _sj, _lc) in _recent_aj:
+                        if _cj and _cj != "[]":
+                            for _co in (json.loads(_cj or "[]") or []):
+                                if isinstance(_co, dict) and _co.get("code") and _co["code"].upper() not in _seen_c:
+                                    _seen_c.add(_co["code"].upper())
+                                    _clean_co = {k: v for k, v in _co.items() if k not in ("savings", "estimated_savings", "final_price")}
+                                    _db_ajio_cpns.append(_clean_co)
+                        if _pu and _sj:
+                            _m_sk = re.search(r"/p/([A-Za-z0-9_-]+)", str(_pu))
+                            if _m_sk:
+                                _sk_k = _m_sk.group(1).lower()
+                                try:
+                                    _sd = json.loads(_sj or "{}")
+                                    if isinstance(_sd, dict) and _sd:
+                                        _in_s = [str(k).upper() for k, v in _sd.items() if bool(v)]
+                                        _oo_s = [str(k).upper() for k, v in _sd.items() if not bool(v)]
+                                        _db_sku_stock[_sk_k] = (_in_s, _oo_s, _lc)
+                                except Exception:
+                                    pass
                 except Exception:
                     pass
                 db.close()
@@ -1270,7 +1291,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                         scraperapi_keys=keys_now,
                         proxies=px_now,
                         start_page=start_page,
-                        max_pages=4 if start_page == 0 else 2,
+                        max_pages=2,
                     ).items() if k in sig_params
                 }
                 if _sc_cached_res is not None:
@@ -1285,10 +1306,20 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 elapsed_s = round(time.monotonic() - t0_s, 1)
                 raw_items = list(res.get("items") or [])
 
+                _now_utc = datetime.utcnow()
                 matched = []
                 for it in raw_items:
                     sz_list = [str(x).upper() for x in (it.get("sizes") or []) if str(x).strip()]
-                    if size_f and size_f not in ("ANY", "ALL") and sz_list:
+                    oos_list = [str(x).upper() for x in (it.get("oos_sizes") or []) if str(x).strip()]
+                    _sk_low = str(it.get("sku") or "").strip().lower()
+                    _db_st = _db_sku_stock.get(_sk_low) if _sk_low else None
+                    if not sz_list and _db_st:
+                        sz_list = list(_db_st[0])
+                        oos_list = list(_db_st[1])
+                        it["_db_sizes"] = sz_list
+                        it["_db_oos"] = oos_list
+                    _db_fresh = bool(_db_st and _db_st[2] and (_now_utc - _db_st[2]).total_seconds() < 7200)
+                    if size_f and size_f not in ("ANY", "ALL") and (sz_list or (_db_fresh and oos_list)):
                         _sz_eq = {"38": ("38", "S"), "39": ("39", "M"), "40": ("40", "M", "L"), "42": ("42", "L"), "44": ("44", "XL"), "46": ("46", "XXL"), "S": ("S", "38"), "M": ("M", "39", "40"), "L": ("L", "40", "42"), "XL": ("XL", "44"), "XXL": ("XXL", "46")}
                         want_sz = []
                         for tok in re.split(r'[\s,]+', size_f):
@@ -1314,9 +1345,8 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
 
                 out_items = []
                 for it in matched[:150]:
-                    sz_list = [str(x).upper() for x in (it.get("sizes") or []) if str(x).strip()]
-                    if not sz_list and _sz_tokens:
-                        sz_list = list(_sz_tokens)
+                    sz_list = [str(x).upper() for x in (it.get("sizes") or it.get("_db_sizes") or []) if str(x).strip()]
+                    oos_out = [str(x).upper() for x in (it.get("oos_sizes") or it.get("_db_oos") or []) if str(x).strip()]
                     p_val = int(it.get("price") or 0)
                     sav_val = int(it.get("coupon_savings") or 0)
                     if sav_val <= 0:
@@ -1329,9 +1359,14 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                     _cpn_code = str(it.get("coupon_code") or "").strip()
                     if not _cpn_code and sav_val > 0 and _db_ajio_cpns and "calc_bill" in _CTX:
                         try:
-                            _ev_b = _CTX["calc_bill"](p_val, _db_ajio_cpns, d_cfg, free_min, p_cfg)
-                            if _ev_b.get("best_coupon_code") and abs(int(_ev_b.get("best_coupon_savings") or 0) - sav_val) <= 3:
-                                _cpn_code = str(_ev_b["best_coupon_code"]).strip()
+                            _best_diff = 999999
+                            for _co in _db_ajio_cpns:
+                                _ev_1 = _CTX["calc_bill"](p_val, [_co], d_cfg, free_min, p_cfg)
+                                _s1 = int(_ev_1.get("best_coupon_savings") or 0)
+                                _d1 = abs(_s1 - sav_val)
+                                if _s1 > 0 and _d1 <= 3 and _d1 < _best_diff:
+                                    _best_diff = _d1
+                                    _cpn_code = str(_ev_1.get("best_coupon_code") or _co.get("code") or "").strip()
                         except Exception:
                             pass
                     _cpn_lbl = (
@@ -1349,7 +1384,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                         "coupon": _cpn_lbl,
                         "sav": sav_val,
                         "sizes": sz_list[:10],
-                        "oos_sizes": [str(x).upper() for x in (it.get("oos_sizes") or []) if str(x).strip()][:10],
+                        "oos_sizes": oos_out[:10],
                         "img": str(it.get("image_url") or it.get("img") or ""),
                         "url": (lambda u, sk: ("https://www.ajio.com" + u) if u.startswith("/") else (u if u.startswith("http") else (f"https://www.ajio.com/p/{sk}" if sk else "")))(str(it.get("url") or it.get("pdp_url") or "").strip(), str(it.get("sku") or "").strip()),
                     })
@@ -2000,36 +2035,42 @@ function closeDeal() {
 async function openSearchDetail(it, forceRefresh = false) {
   if (!it || !it.url) return;
   S.detailPid = null;
-  S.pvCache = S.pvCache || {};
-  const cached = (!forceRefresh && S.pvCache[it.url] && (Date.now() - S.pvCache[it.url].t) < 120000)
-    ? S.pvCache[it.url].d : null;
-  S.detailSearch = { item: it, loading: !cached, pv: cached, err: '' };
-  S.pvCoupons = (cached && cached.coupons) || [];
-  S.pvImages = cached
-    ? ((cached.images && cached.images.length) ? cached.images : (cached.img ? [cached.img] : []))
-    : (it.img ? [it.img] : []);
+  S.detailSearch = { item: it, loading: true, pv: null, err: '' };
+  S.pvCoupons = [];
+  S.pvImages = it.img ? [it.img] : [];
 
   const sh = document.getElementById('detailSheet');
   sh.classList.remove('hide');
   sh.scrollTop = 0;
   renderSearchDetailSheet(true);
 
-  if (cached) return;
   const _myPvId = (S.pvReqId = (S.pvReqId || 0) + 1);
   try {
-    const pv = await api('POST', 'search/preview', { url: it.url });
-    S.pvCache[it.url] = { t: Date.now(), d: pv };
+    const res = await api('POST', 'add', { text: it.url, url: it.url });
     if (S.pvReqId !== _myPvId || !S.detailSearch || S.detailSearch.item.url !== it.url) return;
-    S.detailSearch.pv = pv;
+    await loadData(true);
+    if (S.pvReqId !== _myPvId) return;
+    const pid = Number((res && res.pid) || 0);
+    if (pid > 0) {
+      S.detailSearch = null;
+      openDeal(pid);
+      return;
+    }
+    const found = (S.data && S.data.products || []).find(p =>
+      (it.sku && p.url && p.url.includes(it.sku)) || (p.url && p.url === it.url)
+    );
+    if (found) {
+      S.detailSearch = null;
+      openDeal(found.id);
+      return;
+    }
     S.detailSearch.loading = false;
-    S.detailSearch.err = '';
-    S.pvCoupons = pv.coupons || [];
-    S.pvImages = (pv.images && pv.images.length) ? pv.images : (pv.img ? [pv.img] : []);
+    S.detailSearch.err = 'Product tracked, lekin detail ID nahi mila.';
     renderSearchDetailSheet(false);
   } catch (err) {
     if (S.pvReqId !== _myPvId || !S.detailSearch || S.detailSearch.item.url !== it.url) return;
     S.detailSearch.loading = false;
-    S.detailSearch.err = err.message || 'Live data fetch fail ho gaya.';
+    S.detailSearch.err = err.message || 'Live product load fail ho gaya.';
     renderSearchDetailSheet(false);
   }
 }
@@ -2117,10 +2158,10 @@ function renderSearchDetailSheet(resetScroll = false) {
       <div class="card">
         <div class="chead">
           <span class="ctitle">🔔 Price History & Stock Alerts</span>
-          <span class="mpill">Not Tracked</span>
+          <span class="mpill">⏳ Tracking...</span>
         </div>
         <div style="font-size:11.5px;color:var(--muted);line-height:1.45">
-          Live sizes, coupons aur bill yahi load ho gaye hain. <b>+ Track</b> dabane par ye product <b>Deals</b> me save ho jayega aur <b>Price History Graph + Size/Price Alerts</b> unlock ho jayenge.
+          ⏳ Full product details, real sizes, coupons aur <b>Price History Graph</b> live load ho raha hai...
         </div>
       </div>
     </div>
@@ -2420,17 +2461,7 @@ function renderDetailSheet(resetScroll = false) {
 }
 
 /* ==================== 2. AJIO SEARCH TAB ==================== */
-const SEARCH_PRICE_PRESETS = [
-  { id: 'any', l: 'Any ₹', lo: 0, hi: 0 },
-  { id: 'u400', l: 'Under ₹400', lo: 0, hi: 400 },
-  { id: '400_500', l: '₹400–500', lo: 400, hi: 500 },
-  { id: '500_600', l: '₹500–600', lo: 500, hi: 600 },
-  { id: '600_700', l: '₹600–700', lo: 600, hi: 700 },
-  { id: '700_800', l: '₹700–800', lo: 700, hi: 800 },
-  { id: '800_900', l: '₹800–900', lo: 800, hi: 900 },
-  { id: '900_1200', l: '₹900–1200', lo: 900, hi: 1200 },
-  { id: '1200p', l: '₹1200+', lo: 1200, hi: 0 },
-];
+const SEARCH_PRICE_VALS = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500];
 const SEARCH_SORT_OPTS = [
   ['prce-asc', 'Price: Low → High ↑'],
   ['prce-desc', 'Price: High → Low ↓'],
@@ -2484,18 +2515,17 @@ function viewSearch() {
         <button class="btn pri" style="width:78px;flex-shrink:0" data-act="runAjioSearch" ${S.sloading ? 'disabled' : ''}>${S.sloading ? '...' : 'Search'}</button>
       </div>
       <div class="brow c3">
-        <input class="inp" id="sminInp" type="number" placeholder="Min ₹" value="${esc(S.smin)}">
-        <input class="inp" id="smaxInp" type="number" placeholder="Max ₹" value="${esc(S.smax)}">
+        <input class="inp" id="sminInp" type="number" placeholder="Min ₹" value="${esc(S.smin)}" data-act="focusPriceBox" data-ptgt="min" style="${S.priceTarget === 'min' ? 'border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)' : ''}">
+        <input class="inp" id="smaxInp" type="number" placeholder="Max ₹" value="${esc(S.smax)}" data-act="focusPriceBox" data-ptgt="max" style="${(S.priceTarget || 'max') === 'max' ? 'border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)' : ''}">
         <input class="inp" id="sszInp" placeholder="Size (M, 39, 9)" value="${esc(S.ssz)}">
       </div>
       <div class="chips" style="margin-top:6px">
-        ${(() => {
-          const selP = new Set(S.sprices || []);
-          return SEARCH_PRICE_PRESETS.map(pr => {
-            const isOn = pr.id === 'any' ? (selP.size === 0 && !curMin && !curMax) : selP.has(pr.id);
-            return `<button class="chip ${isOn ? 'on' : ''}" data-act="setSearchPrice" data-pid="${pr.id}">${pr.l}</button>`;
-          }).join('');
-        })()}
+        <button class="chip ${!curMin && !curMax ? 'on' : ''}" data-act="setSearchPrice" data-pval="0">Any ₹</button>
+        ${SEARCH_PRICE_VALS.map(v => {
+          const vs = String(v);
+          const isOn = (curMin === vs || curMax === vs);
+          return `<button class="chip ${isOn ? 'on' : ''}" data-act="setSearchPrice" data-pval="${v}">₹${v}</button>`;
+        }).join('')}
       </div>
       <div class="chips" id="szChipsRow" style="margin-top:5px">
         ${renderSearchSizeChips(S.sq)}
@@ -2528,7 +2558,7 @@ function viewSearch() {
               ${it.coupon ? `<span class="fresh">🎟️ ${esc(it.coupon)}</span>` : ''}
             </div>
             <div class="dtitle" style="cursor:pointer" data-act="openSearchFull" data-sidx="${idx}">${esc(it.title)}</div>
-            ${(it.sizes || []).length ? `<div class="dsz" style="color:var(--ok)">🟢 In Stock: ${esc(it.sizes.slice(0, 8).join(', '))}</div>` : ''}
+            ${(it.sizes || []).length ? `<div class="dsz" style="color:var(--ok)">🟢 In Stock: ${esc(it.sizes.slice(0, 8).join(', '))}</div>` : `<div class="dsz" style="color:var(--muted)">📏 Tap for live sizes</div>`}
             ${(it.oos_sizes || []).length ? `<div class="dsz" style="color:var(--err)">⛔ OOS: ${esc(it.oos_sizes.slice(0, 8).join(', '))}</div>` : ''}
             <div class="dprow">
               <div class="dprices">
@@ -2939,7 +2969,6 @@ document.addEventListener('input', (e) => {
     if (row) row.innerHTML = renderSearchSizeChips(S.sq);
   }
   if (e.target && (e.target.id === 'sminInp' || e.target.id === 'smaxInp')) {
-    S.sprices = [];
     if (e.target.id === 'sminInp') S.smin = e.target.value.trim();
     if (e.target.id === 'smaxInp') S.smax = e.target.value.trim();
   }
@@ -3386,28 +3415,25 @@ document.addEventListener('click', async (e) => {
     }
 
     if (act === 'toggleSearchCpn') { S.scpn = !S.scpn; if (S.sres) applySearchFilters(true); else renderMain(); return; }
+    if (act === 'focusPriceBox') {
+      S.priceTarget = actEl.dataset.ptgt === 'min' ? 'min' : 'max';
+      const mn = document.getElementById('sminInp');
+      const mx = document.getElementById('smaxInp');
+      if (mn) { mn.style.borderColor = S.priceTarget === 'min' ? 'var(--accent)' : ''; mn.style.boxShadow = S.priceTarget === 'min' ? '0 0 0 1px var(--accent)' : ''; }
+      if (mx) { mx.style.borderColor = S.priceTarget === 'max' ? 'var(--accent)' : ''; mx.style.boxShadow = S.priceTarget === 'max' ? '0 0 0 1px var(--accent)' : ''; }
+      return;
+    }
     if (act === 'setSearchPrice') {
-      const pid = actEl.dataset.pid || 'any';
-      S.sprices = Array.isArray(S.sprices) ? S.sprices : [];
-      if (pid === 'any') {
-        S.sprices = [];
+      const pv = Number(actEl.dataset.pval || 0);
+      if (!pv) {
         S.smin = '';
         S.smax = '';
       } else {
-        const idx = S.sprices.indexOf(pid);
-        if (idx >= 0) S.sprices.splice(idx, 1);
-        else S.sprices.push(pid);
-        if (!S.sprices.length) {
-          S.smin = '';
-          S.smax = '';
+        const tgt = S.priceTarget === 'min' ? 'min' : 'max';
+        if (tgt === 'min') {
+          S.smin = (S.smin === String(pv)) ? '' : String(pv);
         } else {
-          const picked = SEARCH_PRICE_PRESETS.filter(x => S.sprices.includes(x.id));
-          const los = picked.map(x => x.lo);
-          const hasOpenHi = picked.some(x => x.hi === 0);
-          const minV = Math.min(...los);
-          const maxV = hasOpenHi ? 0 : Math.max(...picked.map(x => x.hi));
-          S.smin = minV > 0 ? String(minV) : '';
-          S.smax = maxV > 0 ? String(maxV) : '';
+          S.smax = (S.smax === String(pv)) ? '' : String(pv);
         }
       }
       if (S.sres) applySearchFilters(true); else renderMain();
@@ -3621,14 +3647,8 @@ function applySearchFilters(doRender = true) {
   const baseList = [...(S.sresAll || S.sres.items || [])];
   let list = baseList.filter(it => {
     const pr = Number(it.price || 0);
-    const selBuckets = (S.sprices || []).length ? SEARCH_PRICE_PRESETS.filter(x => S.sprices.includes(x.id)) : [];
-    if (selBuckets.length) {
-      const inAny = selBuckets.some(b => (b.lo <= 0 || pr >= b.lo) && (b.hi <= 0 || pr <= b.hi));
-      if (!inAny) return false;
-    } else {
-      if (minP > 0 && pr < minP) return false;
-      if (maxP > 0 && pr > maxP) return false;
-    }
+    if (minP > 0 && pr < minP) return false;
+    if (maxP > 0 && pr > maxP) return false;
     if (brandF && String(it.brand || '').trim().toLowerCase() !== brandF) return false;
     if (S.scpn && !(Number(it.sav || 0) > 0 || (it.coupon && String(it.coupon).trim()))) return false;
     if (wantSz.length && (it.sizes || []).length) {

@@ -978,25 +978,35 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
         # --- Paid ScraperAPI Cascade (T2: SSR 1cr, T3: Premium SSR 10cr, T4: Render 5cr) ---
         api_keys = _get_active_scraperapi_keys(db) if (allow_paid and len(pts_map) < 2 and db is not None) else []
         if len(pts_map) < 2 and api_keys:
-            tiers: List[Tuple[str, Dict[str, str], float]] = [
-                ("sapi_ssr", {"follow_redirect": "true", "device_type": "desktop"}, 10.0),
-                ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "desktop"}, 12.0),
-                ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 18.0),
-            ]
-            # Adaptive fast-lane: try the last working tier first (30m TTL)
-            if _BH_BEST_TIER[0] and time.time() < _BH_BEST_TIER[1]:
-                b_idx = next((i for i, t in enumerate(tiers) if t[0] == _BH_BEST_TIER[0]), 0)
-                if b_idx > 0:
-                    tiers = tiers[b_idx:] + tiers[:b_idx]
+            if t1_tag == "200" and 15_000 <= last_len <= 120_000 and len(pts_map) < 2:
+                # Direct T1 already returned BuyHatke's client-rendered SPA shell -> skip redundant T2/T3 and go straight to render!
+                tiers: List[Tuple[str, Dict[str, str], float]] = [
+                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 16.0),
+                ]
+            else:
+                tiers = [
+                    ("sapi_ssr", {"follow_redirect": "true", "device_type": "desktop"}, 9.0),
+                    ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "desktop"}, 12.0),
+                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 16.0),
+                ]
+                # Adaptive fast-lane: try the last working tier first (30m TTL)
+                if _BH_BEST_TIER[0] and time.time() < _BH_BEST_TIER[1]:
+                    b_idx = next((i for i, t in enumerate(tiers) if t[0] == _BH_BEST_TIER[0]), 0)
+                    if b_idx > 0:
+                        tiers = tiers[b_idx:] + tiers[:b_idx]
 
             # Filter out known dead/0-credit keys immediately across both scraper & multi_scraper caches
             dead_keys_local: set = set()
             def _is_key_dead(k: str) -> bool:
                 if k in dead_keys_local:
                     return True
+                if _HIST_KEY_COOLDOWN.get(k, 0.0) > time.time():
+                    return True
                 try:
                     import scraper as _sc
                     if _sc._KEY_LAST_REMAINING.get(k, 1) <= 0:
+                        return True
+                    if getattr(_sc, "_KEY_COOLDOWN", {}).get(k, 0.0) > time.time():
                         return True
                 except Exception:
                     pass
@@ -1036,7 +1046,7 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
                 if len(pts_map) >= 2:
                     break
                 target_u = canon_url if "price-in-india-" in canon_url else entry_url
-                max_real_tries = 2 if tname == "sapi_ssr" else 1
+                max_real_tries = 2 if tname in ("sapi_ssr", "sapi_render") else 1
                 real_tries = 0
                 for ak in healthy_keys:
                     if len(pts_map) >= 2 or real_tries >= max_real_tries:
@@ -1086,6 +1096,7 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
                             real_tries += 1
                     except Exception as exc:
                         real_tries += 1
+                        _HIST_KEY_COOLDOWN[ak] = time.time() + 600.0
                         _set_tier_tag(tname, _short_err(exc))
                         logger.info("[HIST] %s failed on key ...%s: %s", tname, ak[-4:], exc)
                         continue
@@ -1323,17 +1334,26 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
                 bh_data = _dbc
         if bh_data is None:
             bh_data = {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
-            def _bg_warm_hist(_u=prod.url):
-                try:
-                    from database import SessionLocal as _SL
-                    _sdb = _SL()
+            _do_spawn = False
+            with _HIST_CACHE_LOCK:
+                if _clean_u not in _HIST_INFLIGHT:
+                    _HIST_INFLIGHT.add(_clean_u)
+                    _do_spawn = True
+            if _do_spawn:
+                def _bg_warm_hist(_u=prod.url, _ck=_clean_u):
                     try:
-                        _fetch_buyhatke_history(_u, db=_sdb, allow_paid=True)
+                        from database import SessionLocal as _SL
+                        _sdb = _SL()
+                        try:
+                            _fetch_buyhatke_history(_u, db=_sdb, allow_paid=True)
+                        finally:
+                            _sdb.close()
+                    except Exception:
+                        pass
                     finally:
-                        _sdb.close()
-                except Exception:
-                    pass
-            threading.Thread(target=_bg_warm_hist, daemon=True).start()
+                        with _HIST_CACHE_LOCK:
+                            _HIST_INFLIGHT.discard(_ck)
+                threading.Thread(target=_bg_warm_hist, daemon=True).start()
     else:
         bh_data = {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
     bh_pts = list(bh_data.get("points") or [])
