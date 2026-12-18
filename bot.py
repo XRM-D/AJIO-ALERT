@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v49 · 18 Dec 2026 · 07:47 PM IST
+# DMRX ALERT | bot.py | v50 · 18 Dec 2026 · 07:55 PM IST
 import asyncio
 import time
 import csv
@@ -10148,74 +10148,78 @@ def _fmt_pbar(pct: int, stage: str) -> str:
     return f"<code>[{bar}] {pct}%</code>\n<b>{stage}</b>"
 
 
-_GEMINI_VISION_SEM = asyncio.Semaphore(1)
+_GEMINI_VISION_SEM = asyncio.Semaphore(4)
 
 
 async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str, mime_type: str = "image/jpeg") -> dict:
     import base64
     b64 = base64.b64encode(image_bytes).decode("ascii")
-    prompt = (
-        "Read this clothing/footwear price tag photo and extract ONLY the ART / Article number digits "
-        "(usually 9 to 12 digits printed after 'ART:', e.g. 443118128009 or 443126332002). "
-        "Ignore MRP, size, color, barcode, and everything else. "
-        'Return ONLY valid JSON: {"art_no": "<digits only or empty string>"}.'
-    )
-    payload = {
-        "contents": [{
-            "parts": [
-                {"text": prompt},
-                {"inline_data": {"mime_type": mime_type or "image/jpeg", "data": b64}},
-            ]
-        }],
-        "generationConfig": {
-            "temperature": 0.0,
-            "maxOutputTokens": 512,
-            "responseMimeType": "application/json",
-        },
+    prompt = 'Extract ONLY the 9-12 digit ART/Article number from this tag. Reply JSON: {"art_no":"<digits>"}'
+    base_gen = {
+        "temperature": 0.0,
+        "maxOutputTokens": 120,
+        "responseMimeType": "application/json",
     }
+    def _make_payload(with_no_think: bool) -> dict:
+        gc = dict(base_gen)
+        if with_no_think:
+            gc["thinkingConfig"] = {"thinkingBudget": 0}
+        return {
+            "contents": [{
+                "parts": [
+                    {"text": prompt},
+                    {"inline_data": {"mime_type": mime_type or "image/jpeg", "data": b64}},
+                ]
+            }],
+            "generationConfig": gc,
+        }
+
     tried = set()
-    queue = list(_GEMINI_DEFAULT_MODELS)
+    queue = list(_GEMINI_DEFAULT_MODELS[:2])
     discovered = False
     last_err = ""
-    async with httpx.AsyncClient(timeout=25.0) as cli:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0)) as cli:
         while queue:
             mdl = queue.pop(0)
             if mdl in tried:
                 continue
             tried.add(mdl)
-            try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
-                r = await cli.post(url, json=payload, headers={"x-goog-api-key": api_key})
-                if r.status_code != 200:
-                    last_err = f"HTTP {r.status_code}: {r.text[:90]}"
-                    _record_gemini_usage(0, mdl, last_err)
-                    if r.status_code == 404 and not queue and not discovered:
-                        discovered = True
-                        for dm in await _discover_gemini_models_async(cli, api_key):
-                            if dm not in tried:
-                                queue.append(dm)
-                    continue
-                data = r.json()
-                _tok = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
-                _record_gemini_usage(_tok, mdl, "")
-                txt = _extract_gemini_text(data)
-                m = re.search(r"\{[\s\S]*?\}", txt)
-                if m:
-                    try:
-                        parsed = json.loads(m.group(0))
-                        raw_art = re.sub(r"\D", "", str(parsed.get("art_no") or ""))
-                        if re.match(r"^[4-7]\d{8,11}$", raw_art):
-                            parsed["art_no"] = raw_art
-                            return parsed
-                    except Exception:
-                        pass
-                m2 = re.search(r"\b([4-7]\d{8,11})\b", txt)
-                if m2:
-                    return {"art_no": m2.group(1), "color": "", "size": "", "mrp": 0}
-                return {"art_no": "", "error": "Tag par ART number clear nahi dikha."}
-            except Exception as exc:
-                last_err = str(exc)[:80]
-    return {"art_no": "", "error": last_err or "Gemini Vision failed"}
+            for use_nt in (True, False):
+                try:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
+                    r = await cli.post(url, json=_make_payload(use_nt), headers={"x-goog-api-key": api_key})
+                    if r.status_code == 400 and use_nt and "thinking" in (r.text or "").lower():
+                        continue
+                    if r.status_code != 200:
+                        last_err = f"HTTP {r.status_code}: {(r.text or '')[:80]}"
+                        _record_gemini_usage(0, mdl, last_err)
+                        if r.status_code == 404 and not queue and not discovered:
+                            discovered = True
+                            for dm in await _discover_gemini_models_async(cli, api_key):
+                                if dm not in tried:
+                                    queue.append(dm)
+                        break
+                    data = r.json()
+                    _tok = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
+                    _record_gemini_usage(_tok, mdl, "")
+                    txt = _extract_gemini_text(data)
+                    m = re.search(r"\{[\s\S]*?\}", txt)
+                    if m:
+                        try:
+                            parsed = json.loads(m.group(0))
+                            raw_art = re.sub(r"\D", "", str(parsed.get("art_no") or ""))
+                            if re.match(r"^[4-7]\d{8,11}$", raw_art):
+                                return {"art_no": raw_art}
+                        except Exception:
+                            pass
+                    m2 = re.search(r"\b([4-7]\d{8,11})\b", txt)
+                    if m2:
+                        return {"art_no": m2.group(1)}
+                    return {"art_no": "", "error": "Tag par number clear nahi dikha."}
+                except Exception as exc:
+                    last_err = (str(exc) or type(exc).__name__)[:80]
+                    break
+    return {"art_no": "", "error": last_err or "Timeout — dobara bhejo"}
 
 
 async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -10259,7 +10263,8 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         if has_photo:
-            tg_file = await msg.photo[-1].get_file()
+            _ph = msg.photo[-2] if len(msg.photo) >= 2 else msg.photo[-1]
+            tg_file = await _ph.get_file()
             mime_t = "image/jpeg"
         else:
             tg_file = await msg.document.get_file()
@@ -10287,12 +10292,10 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         return
 
-    await _step(55, f"🔢 <code>{art_no}</code> · 🔎 Searching…")
+    scan_s = round(time.monotonic() - t_start, 1)
+    await _step(100, f"⚡ <code>{art_no}</code> scanned ({scan_s}s) — tracking…")
     try:
-        await _step(75, f"🔎 <code>{art_no}</code> search ho raha hai…")
         await handle_text(update, context, _override_text=art_no)
-        elapsed_s = round(time.monotonic() - t_start, 1)
-        await _step(100, f"✅ Done! <code>{art_no}</code> ({elapsed_s}s)")
     except Exception as exc:
         logger.warning("Photo->num track failed: %s", exc)
         await _step(100, f"⚠️ <code>{art_no}</code> mila, par track fail hua — direct number bhejo.")
