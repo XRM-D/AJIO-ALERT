@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v55 · 18 Dec 2026 · 08:24 PM IST
+# DMRX ALERT | webapp_app.py | v57 · 18 Dec 2026 · 08:42 PM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -950,7 +950,8 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 return 200, _query_filtered_logs(db, body or {}, chat_id, is_adm)
             if method == "GET" and name == "admin/ocr_stats":
                 _require_admin(chat_id)
-                _ok = str(get_setting_str(db, "ocrspace_api_key", "") or os.getenv("OCRSPACE_API_KEY", "") or "").strip()
+                import os as _os
+                _ok = str(get_setting_str(db, "ocrspace_api_key", "") or _os.getenv("OCRSPACE_API_KEY", "") or "").strip()
                 _evs = get_diag_snapshot(80)
                 return 200, {
                     "configured": bool(_ok),
@@ -3761,7 +3762,7 @@ document.addEventListener('click', async (e) => {
     if (act === 'saveOcrKey') {
       const k = (document.getElementById('aiKeyInp')?.value || '').trim();
       await api('POST', 'admin/ocr_key', { key: k });
-      toast(k ? '✅ Gemini AI Key saved!' : '🗑️ AI Key cleared');
+      toast(k ? '✅ OCR.Space Key saved!' : '🗑️ OCR Key cleared (demo active)');
       await loadOcrStats();
       return;
     }

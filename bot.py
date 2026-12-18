@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v55 · 18 Dec 2026 · 08:24 PM IST
+# DMRX ALERT | bot.py | v57 · 18 Dec 2026 · 08:42 PM IST
 import asyncio
 import time
 import csv
@@ -7487,40 +7487,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif sub_ocr == "ocr_diag":
                 await cmd_diag(update, context)
             return
-            sub_ai = parts[1]
-            if sub_ai == "ai_menu":
-                r_h, f_h, kb = _render_ai_menu_bundle(db)
-                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
-            elif sub_ai == "ai_setkey":
-                PENDING_INPUT[chat_id] = {"mode": "gemini_key"}
-                await q.message.reply_text(
-                    "<b>🔑 PASTE GEMINI API KEY</b>\n<blockquote><b>Next message me apni Google AI Studio key (<code>AQ....</code> ya <code>AIza...</code>) paste kar do. Message auto-delete ho jayega.</b></blockquote>",
-                    parse_mode=ParseMode.HTML,
-                )
-            elif sub_ai == "ai_clearkey":
-                set_setting(db, "gemini_api_key", "")
-                r_h, f_h, kb = _render_ai_menu_bundle(db)
-                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
-            elif sub_ai == "ai_diag":
-                await cmd_diag(update, context)
-            elif sub_ai == "ai_chat":
-                PENDING_INPUT[chat_id] = {"mode": "ai_chat"}
-                await q.message.reply_text(
-                    "<b>💬 AI COPILOT CHAT ACTIVE</b>\n"
-                    "<blockquote><b>Ab kuch bhi poochho ya bol ke kaam karwao — jaise:\n"
-                    "• \"bot me kya problem hai?\"\n"
-                    "• \"sab products check karo\"\n"
-                    "• \"expired keys hatao\"\n"
-                    "• \"interval 10 min kar do\"\n"
-                    "• \"diag run karo\"\n\n"
-                    "Band karne ke liye <code>/cancel</code> bhejo ya neeche Exit dabao.</b></blockquote>",
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Exit AI Chat", callback_data="cfg:ai_exit", style="danger")]]),
-                )
-            elif sub_ai == "ai_exit":
-                PENDING_INPUT.pop(chat_id, None)
-                await q.message.reply_text("<b>✅ AI Chat mode band kar diya.</b>", parse_mode=ParseMode.HTML)
-            return
         if action == "adm":
             if not _is_admin(chat_id):
                 await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
@@ -9948,43 +9914,6 @@ async def cmd_render(update: Update, context: ContextTypes.DEFAULT_TYPE):
         db.close()
     await update.message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
 
-def _record_gemini_usage(tokens: int = 0, model: str = "", err: str = "") -> None:
-    _udb = SessionLocal()
-    try:
-        day = _ist_today_str()
-        ckey = f"gemini_calls:{day}"
-        tkey = f"gemini_tokens:{day}"
-        c_now = get_setting_int(_udb, ckey, 0) + 1
-        t_now = get_setting_int(_udb, tkey, 0) + max(0, int(tokens or 0))
-        set_setting(_udb, ckey, str(c_now))
-        set_setting(_udb, tkey, str(t_now))
-        if model:
-            set_setting(_udb, "gemini_last_model", str(model)[:48])
-        set_setting(_udb, "gemini_last_err", str(err or "")[:140])
-    except Exception:
-        pass
-    finally:
-        _udb.close()
-
-
-def _get_gemini_stats(db) -> dict:
-    key = _get_gemini_api_key(db)
-    day = _ist_today_str()
-    calls = get_setting_int(db, f"gemini_calls:{day}", 0)
-    tokens = get_setting_int(db, f"gemini_tokens:{day}", 0)
-    last_m = get_setting_str(db, "gemini_last_model", "") or "gemini-3.5-flash-lite"
-    last_e = get_setting_str(db, "gemini_last_err", "")
-    masked = (key[:4] + "•••" + key[-4:]) if len(key) >= 10 else ("Set" if key else "Not set")
-    return {
-        "configured": bool(key),
-        "masked": masked,
-        "calls_today": calls,
-        "tokens_today": tokens,
-        "last_model": last_m,
-        "last_err": last_e,
-    }
-
-
 def _render_ocr_menu_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
     raw_k = str(get_setting_str(db, "ocrspace_api_key", "") or os.getenv("OCRSPACE_API_KEY", "") or "").strip()
     masked = (raw_k[:4] + "•••" + raw_k[-4:]) if len(raw_k) >= 10 else ("Custom Key" if raw_k else "helloworld (demo)")
@@ -10024,16 +9953,6 @@ def _render_ocr_menu_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
          styled_btn("⬅️ Settings", callback_data="menu:settings", style="primary")],
     ])
     return rich_h, fb_h, kb
-
-
-def _get_gemini_api_key(db=None) -> str:
-    val = ""
-    if db is not None:
-        try:
-            val = str(get_setting_str(db, "gemini_api_key", "") or "").strip()
-        except Exception:
-            val = ""
-    return val or str(os.getenv("GEMINI_API_KEY", "") or "").strip()
 
 
 async def cmd_ocrkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -10082,8 +10001,19 @@ async def cmd_ocrkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+def _fmt_pbar(pct: int, stage: str) -> str:
+    pct = max(0, min(100, int(pct)))
+    filled = round(pct / 10)
+    bar = "█" * filled + "░" * (10 - filled)
+    return f"<code>[{bar}] {pct}%</code>\n<b>{stage}</b>"
+
+
+_BOT_BOOT_UTC = datetime.now(timezone.utc)
+_OCR_SEM = asyncio.Semaphore(5)  # Bulk photo support: up to 5 parallel OCR scans safely on 512MB RAM
+
+
 def _prep_tag_image_fast(image_bytes: bytes, mime_type: str = "image/jpeg"):
-    """Lightly compresses/resizes tag image to max 800px JPEG for faster Gemini Vision OCR without blurring ART digits."""
+    """Compresses/resizes tag image to max 680px JPEG for fast OCR.Space tag scanning without blurring ART digits."""
     try:
         import io as _io
         from PIL import Image as _PILImage, ImageOps as _PILOps
@@ -10168,7 +10098,7 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     t_start = time.monotonic()
     st_msg = await msg.reply_text(
-        _fmt_pbar(15, "📥 Photo download ho rahi hai…"),
+        _fmt_pbar(15, "📥 Photo queued…"),
         parse_mode=ParseMode.HTML,
     )
 
@@ -10190,7 +10120,7 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 mime_t = "image/jpeg"
         img_bytes = bytes(await tg_file.download_as_bytearray())
         asyncio.create_task(_step(50, "⚡ Fast OCR scanning…"))
-        async with _GEMINI_VISION_SEM:
+        async with _OCR_SEM:
             res = await _extract_tag_art_with_ocrspace(img_bytes, api_key=ocr_key, mime_type=mime_t)
     except Exception as exc:
         logger.warning("Photo OCR scan failed: %s", exc)
