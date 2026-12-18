@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v40 · 18 Dec 2026 · 06:16 PM IST
+# DMRX ALERT | bot.py | v41 · 18 Dec 2026 · 06:23 PM IST
 import asyncio
 import time
 import csv
@@ -6761,9 +6761,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
                     _gdb.close()
                 await update.message.reply_text("<b>🗑️ Gemini API key cleared.</b>", parse_mode=ParseMode.HTML)
                 return
-            if not (gk.startswith("AIza") and len(gk) >= 25):
+            if not (len(gk) >= 20 and re.match(r"^(?:AQ\.|AIza)[A-Za-z0-9._-]+$", gk)):
                 PENDING_INPUT[chat_id] = state_obj
-                await update.message.reply_text("<b>❌ Invalid Gemini API key.</b> It should start with <code>AIza...</code> (or send <code>/cancel</code>).", parse_mode=ParseMode.HTML)
+                await update.message.reply_text("<b>❌ Invalid Gemini API key.</b> It should start with <code>AQ....</code> or <code>AIza...</code> (or send <code>/cancel</code>).", parse_mode=ParseMode.HTML)
                 return
             _gdb = SessionLocal()
             try:
@@ -9897,8 +9897,8 @@ async def cmd_geminikey(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 _gdb.close()
             await update.message.reply_text("<b>🗑️ Gemini API key cleared.</b>", parse_mode=ParseMode.HTML)
             return
-        if not (gk.startswith("AIza") and len(gk) >= 25):
-            await update.message.reply_text("<b>❌ Invalid key.</b> Usage: <code>/geminikey AIza...</code>", parse_mode=ParseMode.HTML)
+        if not (len(gk) >= 20 and re.match(r"^(?:AQ\.|AIza)[A-Za-z0-9._-]+$", gk)):
+            await update.message.reply_text("<b>❌ Invalid key.</b> Usage: <code>/geminikey AQ....</code> (or <code>AIza...</code>)", parse_mode=ParseMode.HTML)
             return
         _gdb = SessionLocal()
         try:
@@ -9924,7 +9924,7 @@ async def cmd_geminikey(update: Update, context: ContextTypes.DEFAULT_TYPE):
     st_txt = "Configured ✅" if cur_k else "Not set ❌"
     await update.message.reply_text(
         f"<b>🤖 GEMINI VISION API KEY ({st_txt})</b>\n"
-        "<blockquote><b>Paste your Google AI Studio key (<code>AIza...</code>) as the next message.\n"
+        "<blockquote><b>Paste your Google AI Studio key (<code>AQ....</code> or <code>AIza...</code>) as the next message.\n"
         "Security: message auto-delete ho jayega aur key logs me print nahi hogi.\n"
         "Remove karne ke liye bhejo: <code>clear</code></b></blockquote>",
         parse_mode=ParseMode.HTML,
@@ -9956,8 +9956,8 @@ async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str) -> dict
     async with httpx.AsyncClient(timeout=20.0) as cli:
         for mdl in models:
             try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={api_key}"
-                r = await cli.post(url, json=payload)
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
+                r = await cli.post(url, json=payload, headers={"x-goog-api-key": api_key})
                 if r.status_code != 200:
                     last_err = f"HTTP {r.status_code}"
                     continue
@@ -10054,8 +10054,8 @@ async def _run_ai_diag_summary(report_json: str, api_key: str) -> str:
     async with httpx.AsyncClient(timeout=22.0) as cli:
         for mdl in ("gemini-2.5-flash-lite", "gemini-2.5-flash"):
             try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={api_key}"
-                r = await cli.post(url, json=payload)
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
+                r = await cli.post(url, json=payload, headers={"x-goog-api-key": api_key})
                 if r.status_code != 200:
                     continue
                 data = r.json()

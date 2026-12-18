@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v40 · 18 Dec 2026 · 06:16 PM IST
+# DMRX ALERT | webapp_app.py | v41 · 18 Dec 2026 · 06:23 PM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -912,7 +912,7 @@ _DIAG_EVENTS = _diag_deque(maxlen=200)
 
 def record_diag_event(kind: str, name: str, ms: int = 0, status: int = 0, detail: str = "") -> None:
     try:
-        clean_d = re.sub(r"(?:AIza[0-9A-Za-z_-]{15,}|api_key=[^&\s]+|bot[0-9]+:[A-Za-z0-9_-]+)", "[REDACTED]", str(detail or ""))[:260]
+        clean_d = re.sub(r"(?:AQ\.[0-9A-Za-z._-]{15,}|AIza[0-9A-Za-z_-]{15,}|api_key=[^&\s]+|bot[0-9]+:[A-Za-z0-9_-]+)", "[REDACTED]", str(detail or ""))[:260]
         ev = {
             "ts": datetime.now(IST).strftime("%d %b %H:%M:%S") if "IST" in globals() else datetime.utcnow().strftime("%H:%M:%S"),
             "kind": str(kind or "INFO")[:24],

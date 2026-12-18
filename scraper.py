@@ -1,4 +1,4 @@
-# DMRX ALERT | scraper.py | v40 · 18 Dec 2026 · 06:16 PM IST
+# DMRX ALERT | scraper.py | v41 · 18 Dec 2026 · 06:23 PM IST
 import logging
 logger = logging.getLogger("scraper")
 import asyncio
