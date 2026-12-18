@@ -1,4 +1,4 @@
-# DMRX ALERT | scraper.py | v48 · 18 Dec 2026 · 07:38 PM IST
+# DMRX ALERT | scraper.py | v49 · 18 Dec 2026 · 07:47 PM IST
 import logging
 logger = logging.getLogger("scraper")
 import asyncio
@@ -1976,19 +1976,19 @@ def _matches_strict_query(query: str, brand: str, title: str, color: str, brick:
 
 
 def _extract_ajio_search_redirect(data: Any) -> str:
-    """Extracts direct Ajio PDP redirectUrl returned by /api/search for exact 12-digit ART/EAN queries."""
+    """Extracts direct Ajio PDP redirect returned by /api/search (e.g. redirect='/p/443118128_stone')."""
     if not isinstance(data, dict):
         return ""
-    for k in ("redirectUrl", "redirectURL", "redirect_url", "pdpUrl", "url"):
+    for k in ("redirect", "keywordRedirectUrl", "redirectUrl", "redirectURL", "redirect_url", "pdpUrl", "url"):
         val = str(data.get(k) or "").strip()
         if "/p/" in val:
             if val.startswith("http"):
                 return val
             return "https://www.ajio.com" + (val if val.startswith("/") else "/" + val)
-    # Fallback regex scan inside small JSON response if nested under another key
+    # Fallback regex scan supporting both bare '/p/443118128_stone' and '/slug/p/443118128_stone'
     try:
         raw_s = json.dumps(data, ensure_ascii=False)
-        m = re.search(r'"((?:https?://www\.ajio\.com)?/[^"\s]*?/p/\d+(?:_[a-zA-Z0-9]+)?)"', raw_s)
+        m = re.search(r'"((?:https?://www\.ajio\.com)?(?:/[^"\s]*)?/p/\d+(?:_[a-zA-Z0-9]+)?)"', raw_s)
         if m:
             u = m.group(1)
             return u if u.startswith("http") else ("https://www.ajio.com" + u)
