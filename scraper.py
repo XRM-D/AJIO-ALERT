@@ -2249,6 +2249,7 @@ async def search_ajio_products(
     proxies: Optional[List[str]] = None,
     sort_by: str = "prce-asc",
     brands: Optional[List[str]] = None,
+    sizes: Optional[List[str]] = None,
     start_page: int = 0,
     max_pages: int = 3,
 ) -> Dict[str, Any]:
@@ -2281,6 +2282,10 @@ async def search_ajio_products(
         bs = str(b_sel or "").strip()
         if bs:
             facet_parts.append(f"brand:{bs}")
+    for s_sel in (sizes or []):
+        ss = str(s_sel or "").strip().upper()
+        if ss and ss not in ("ANY", "ALL"):
+            facet_parts.append(f"verticalsizegroupformat:{ss}")
 
     # Ajio's prce-asc returns ₹80 briefs/socks/polo t-shirts before actual shirts/jackets.
     # Query Ajio with 'relevance' so pages 0-2 contain actual matching products, then sort locally by eff_sort.
