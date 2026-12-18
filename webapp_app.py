@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v53 · 18 Dec 2026 · 08:12 PM IST
+# DMRX ALERT | webapp_app.py | v55 · 18 Dec 2026 · 08:24 PM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -948,36 +948,29 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 return 200, _data(db, chat_id, is_adm)
             if method == "GET" and name == "logs":
                 return 200, _query_filtered_logs(db, body or {}, chat_id, is_adm)
-            if method == "GET" and name == "admin/ai_stats":
+            if method == "GET" and name == "admin/ocr_stats":
                 _require_admin(chat_id)
-                _gk = str(get_setting_str(db, "gemini_api_key", "") or os.getenv("GEMINI_API_KEY", "") or "").strip()
-                _day = datetime.now(IST).strftime("%Y-%m-%d")
-                _calls = get_setting_int(db, f"gemini_calls:{_day}", 0)
-                _toks = get_setting_int(db, f"gemini_tokens:{_day}", 0)
-                _lm = get_setting_str(db, "gemini_last_model", "") or "gemini-3.5-flash-lite"
-                _le = get_setting_str(db, "gemini_last_err", "")
+                _ok = str(get_setting_str(db, "ocrspace_api_key", "") or os.getenv("OCRSPACE_API_KEY", "") or "").strip()
                 _evs = get_diag_snapshot(80)
                 return 200, {
-                    "configured": bool(_gk),
-                    "masked": (_gk[:4] + "•••" + _gk[-4:]) if len(_gk) >= 10 else ("Set" if _gk else "Not set"),
-                    "calls_today": _calls,
-                    "tokens_today": _toks,
-                    "last_model": _lm,
-                    "last_err": _le,
+                    "configured": bool(_ok),
+                    "masked": (_ok[:4] + "•••" + _ok[-4:]) if len(_ok) >= 10 else ("Custom" if _ok else "helloworld (demo)"),
+                    "engine": "OCR.Space Engine 2 → 1",
+                    "quota": "25,000 / month (free)",
                     "js_errors": sum(1 for e in _evs if str(e.get("kind", "")).startswith("JS_")),
                     "api_errors": sum(1 for e in _evs if e.get("kind") == "API_ERR"),
                     "slow_apis": sum(1 for e in _evs if e.get("kind") == "SLOW_API"),
                     "events": _evs[-25:],
                 }
-            if method == "POST" and name == "admin/ai_key":
+            if method == "POST" and name == "admin/ocr_key":
                 _require_admin(chat_id)
                 _nk = str((body or {}).get("key") or "").strip()
                 if not _nk:
-                    set_setting(db, "gemini_api_key", "")
+                    set_setting(db, "ocrspace_api_key", "")
                     return 200, {"ok": True, "cleared": True}
-                if not (len(_nk) >= 20 and re.match(r"^(?:AQ\.|AIza)[A-Za-z0-9._-]+$", _nk)):
-                    raise ApiError("Invalid key format (AQ.... ya AIza... chahiye)", 400)
-                set_setting(db, "gemini_api_key", _nk)
+                if len(_nk) < 6:
+                    raise ApiError("Invalid OCR key format", 400)
+                set_setting(db, "ocrspace_api_key", _nk)
                 return 200, {"ok": True}
             if method == "POST" and name == "admin/diag/run":
                 _require_admin(chat_id)
@@ -990,82 +983,13 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 _js_e = [e for e in _evs if str(e.get("kind", "")).startswith("JS_")]
                 _api_e = [e for e in _evs if e.get("kind") == "API_ERR"]
                 _slow_e = [e for e in _evs if e.get("kind") == "SLOW_API"]
-                _gk = str(get_setting_str(db, "gemini_api_key", "") or os.getenv("GEMINI_API_KEY", "") or "").strip()
                 _ai_summary = ""
-                if _gk:
-                    _diag_obj = {
-                        "db_ping_ms": _db_ms,
-                        "counts": {"js_errors": len(_js_e), "api_errors": len(_api_e), "slow_apis": len(_slow_e)},
-                        "recent_js": _js_e[-8:],
-                        "recent_api_err": _api_e[-8:],
-                        "recent_slow": _slow_e[-8:],
-                    }
-                    _prompt = (
-                        "Analyze this DMRX ALERT Mini-App telemetry JSON. Reply in concise Hinglish bullets (<140 words): "
-                        "1. Health 2. Bugs/Button errors 3. Slow bottlenecks 4. Exact fixes.\n\n"
-                        + json.dumps(_diag_obj, ensure_ascii=False)
-                    )
-                    _tried_m = set()
-                    _queue_m = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-4-hydrogen"]
-                    _disc_m = False
-                    while _queue_m:
-                        _mdl = _queue_m.pop(0)
-                        if _mdl in _tried_m:
-                            continue
-                        _tried_m.add(_mdl)
-                        try:
-                            _r = _hx.post(
-                                f"https://generativelanguage.googleapis.com/v1beta/models/{_mdl}:generateContent",
-                                json={"contents": [{"parts": [{"text": _prompt}]}], "generationConfig": {"temperature": 0.1, "maxOutputTokens": 700}},
-                                headers={"x-goog-api-key": _gk},
-                                timeout=18.0,
-                            )
-                            if _r.status_code == 200:
-                                _j = _r.json()
-                                _day = datetime.now(IST).strftime("%Y-%m-%d")
-                                _tk = int((_j.get("usageMetadata") or {}).get("totalTokenCount") or 0)
-                                set_setting(db, f"gemini_calls:{_day}", str(get_setting_int(db, f"gemini_calls:{_day}", 0) + 1))
-                                set_setting(db, f"gemini_tokens:{_day}", str(get_setting_int(db, f"gemini_tokens:{_day}", 0) + _tk))
-                                set_setting(db, "gemini_last_model", _mdl)
-                                set_setting(db, "gemini_last_err", "")
-                                _parts_ai = ((_j.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-                                _ai_summary = "".join(str(p.get("text") or "") for p in _parts_ai if not p.get("thought") and p.get("text")).strip()
-                                if _ai_summary:
-                                    break
-                            else:
-                                set_setting(db, "gemini_last_err", f"HTTP {_r.status_code}")
-                                if _r.status_code == 404 and not _queue_m and not _disc_m:
-                                    _disc_m = True
-                                    try:
-                                        _mr = _hx.get("https://generativelanguage.googleapis.com/v1beta/models", headers={"x-goog-api-key": _gk}, timeout=10.0)
-                                        if _mr.status_code == 200:
-                                            _sk = ("embedding", "imagen", "veo", "tts", "aqa", "robotics", "gemma", "learnlm", "audio")
-                                            _cs = []
-                                            for _mm in ((_mr.json() or {}).get("models") or []):
-                                                if "generateContent" not in (_mm.get("supportedGenerationMethods") or []):
-                                                    continue
-                                                _mn = str(_mm.get("name") or "").replace("models/", "").strip()
-                                                _ml = _mn.lower()
-                                                if not _ml.startswith("gemini-") or any(k in _ml for k in _sk):
-                                                    continue
-                                                _pr = 0 if "flash-lite" in _ml else (1 if "flash" in _ml else (2 if "hydrogen" in _ml else 3))
-                                                _cs.append((_pr, _mn))
-                                            _cs.sort(key=lambda x: (x[0], x[1]))
-                                            for _, _mn in _cs[:3]:
-                                                if _mn not in _tried_m:
-                                                    _queue_m.append(_mn)
-                                    except Exception:
-                                        pass
-                        except Exception as _ge:
-                            set_setting(db, "gemini_last_err", str(_ge)[:100])
                 _raw_lines = [
                     f"=== DMRX AUTO-QA REPORT ===",
                     f"DB Ping: {_db_ms}ms | JS Errors: {len(_js_e)} | API Errors: {len(_api_e)} | Slow APIs (>=3s): {len(_slow_e)}",
                 ]
                 for _e in _evs[-15:]:
                     _raw_lines.append(f"[{_e.get('ts')}] [{_e.get('kind')}] {_e.get('name')} ({_e.get('ms')}ms) {_e.get('detail')}")
-                if _ai_summary:
-                    _raw_lines.append("\n--- AI ANALYSIS ---\n" + _ai_summary)
                 return 200, {
                     "db_ping_ms": _db_ms,
                     "js_errors": len(_js_e),
@@ -3101,40 +3025,39 @@ function viewAdmin() {
         ${!pxs.length ? '<div class="empty" style="padding:12px">No custom proxies configured.</div>' : pxs.map((px, i) => `<div class="tli-sub">#${i + 1} ${esc(px)}</div>`).join('')}
       </div>
     `;
-  } else if (S.admSub === 'ai') {
-    const ai = S.aidata || {};
+  } else if (S.admSub === 'ocr') {
+    const oc = S.ocrdata || {};
     const qa = S.qadata || null;
     subHTML = `
       <div class="card">
         <div class="chead">
-          <span class="ctitle">🤖 AI & Auto-QA</span>
-          <span class="mpill" style="color:${ai.configured ? 'var(--ok)' : 'var(--err)'}">${ai.configured ? '● ' + esc(ai.masked || 'Active') : '● Not Set'}</span>
+          <span class="ctitle">📷 OCR Scanner & Auto-QA</span>
+          <span class="mpill" style="color:${oc.configured ? 'var(--ok)' : 'var(--warn)'}">${oc.configured ? '● ' + esc(oc.masked || 'Custom') : '● Demo Key'}</span>
         </div>
         <div class="sgrid c4">
-          <div class="sbox"><div class="slbl">AI Calls</div><div class="sval">${ai.calls_today || 0}</div></div>
-          <div class="sbox"><div class="slbl">Tokens</div><div class="sval">${Number(ai.tokens_today || 0).toLocaleString('en-IN')}</div></div>
-          <div class="sbox"><div class="slbl">JS Bugs</div><div class="sval" style="color:${(ai.js_errors||0)?'var(--err)':'var(--ok)'}">${ai.js_errors || 0}</div></div>
-          <div class="sbox"><div class="slbl">Slow ≥3s</div><div class="sval" style="color:${(ai.slow_apis||0)?'var(--warn)':'var(--ok)'}">${ai.slow_apis || 0}</div></div>
+          <div class="sbox"><div class="slbl">Engine</div><div class="sval" style="font-size:12px">OCR E2</div></div>
+          <div class="sbox"><div class="slbl">Free/mo</div><div class="sval" style="font-size:12px">25,000</div></div>
+          <div class="sbox"><div class="slbl">JS Bugs</div><div class="sval" style="color:${(oc.js_errors||0)?'var(--err)':'var(--ok)'}">${oc.js_errors || 0}</div></div>
+          <div class="sbox"><div class="slbl">Slow ≥3s</div><div class="sval" style="color:${(oc.slow_apis||0)?'var(--warn)':'var(--ok)'}">${oc.slow_apis || 0}</div></div>
         </div>
-        <div style="font-size:11px;color:var(--muted)">Model: <b style="color:var(--text)">${esc(ai.last_model || 'gemini-3.5-flash-lite')}</b> · Last Error: <b style="color:${ai.last_err?'var(--err)':'var(--ok)'}">${esc(ai.last_err || 'None')}</b></div>
         <div class="irow">
-          <input class="inp" id="aiKeyInp" type="password" placeholder="Paste Gemini key (AQ.... or AIza...)">
-          <button class="btn pri" style="width:72px;flex-shrink:0" data-act="saveAiKey">Save</button>
+          <input class="inp" id="ocrKeyInp" type="password" placeholder="Paste OCR.Space free API key">
+          <button class="btn pri" style="width:72px;flex-shrink:0" data-act="saveOcrKey">Save</button>
         </div>
         <div class="brow c2">
-          <button class="btn sm pri" data-act="runAiDiag">${S.qaloading ? '⏳ Testing...' : '🧪 Run Full QA + AI'}</button>
-          <button class="btn sm" data-act="copyAiDiag">📋 Copy QA Report</button>
+          <button class="btn sm pri" data-act="runOcrDiag">${S.qaloading ? '⏳ Testing...' : '🧪 Run Auto-QA'}</button>
+          <button class="btn sm" data-act="copyOcrDiag">📋 Copy QA Report</button>
         </div>
       </div>
       ${qa ? `
         <div class="card">
           <div class="chead"><span class="ctitle">📊 Live QA Result</span><span class="mpill">DB ${qa.db_ping_ms || 0}ms</span></div>
-          ${qa.ai_summary ? `<div style="font-size:12px;line-height:1.5;white-space:pre-wrap;color:var(--text)">${esc(qa.ai_summary)}</div>` : '<div style="font-size:11.5px;color:var(--muted)">AI summary ke liye Gemini key save karo.</div>'}
+          <div style="font-size:11.5px;color:var(--muted)">JS Errors: <b style="color:${qa.js_errors?'var(--err)':'var(--ok)'}">${qa.js_errors||0}</b> · API Errors: <b style="color:${qa.api_errors?'var(--err)':'var(--ok)'}">${qa.api_errors||0}</b> · Slow APIs: <b style="color:${qa.slow_apis?'var(--warn)':'var(--ok)'}">${qa.slow_apis||0}</b></div>
         </div>
       ` : ''}
       <div class="card">
-        <div class="chead"><span class="ctitle">🐞 Captured Bug & Slow Feed (${(ai.events || []).length})</span><button class="btn sm" style="width:auto;padding:0 10px" data-act="loadAiStats">↻</button></div>
-        ${!(ai.events || []).length ? '<div class="empty" style="padding:14px">Abhi koi JS/Button/API bug capture nahi hua ✅</div>' : (ai.events || []).slice().reverse().map(ev => `
+        <div class="chead"><span class="ctitle">🐞 Captured Bug & Slow Feed (${(oc.events || []).length})</span><button class="btn sm" style="width:auto;padding:0 10px" data-act="loadOcrStats">↻</button></div>
+        ${!(oc.events || []).length ? '<div class="empty" style="padding:14px">Abhi koi JS/Button/API bug capture nahi hua ✅</div>' : (oc.events || []).slice().reverse().map(ev => `
           <div class="log-row ${String(ev.kind||'').includes('ERR') ? 'err' : 'warn'}">
             <div class="tli-top"><span>${esc(ev.kind)} · ${esc(ev.name)}</span><span style="font-size:10px;color:var(--muted)">${esc(ev.ts)} · ${ev.ms || 0}ms</span></div>
             <div class="tli-sub">${esc(ev.detail || '')}</div>
@@ -3245,7 +3168,7 @@ function viewAdmin() {
 
   return `
     <div class="brow c5">
-      ${[['keys','Keys'],['users','Users'],['proxies','Proxies'],['cfg','Config'],['render','Render'],['ai','🤖 AI']].map(([k,l]) => `<button class="btn sm ${S.admSub===k?'pri':''}" data-admsub="${k}">${l}</button>`).join('')}
+      ${[['keys','Keys'],['users','Users'],['proxies','Proxies'],['cfg','Config'],['render','Render'],['ocr','📷 OCR']].map(([k,l]) => `<button class="btn sm ${S.admSub===k?'pri':''}" data-admsub="${k}">${l}</button>`).join('')}
     </div>
     ${subHTML}
   `;
@@ -3342,7 +3265,7 @@ document.addEventListener('click', async (e) => {
     S.admSub = admsub.dataset.admsub;
     renderMain();
     if (S.admSub === 'render' && !S.rdata) loadRenderHealth();
-    if (S.admSub === 'ai' && !S.aidata) loadAiStats();
+    if (S.admSub === 'ocr' && !S.ocrdata) loadOcrStats();
     return;
   }
   const rflt = e.target.closest('[data-rflt]');
@@ -3834,26 +3757,26 @@ document.addEventListener('click', async (e) => {
     if (act === 'logPage') { S.lpage = Math.max(1, Number(actEl.dataset.p || 1)); loadLogs(); return; }
     if (act === 'clearAllLogs') { await api('POST', 'admin/logs/clear', {}); toast('Logs cleared'); loadLogs(); return; }
     if (act === 'checkRender') { await loadRenderHealth(); toast('Render health updated'); return; }
-    if (act === 'loadAiStats') { await loadAiStats(); return; }
-    if (act === 'saveAiKey') {
+    if (act === 'loadOcrStats') { await loadOcrStats(); return; }
+    if (act === 'saveOcrKey') {
       const k = (document.getElementById('aiKeyInp')?.value || '').trim();
-      await api('POST', 'admin/ai_key', { key: k });
+      await api('POST', 'admin/ocr_key', { key: k });
       toast(k ? '✅ Gemini AI Key saved!' : '🗑️ AI Key cleared');
-      await loadAiStats();
+      await loadOcrStats();
       return;
     }
-    if (act === 'runAiDiag') {
+    if (act === 'runOcrDiag') {
       S.qaloading = true; renderMain();
       try {
         S.qadata = await api('POST', 'admin/diag/run', {});
-        await loadAiStats(true);
+        await loadOcrStats(true);
       } finally {
         S.qaloading = false; renderMain();
       }
       return;
     }
-    if (act === 'copyAiDiag') {
-      const txt = (S.qadata && S.qadata.raw_text) || JSON.stringify(S.aidata || {}, null, 2);
+    if (act === 'copyOcrDiag') {
+      const txt = (S.qadata && S.qadata.raw_text) || JSON.stringify(S.ocrdata || {}, null, 2);
       copyText(txt, '📋 QA Report copied!');
       return;
     }
@@ -4062,9 +3985,9 @@ async function runAjioSearch(startPage) {
   }
 }
 
-async function loadAiStats(silent = false) {
+async function loadOcrStats(silent = false) {
   try {
-    S.aidata = await api('GET', 'admin/ai_stats' + (silent ? '?_silent=1' : ''));
+    S.ocrdata = await api('GET', 'admin/ocr_stats' + (silent ? '?_silent=1' : ''));
     if (S.tab === 'admin' && S.admSub === 'ai') renderMain();
   } catch (e) {
     if (!silent) toast(e.message);

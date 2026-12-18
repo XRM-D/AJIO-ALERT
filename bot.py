@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v53 · 18 Dec 2026 · 08:12 PM IST
+# DMRX ALERT | bot.py | v55 · 18 Dec 2026 · 08:24 PM IST
 import asyncio
 import time
 import csv
@@ -2754,7 +2754,7 @@ def settings_menu_rich_bundle(chat_id: int = 0) -> Tuple[str, str, InlineKeyboar
         loot_ch = get_setting_str(db, "loot_channel_id", "")
         loot_md = get_setting_int(db, "loot_min_discount", 60)
         wv_on = webapp_app.is_webview_on(db, chat_id or ADMIN_TELEGRAM_ID or 0)
-        ai_on = bool(_get_gemini_api_key(db))
+        ocr_on = bool(str(get_setting_str(db, "ocrspace_api_key", "") or os.getenv("OCRSPACE_API_KEY", "") or "").strip())
     finally:
         db.close()
 
@@ -2781,7 +2781,7 @@ def settings_menu_rich_bundle(chat_id: int = 0) -> Tuple[str, str, InlineKeyboar
         f"<tr><td><b>Quiet Hours</b></td><td><b>{html.escape(qh_val)}</b></td></tr>"
         f"<tr><td><b>Affiliate Links</b></td><td><b>{html.escape(aff_val)}</b></td></tr>"
         f"<tr><td><b>Loot Channel</b></td><td><b>{html.escape(loot_val)}</b></td></tr>"
-        f"<tr><td><b>AI &amp; Auto-QA</b></td><td><b>{html.escape('🟢 Active' if ai_on else '⚪ Tap AI & Auto-QA')}</b></td></tr>"
+        f"<tr><td><b>OCR Tag Scanner</b></td><td><b>{html.escape('🟢 Custom Key' if ocr_on else '🟢 Free Demo')}</b></td></tr>"
         "</table>"
     )
     fb = (
@@ -2817,7 +2817,7 @@ def settings_menu_keyboard(qh_on: bool = False, aff_on: bool = False, loot_on: b
              styled_btn("🎨 Store Logos", callback_data="cfg:logos", style="primary")],
             [styled_btn("🌙 Quiet 1–7 AM: ON" if qh_on else "☀️ Quiet 1–7 AM: OFF", callback_data="cfg:quiet_toggle", style="success" if qh_on else "primary"),
              styled_btn("📱 Mini-App: ON" if wv_on else "📱 Mini-App: OFF", callback_data="cfg:wv_toggle", style="success" if wv_on else "primary")],
-            [styled_btn("🤖 AI & Auto-QA", callback_data="cfg:ai_menu", style="success"),
+            [styled_btn("📷 OCR & Auto-QA", callback_data="cfg:ocr_menu", style="success"),
              styled_btn("💰 Affiliate Links: ON" if aff_on else "💰 Affiliate", callback_data="cfg:aff_menu", style="success" if aff_on else "primary")],
             [styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ]
@@ -6760,17 +6760,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
         state_obj = PENDING_INPUT.pop(chat_id)
         mode = state_obj.get("mode")
 
-        if mode == "ai_chat":
-            if not _is_admin(chat_id):
-                return
-            if text.lower() in ("exit", "stop", "bye", "band", "cancel"):
-                await update.message.reply_text("<b>✅ AI Chat mode band kar diya.</b>", parse_mode=ParseMode.HTML)
-                return
-            # Stay in continuous AI chat mode until user taps Exit or /cancel
-            PENDING_INPUT[chat_id] = {"mode": "ai_chat"}
-            await _handle_ai_chat_query(update, context, text)
-            return
-
         if mode == "ocr_key":
             if not _is_admin(chat_id):
                 return
@@ -6796,38 +6785,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
             except Exception:
                 pass
             await update.message.reply_text("<b>✅ OCR.Space Key Saved!</b> Ab tag photo bhejo.", parse_mode=ParseMode.HTML)
-            return
-
-        if mode == "gemini_key":
-            if not _is_admin(chat_id):
-                return
-            gk = text.strip()
-            if gk.lower() in ("clear", "remove", "delete", "off"):
-                _gdb = SessionLocal()
-                try:
-                    set_setting(_gdb, "gemini_api_key", "")
-                finally:
-                    _gdb.close()
-                await update.message.reply_text("<b>🗑️ Gemini API key cleared.</b>", parse_mode=ParseMode.HTML)
-                return
-            if not (len(gk) >= 20 and re.match(r"^(?:AQ\.|AIza)[A-Za-z0-9._-]+$", gk)):
-                PENDING_INPUT[chat_id] = state_obj
-                await update.message.reply_text("<b>❌ Invalid Gemini API key.</b> It should start with <code>AQ....</code> or <code>AIza...</code> (or send <code>/cancel</code>).", parse_mode=ParseMode.HTML)
-                return
-            _gdb = SessionLocal()
-            try:
-                set_setting(_gdb, "gemini_api_key", gk)
-            finally:
-                _gdb.close()
-            try:
-                await update.message.delete()
-            except Exception:
-                pass
-            await update.message.reply_text(
-                "<b>✅ Gemini API Key Saved!</b>\n<blockquote><b>Ab koi bhi Ajio/Reliance store tag ki photo seedha bot me bhejo — ART number auto-detect hoke product track ho jayega.</b></blockquote>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=main_menu_keyboard(chat_id),
-            )
             return
 
         if mode == "exp_query":
@@ -7509,10 +7466,27 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 await _send_home_screen(context.bot, chat_id, clean_prev=False)
             return
-        if action == "cfg" and len(parts) > 1 and parts[1].startswith("ai_"):
+        if action == "cfg" and len(parts) > 1 and parts[1].startswith("ocr_"):
             if not _is_admin(chat_id):
                 await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
                 return
+            sub_ocr = parts[1]
+            if sub_ocr == "ocr_menu":
+                r_h, f_h, kb = _render_ocr_menu_bundle(db)
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
+            elif sub_ocr == "ocr_setkey":
+                PENDING_INPUT[chat_id] = {"mode": "ocr_key"}
+                await q.message.reply_text(
+                    "<b>🔑 PASTE OCR.SPACE API KEY</b>\n<blockquote><b>Next message me apni free OCR.Space key paste kar do (auto-delete ho jayegi).\nRemove karne ke liye bhejo: <code>clear</code></b></blockquote>",
+                    parse_mode=ParseMode.HTML,
+                )
+            elif sub_ocr == "ocr_clearkey":
+                set_setting(db, "ocrspace_api_key", "")
+                r_h, f_h, kb = _render_ocr_menu_bundle(db)
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
+            elif sub_ocr == "ocr_diag":
+                await cmd_diag(update, context)
+            return
             sub_ai = parts[1]
             if sub_ai == "ai_menu":
                 r_h, f_h, kb = _render_ai_menu_bundle(db)
@@ -9786,10 +9760,8 @@ async def post_init(app: Application) -> None:
         [
             BotCommand("start", "Open DMRX ALERT Dashboard"),
             BotCommand("web", "Open DMRX ALERT WebView Directly"),
-            BotCommand("ai", "Chat with AI Copilot & Control Bot"),
-            BotCommand("diag", "Run Full Auto-QA & AI Diagnostics"),
+            BotCommand("diag", "Run Full Auto-QA Diagnostics"),
             BotCommand("ocrkey", "Set Free OCR.Space Key (Tag Scan)"),
-            BotCommand("geminikey", "Set / Manage Gemini AI Key"),
             BotCommand("list", "My Tracked Watchlist"),
             BotCommand("alerts", "Manage Alerts (Price, Size, Time)"),
             BotCommand("status", "Live Monitor Health"),
@@ -10013,8 +9985,10 @@ def _get_gemini_stats(db) -> dict:
     }
 
 
-def _render_ai_menu_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
-    st = _get_gemini_stats(db)
+def _render_ocr_menu_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
+    raw_k = str(get_setting_str(db, "ocrspace_api_key", "") or os.getenv("OCRSPACE_API_KEY", "") or "").strip()
+    masked = (raw_k[:4] + "•••" + raw_k[-4:]) if len(raw_k) >= 10 else ("Custom Key" if raw_k else "helloworld (demo)")
+    st_lbl = f"🟢 Custom ({masked})" if raw_k else "🟡 Free Demo (25K/mo)"
     qa_cnt = {"js": 0, "api": 0, "slow": 0}
     try:
         evs = webapp_app.get_diag_snapshot(80)
@@ -10023,34 +9997,30 @@ def _render_ai_menu_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
         qa_cnt["slow"] = sum(1 for e in evs if e.get("kind") == "SLOW_API")
     except Exception:
         pass
-    st_lbl = f"🟢 Active ({st['masked']})" if st["configured"] else "🔴 Not Set"
     rich_h = (
-        "<p><b>🤖 AI &amp; AUTO-QA CONTROL CENTER</b></p>"
+        "<p><b>📷 OCR SCANNER &amp; AUTO-QA</b></p>"
         "<table>"
         "<tr><th><b>Item</b></th><th><b>Status</b></th></tr>"
-        f"<tr><td>Gemini API Key</td><td><b>{html.escape(st_lbl)}</b></td></tr>"
-        f"<tr><td>AI Usage Today</td><td><b>{st['calls_today']} calls · {st['tokens_today']:,} tokens</b></td></tr>"
-        f"<tr><td>Model</td><td><b>{html.escape(st['last_model'])}</b></td></tr>"
+        f"<tr><td>OCR.Space Key</td><td><b>{html.escape(st_lbl)}</b></td></tr>"
+        f"<tr><td>Engine</td><td><b>OCR Engine 2 → 1 (No AI)</b></td></tr>"
+        f"<tr><td>Free Quota</td><td><b>25,000 scans / month</b></td></tr>"
         f"<tr><td>Captured Bugs</td><td><b>JS: {qa_cnt['js']} · API: {qa_cnt['api']} · Slow: {qa_cnt['slow']}</b></td></tr>"
-        f"<tr><td>Last AI Error</td><td><b>{html.escape(st['last_err'] or 'None ✅')}</b></td></tr>"
         "</table>"
     )
     fb_h = (
-        "<b>🤖 AI &amp; AUTO-QA CONTROL CENTER</b>\n"
+        "<b>📷 OCR SCANNER &amp; AUTO-QA</b>\n"
         f"<blockquote><b>"
         f"Key: {html.escape(st_lbl)}\n"
-        f"Usage Today: {st['calls_today']} calls · {st['tokens_today']:,} tokens\n"
-        f"Model: {html.escape(st['last_model'])}\n"
-        f"Captured Bugs: JS {qa_cnt['js']} · API {qa_cnt['api']} · Slow {qa_cnt['slow']}\n"
-        f"Last AI Error: {html.escape(st['last_err'] or 'None ✅')}"
+        f"Engine: OCR Engine 2 → 1 (No AI)\n"
+        f"Free Quota: 25,000 scans / month\n"
+        f"Captured Bugs: JS {qa_cnt['js']} · API {qa_cnt['api']} · Slow {qa_cnt['slow']}"
         f"</b></blockquote>"
     )
     kb = InlineKeyboardMarkup([
-        [styled_btn("💬 Chat with AI Copilot", callback_data="cfg:ai_chat", style="success")],
-        [styled_btn("🧪 Run Full Auto-QA + AI Report", callback_data="cfg:ai_diag", style="primary")],
-        [styled_btn("🔑 Set / Change AI Key", callback_data="cfg:ai_setkey", style="primary"),
-         styled_btn("🔄 Refresh", callback_data="cfg:ai_menu", style="primary")],
-        [styled_btn("🗑️ Clear AI Key", callback_data="cfg:ai_clearkey", style="danger"),
+        [styled_btn("🧪 Run Auto-QA Diagnostics", callback_data="cfg:ocr_diag", style="success")],
+        [styled_btn("🔑 Set / Change OCR Key", callback_data="cfg:ocr_setkey", style="primary"),
+         styled_btn("🔄 Refresh", callback_data="cfg:ocr_menu", style="primary")],
+        [styled_btn("🗑️ Reset OCR Key", callback_data="cfg:ocr_clearkey", style="danger"),
          styled_btn("⬅️ Settings", callback_data="menu:settings", style="primary")],
     ])
     return rich_h, fb_h, kb
@@ -10112,119 +10082,6 @@ async def cmd_ocrkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def cmd_geminikey(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    if not _is_admin(chat_id):
-        await update.message.reply_text("<b>🔒 Admin only command.</b>", parse_mode=ParseMode.HTML)
-        return
-    args = list(getattr(context, "args", None) or [])
-    if args:
-        gk = args[0].strip()
-        if gk.lower() in ("clear", "remove", "delete", "off"):
-            _gdb = SessionLocal()
-            try:
-                set_setting(_gdb, "gemini_api_key", "")
-            finally:
-                _gdb.close()
-            await update.message.reply_text("<b>🗑️ Gemini API key cleared.</b>", parse_mode=ParseMode.HTML)
-            return
-        if not (len(gk) >= 20 and re.match(r"^(?:AQ\.|AIza)[A-Za-z0-9._-]+$", gk)):
-            await update.message.reply_text("<b>❌ Invalid key.</b> Usage: <code>/geminikey AQ....</code> (or <code>AIza...</code>)", parse_mode=ParseMode.HTML)
-            return
-        _gdb = SessionLocal()
-        try:
-            set_setting(_gdb, "gemini_api_key", gk)
-        finally:
-            _gdb.close()
-        try:
-            await update.message.delete()
-        except Exception:
-            pass
-        await update.message.reply_text(
-            "<b>✅ Gemini API Key Saved!</b>\n<blockquote><b>Ab Ajio/Reliance tag ki photo bhejo — bot auto ART number nikal kar product track karega.</b></blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    _gdb = SessionLocal()
-    try:
-        cur_k = _get_gemini_api_key(_gdb)
-    finally:
-        _gdb.close()
-    PENDING_INPUT[chat_id] = {"mode": "gemini_key"}
-    st_txt = "Configured ✅" if cur_k else "Not set ❌"
-    await update.message.reply_text(
-        f"<b>🤖 GEMINI VISION API KEY ({st_txt})</b>\n"
-        "<blockquote><b>Paste your Google AI Studio key (<code>AQ....</code> or <code>AIza...</code>) as the next message.\n"
-        "Security: message auto-delete ho jayega aur key logs me print nahi hogi.\n"
-        "Remove karne ke liye bhejo: <code>clear</code></b></blockquote>",
-        parse_mode=ParseMode.HTML,
-    )
-
-
-_BOT_BOOT_UTC = datetime.now(timezone.utc)
-
-_GEMINI_DEFAULT_MODELS = (
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-4-hydrogen",
-)
-
-
-async def _discover_gemini_models_async(cli: httpx.AsyncClient, api_key: str) -> list:
-    try:
-        r = await cli.get(
-            "https://generativelanguage.googleapis.com/v1beta/models",
-            headers={"x-goog-api-key": api_key},
-            timeout=10.0,
-        )
-        if r.status_code != 200:
-            return []
-        raw = (r.json() or {}).get("models") or []
-        cands = []
-        skip_kw = ("embedding", "imagen", "veo", "tts", "aqa", "robotics", "gemma", "learnlm", "audio")
-        for m in raw:
-            methods = m.get("supportedGenerationMethods") or []
-            if "generateContent" not in methods:
-                continue
-            name = str(m.get("name") or "").replace("models/", "").strip()
-            nl = name.lower()
-            if not nl.startswith("gemini-") or any(k in nl for k in skip_kw):
-                continue
-            prio = 0 if "flash-lite" in nl else (1 if "flash" in nl else (2 if "hydrogen" in nl else 3))
-            cands.append((prio, name))
-        cands.sort(key=lambda x: (x[0], x[1]))
-        return [n for _, n in cands[:3]]
-    except Exception:
-        return []
-
-
-def _extract_gemini_text(data: dict) -> str:
-    """Safely extract all non-thought text parts from Gemini 3.x/4 responses."""
-    try:
-        cands = data.get("candidates") or []
-        if not cands:
-            return ""
-        parts = (cands[0].get("content") or {}).get("parts") or []
-        chunks = [str(p.get("text") or "") for p in parts if not p.get("thought") and p.get("text")]
-        if not chunks:
-            chunks = [str(p.get("text") or "") for p in parts if p.get("text")]
-        return "".join(chunks).strip()
-    except Exception:
-        return ""
-
-
-def _fmt_pbar(pct: int, stage: str) -> str:
-    pct = max(0, min(100, int(pct)))
-    filled = round(pct / 10)
-    bar = "█" * filled + "░" * (10 - filled)
-    return f"<code>[{bar}] {pct}%</code>\n<b>{stage}</b>"
-
-
-_GEMINI_VISION_SEM = asyncio.Semaphore(4)
-
-
 def _prep_tag_image_fast(image_bytes: bytes, mime_type: str = "image/jpeg"):
     """Lightly compresses/resizes tag image to max 800px JPEG for faster Gemini Vision OCR without blurring ART digits."""
     try:
@@ -10233,83 +10090,14 @@ def _prep_tag_image_fast(image_bytes: bytes, mime_type: str = "image/jpeg"):
         im = _PILImage.open(_io.BytesIO(image_bytes))
         im = _PILOps.exif_transpose(im).convert("RGB")
         w, h = im.size
-        max_side = 800
+        max_side = 680
         if max(w, h) > max_side:
             im.thumbnail((max_side, max_side))
         buf = _io.BytesIO()
-        im.save(buf, format="JPEG", quality=82, optimize=True)
+        im.save(buf, format="JPEG", quality=76, optimize=True)
         return buf.getvalue(), "image/jpeg"
     except Exception:
         return image_bytes, (mime_type or "image/jpeg")
-
-
-async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str, mime_type: str = "image/jpeg") -> dict:
-    import base64
-    opt_bytes, opt_mime = _prep_tag_image_fast(image_bytes, mime_type)
-    b64 = base64.b64encode(opt_bytes).decode("ascii")
-    prompt = (
-        "Look ONLY next to the label 'ART:' (above the barcode on the right side of this tag). "
-        "Do NOT read the address, barcode, MRP, size, or other text. "
-        "Reply ONLY with the 9-to-12 digits printed right after 'ART:' (example: 443118128009)."
-    )
-    base_gen = {
-        "temperature": 0.0,
-        "maxOutputTokens": 40,
-    }
-    def _make_payload(with_no_think: bool) -> dict:
-        gc = dict(base_gen)
-        if with_no_think:
-            gc["thinkingConfig"] = {"thinkingBudget": 0}
-        return {
-            "contents": [{
-                "parts": [
-                    {"text": prompt},
-                    {"inline_data": {"mime_type": opt_mime, "data": b64}},
-                ]
-            }],
-            "generationConfig": gc,
-        }
-
-    tried = set()
-    queue = list(_GEMINI_DEFAULT_MODELS[:2])
-    discovered = False
-    last_err = ""
-    async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=6.0)) as cli:
-        while queue:
-            mdl = queue.pop(0)
-            if mdl in tried:
-                continue
-            tried.add(mdl)
-            for use_nt in (True, False):
-                try:
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
-                    r = await cli.post(url, json=_make_payload(use_nt), headers={"x-goog-api-key": api_key})
-                    if r.status_code == 400 and use_nt and "thinking" in (r.text or "").lower():
-                        continue
-                    if r.status_code != 200:
-                        last_err = f"HTTP {r.status_code}: {(r.text or '')[:80]}"
-                        _record_gemini_usage(0, mdl, last_err)
-                        if r.status_code == 404 and not queue and not discovered:
-                            discovered = True
-                            for dm in await _discover_gemini_models_async(cli, api_key):
-                                if dm not in tried:
-                                    queue.append(dm)
-                        break
-                    data = r.json()
-                    _tok = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
-                    _record_gemini_usage(_tok, mdl, "")
-                    txt = _extract_gemini_text(data)
-                    m = re.search(r"\b([4-7]\d{8,11})\b", txt)
-                    if m:
-                        return {"art_no": m.group(1)}
-                    raw_d = re.sub(r"\D", "", txt)
-                    if re.match(r"^[4-7]\d{8,11}$", raw_d):
-                        return {"art_no": raw_d}
-                    return {"art_no": "", "error": "Tag par ART number clear nahi dikha."}
-                except Exception as exc:
-                    last_err = (str(exc) or type(exc).__name__)[:80]
-                    break
-    return {"art_no": "", "error": last_err or "Timeout — dobara bhejo"}
 
 
 async def _extract_tag_art_with_ocrspace(image_bytes: bytes, api_key: str = "helloworld", mime_type: str = "image/jpeg") -> dict:
@@ -10327,8 +10115,8 @@ async def _extract_tag_art_with_ocrspace(image_bytes: bytes, api_key: str = "hel
                     "language": "eng",
                     "OCREngine": eng,
                     "isOverlayRequired": "false",
-                    "detectOrientation": "true",
-                    "scale": "true",
+                    "detectOrientation": "false" if eng == "2" else "true",
+                    "scale": "false" if eng == "2" else "true",
                 }
                 r = await cli.post("https://api.ocr.space/parse/image", data=data, files=files)
                 if r.status_code != 200:
@@ -10401,7 +10189,7 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not mime_t.startswith("image/"):
                 mime_t = "image/jpeg"
         img_bytes = bytes(await tg_file.download_as_bytearray())
-        await _step(45, "⚡ Fast OCR se number scan ho raha hai…")
+        asyncio.create_task(_step(50, "⚡ Fast OCR scanning…"))
         async with _GEMINI_VISION_SEM:
             res = await _extract_tag_art_with_ocrspace(img_bytes, api_key=ocr_key, mime_type=mime_t)
     except Exception as exc:
@@ -10422,262 +10210,12 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     scan_s = round(time.monotonic() - t_start, 1)
-    await _step(100, f"⚡ <code>{art_no}</code> scanned ({scan_s}s) — tracking…")
+    asyncio.create_task(_step(100, f"⚡ <code>{art_no}</code> ({scan_s}s) — tracking…"))
     try:
         await handle_text(update, context, _override_text=art_no)
     except Exception as exc:
         logger.warning("Photo->num track failed: %s", exc)
         await _step(100, f"⚠️ <code>{art_no}</code> mila, par track fail hua — direct number bhejo.")
-
-
-async def _run_ai_diag_summary(report_json: str, api_key: str) -> str:
-    prompt = (
-        "You are a senior SRE diagnosing a Python Telegram bot + Mini-App (DMRX ALERT) on Render Free Tier (512MB RAM). "
-        "Analyze ONLY the telemetry JSON below. Reply in concise Hinglish (under 180 words) with exact bullet points:\n"
-        "1. Overall Status\n2. Bugs / JS / Button Errors (exact cause + IST time)\n"
-        "3. Slowest Bottlenecks (exact ms)\n4. Top 2 Concrete Fixes\n"
-        "Never invent numbers or errors not present in JSON. Complete every sentence cleanly.\n\n"
-        + report_json[:4800]
-    )
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 900},
-    }
-    tried = set()
-    queue = list(_GEMINI_DEFAULT_MODELS)
-    discovered = False
-    async with httpx.AsyncClient(timeout=25.0) as cli:
-        while queue:
-            mdl = queue.pop(0)
-            if mdl in tried:
-                continue
-            tried.add(mdl)
-            try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
-                r = await cli.post(url, json=payload, headers={"x-goog-api-key": api_key})
-                if r.status_code != 200:
-                    _record_gemini_usage(0, mdl, f"HTTP {r.status_code}")
-                    if r.status_code == 404 and not queue and not discovered:
-                        discovered = True
-                        for dm in await _discover_gemini_models_async(cli, api_key):
-                            if dm not in tried:
-                                queue.append(dm)
-                    continue
-                data = r.json()
-                _tok = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
-                _record_gemini_usage(_tok, mdl, "")
-                txt = _extract_gemini_text(data)
-                if txt:
-                    return txt
-            except Exception:
-                continue
-    return ""
-
-
-async def _handle_ai_chat_query(update: Update, context: ContextTypes.DEFAULT_TYPE, user_query: str):
-    chat_id = update.effective_chat.id
-    msg = update.effective_message
-    if not msg or not _is_admin(chat_id):
-        return
-    _gdb = SessionLocal()
-    try:
-        g_key = _get_gemini_api_key(_gdb)
-        if not g_key:
-            await msg.reply_text("<b>❌ Gemini API key set nahi hai.</b> Pehle <code>/geminikey</code> se key add karo.", parse_mode=ParseMode.HTML)
-            return
-        # Build live bot state snapshot (no secrets!)
-        alerts_q = _gdb.query(Alert).filter(Alert.is_active == True).order_by(Alert.id.desc()).limit(12).all()
-        alerts_brief = []
-        for a in alerts_q:
-            pr = a.product
-            alerts_brief.append({
-                "id": a.id,
-                "platform": getattr(pr, "platform", "ajio") if pr else "ajio",
-                "title": str(getattr(pr, "title", "") or "")[:55] if pr else f"Product #{a.product_id}",
-                "price": int(getattr(pr, "final_payable", 0) or getattr(pr, "current_price", 0) or 0) if pr else 0,
-                "target": int(getattr(a, "target_price", 0) or 0),
-            })
-        total_active = _gdb.query(Alert).filter(Alert.is_active == True).count()
-        total_products = _gdb.query(Product).count()
-        s_keys_cnt = len(_get_scraperapi_keys(_gdb))
-        interval_min = get_setting_int(_gdb, "check_interval_min", 15)
-        err_rows = (
-            _gdb.query(ActivityLog)
-            .filter(ActivityLog.created_at >= _BOT_BOOT_UTC, ActivityLog.status.in_(["ERROR", "ERR", "FAIL", "FAILED", "WARN", "WARNING"]))
-            .order_by(ActivityLog.id.desc())
-            .limit(10)
-            .all()
-        )
-        errs_6h = []
-        for er in err_rows:
-            _ts = getattr(er, "created_at", None)
-            _ts_s = _ts.astimezone(IST).strftime("%d %b %I:%M %p") if _ts else ""
-            errs_6h.append({
-                "ts": _ts_s,
-                "type": str(getattr(er, "event_type", "")),
-                "detail": re.sub(r"key\s+[^|\s]+", "key [hidden]", str(getattr(er, "details", "") or ""), flags=re.I)[:120],
-            })
-        g_stats = _get_gemini_stats(_gdb)
-    finally:
-        _gdb.close()
-
-    qa_events = []
-    try:
-        qa_events = webapp_app.get_diag_snapshot(25)
-    except Exception:
-        pass
-
-    ctx_obj = {
-        "active_alerts_count": total_active,
-        "tracked_products_count": total_products,
-        "sample_alerts": alerts_brief,
-        "scraperapi_keys_count": s_keys_cnt,
-        "check_interval_min": interval_min,
-        "gemini_today": {"calls": g_stats["calls_today"], "tokens": g_stats["tokens_today"], "model": g_stats["last_model"]},
-        "errors_last_6h": errs_6h,
-        "frontend_qa_events": qa_events[-10:],
-    }
-
-    st_msg = await msg.reply_text("<b>🤖 AI soch raha hai…</b>", parse_mode=ParseMode.HTML)
-    sys_prompt = (
-        "You are DMRX ALERT Bot's built-in AI Copilot speaking concise, friendly Hinglish to the bot admin. "
-        "You have live bot telemetry JSON below. Answer accurately using ONLY the live data. "
-        "If the user asks you to perform a supported bot action, set 'action' to ONE of these exact values:\n"
-        "- 'run_diag': run full Auto-QA /diag test\n"
-        "- 'check_now': check prices of all active products now\n"
-        "- 'remove_expired_keys': remove expired/0-credit ScraperAPI keys\n"
-        "- 'set_interval': change check interval in minutes (put integer minutes in 'arg', e.g. '10')\n"
-        "- 'list_alerts': show tracked watchlist\n"
-        "- 'show_status': show bot status & server health\n"
-        "- 'track_art_or_url': track a product URL or Ajio ART number (put URL or ART digits in 'arg')\n"
-        "- 'none': just answer/explain without running an action\n\n"
-        'Return ONLY valid JSON: {"reply": "<short Hinglish answer, max 160 words>", "action": "<action_name>", "arg": "<optional string>"}.\n\n'
-        "LIVE BOT CONTEXT:\n" + json.dumps(ctx_obj, ensure_ascii=False)[:4200] + "\n\nUSER MESSAGE:\n" + user_query[:800]
-    )
-    payload = {
-        "contents": [{"parts": [{"text": sys_prompt}]}],
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 900, "responseMimeType": "application/json"},
-    }
-    tried = set()
-    queue = list(_GEMINI_DEFAULT_MODELS)
-    discovered = False
-    raw_txt = ""
-    last_err = ""
-    async with httpx.AsyncClient(timeout=25.0) as cli:
-        while queue:
-            mdl = queue.pop(0)
-            if mdl in tried:
-                continue
-            tried.add(mdl)
-            try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
-                r = await cli.post(url, json=payload, headers={"x-goog-api-key": g_key})
-                if r.status_code != 200:
-                    last_err = f"HTTP {r.status_code}"
-                    _record_gemini_usage(0, mdl, last_err)
-                    if r.status_code == 404 and not queue and not discovered:
-                        discovered = True
-                        for dm in await _discover_gemini_models_async(cli, g_key):
-                            if dm not in tried:
-                                queue.append(dm)
-                    continue
-                data = r.json()
-                _tok = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
-                _record_gemini_usage(_tok, mdl, "")
-                raw_txt = _extract_gemini_text(data)
-                if raw_txt:
-                    break
-            except Exception as exc:
-                last_err = str(exc)[:80]
-
-    if not raw_txt:
-        await st_msg.edit_text(f"<b>⚠️ AI reply failed ({html.escape(last_err or 'no response')}).</b>", parse_mode=ParseMode.HTML)
-        return
-
-    reply_txt = raw_txt
-    action = "none"
-    arg = ""
-    m = re.search(r"\{[\s\S]*\}", raw_txt)
-    if m:
-        try:
-            obj = json.loads(m.group(0))
-            reply_txt = str(obj.get("reply") or raw_txt).strip()
-            action = str(obj.get("action") or "none").strip()
-            arg = str(obj.get("arg") or "").strip()
-        except Exception:
-            pass
-
-    kb_chat = InlineKeyboardMarkup([[
-        styled_btn("🧪 Run /diag", callback_data="cfg:ai_diag", style="primary"),
-        styled_btn("❌ Exit AI Chat", callback_data="cfg:ai_exit", style="danger"),
-    ]])
-    await st_msg.edit_text(
-        f"<b>🤖 AI Copilot</b>\n<blockquote>{html.escape(reply_txt[:3400])}</blockquote>",
-        parse_mode=ParseMode.HTML,
-        reply_markup=kb_chat,
-    )
-
-    # Execute requested action cleanly
-    try:
-        if action == "run_diag":
-            await cmd_diag(update, context)
-        elif action == "check_now":
-            await cmd_checknow(update, context)
-        elif action == "list_alerts":
-            await cmd_list(update, context)
-        elif action == "show_status":
-            await cmd_status(update, context)
-        elif action == "set_interval":
-            mins = int(re.sub(r"\D", "", arg) or "0")
-            if 1 <= mins <= 1440:
-                _idb = SessionLocal()
-                try:
-                    set_setting(_idb, "check_interval_min", str(mins))
-                finally:
-                    _idb.close()
-                await msg.reply_text(f"<b>✅ Check interval updated to {mins} min!</b>", parse_mode=ParseMode.HTML)
-        elif action == "remove_expired_keys":
-            _kdb = SessionLocal()
-            try:
-                keys_now = _get_scraperapi_keys(_kdb)
-                if keys_now:
-                    details = await check_all_scraperapi_credits(keys_now)
-                    active_k = [k for k, d in zip(keys_now, details) if bool(d.get("ok") and int(d.get("remaining") or 0) > 0)]
-                    rem_c = len(keys_now) - len(active_k)
-                    if rem_c > 0:
-                        _save_scraperapi_keys(_kdb, active_k)
-                        await msg.reply_text(f"<b>🧹 {rem_c} expired key(s) removed ({len(active_k)} active kept).</b>", parse_mode=ParseMode.HTML)
-                    else:
-                        await msg.reply_text(f"<b>✅ Sabhi {len(active_k)} ScraperAPI keys active hain — koi expired key nahi mili.</b>", parse_mode=ParseMode.HTML)
-            finally:
-                _kdb.close()
-        elif action == "track_art_or_url" and arg:
-            await handle_text(update, context, _override_text=arg)
-    except Exception as act_exc:
-        logger.warning("AI action %s failed: %s", action, act_exc)
-        await msg.reply_text(f"<b>⚠️ Action <code>{html.escape(action)}</code> failed: {html.escape(str(act_exc)[:120])}</b>", parse_mode=ParseMode.HTML)
-
-
-async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    msg = update.effective_message
-    if not msg:
-        return
-    if not _is_admin(chat_id):
-        await msg.reply_text("<b>🔒 Admin only command.</b>", parse_mode=ParseMode.HTML)
-        return
-    q_txt = " ".join(getattr(context, "args", None) or []).strip()
-    if not q_txt:
-        PENDING_INPUT[chat_id] = {"mode": "ai_chat"}
-        await msg.reply_text(
-            "<b>💬 AI COPILOT CHAT ON</b>\n"
-            "<blockquote><b>Seedha apna sawal ya command likho (ya <code>/ai bot me kya error hai?</code> bhejo).\n"
-            "Main live logs, timings, errors check karke bataunga aur bolne par bot actions bhi chalaunga.</b></blockquote>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Exit AI Chat", callback_data="cfg:ai_exit", style="danger")]]),
-        )
-        return
-    await _handle_ai_chat_query(update, context, q_txt)
 
 
 async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -10690,7 +10228,6 @@ async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
     st_msg = await _msg_obj.reply_text("<b>🧪 Auto-QA Diagnostics chal raha hai (DB · Search · Errors · Timings)…</b>", parse_mode=ParseMode.HTML)
 
     checks = {}
-    g_key = ""
     s_keys = []
     proxies = []
     recent_db_errs = []
@@ -10706,7 +10243,6 @@ async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
         s_keys = _get_scraperapi_keys(_db)
         proxies = _get_proxies(_db)
         checks["scraperapi_keys_count"] = len(s_keys)
-        g_key = _get_gemini_api_key(_db)
         try:
             err_rows = (
                 _db.query(ActivityLog)
@@ -10786,19 +10322,11 @@ async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"</b></blockquote>"
     )
 
-    ai_txt = ""
-    if g_key:
-        ai_txt = await _run_ai_diag_summary(json.dumps(payload_obj, ensure_ascii=False), g_key)
-
-    if ai_txt:
-        out = scorecard + f"\n<b>🤖 AI Root-Cause Analysis</b>\n<blockquote>{html.escape(ai_txt)}</blockquote>"
-    else:
-        details_lines = []
-        for e in (js_errs[-3:] + api_errs[-3:] + slow_apis[-3:]):
-            details_lines.append(f"• [{e.get('ts')}] {e.get('kind')} {e.get('name')} ({e.get('ms')}ms): {e.get('detail')}")
-        extra = ("\n" + html.escape("\n".join(details_lines))) if details_lines else "\n• Zero captured frontend/API bugs so far!"
-        note = "" if g_key else "\n<i>(Tip: /geminikey set karke AI summary enable karein.)</i>"
-        out = scorecard + f"\n<b>📋 Recent Events</b><blockquote>{extra}</blockquote>" + note
+    details_lines = []
+    for e in (js_errs[-3:] + api_errs[-3:] + slow_apis[-3:]):
+        details_lines.append(f"• [{e.get('ts')}] {e.get('kind')} {e.get('name')} ({e.get('ms')}ms): {e.get('detail')}")
+    extra = ("\n" + html.escape("\n".join(details_lines))) if details_lines else "\n• Zero captured frontend/API bugs so far!"
+    out = scorecard + f"\n<b>📋 Recent Events</b><blockquote>{extra}</blockquote>"
 
     await st_msg.edit_text(out[:3900], parse_mode=ParseMode.HTML)
 
@@ -10829,13 +10357,11 @@ def main():
     app.add_handler(CommandHandler("help", cmd_help, block=False))
     app.add_handler(CommandHandler("status", cmd_status, block=False))
     app.add_handler(CommandHandler("logs", cmd_logs, block=False))
-    app.add_handler(CommandHandler("ai", cmd_ai, block=False))
     app.add_handler(CommandHandler("diag", cmd_diag, block=False))
     app.add_handler(CommandHandler("settings", cmd_settings, block=False))
     app.add_handler(CommandHandler("render", cmd_render, block=False))
     app.add_handler(CommandHandler("setkey", cmd_setkey, block=False))
     app.add_handler(CommandHandler("ocrkey", cmd_ocrkey, block=False))
-    app.add_handler(CommandHandler("geminikey", cmd_geminikey, block=False))
     app.add_handler(CommandHandler("credits", cmd_credits, block=False))
     app.add_handler(CommandHandler("proxies", cmd_proxies, block=False))
     app.add_handler(CommandHandler("setlogo", cmd_setlogo, block=False))
