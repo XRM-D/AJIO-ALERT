@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_views.py | v38 · 18 Dec 2026 · 06:06 PM IST
+# DMRX ALERT | webapp_views.py | v40 · 18 Dec 2026 · 06:16 PM IST
 """
 DMRX ALERT — Zero-OOM Dark-Mode Telegram Mini-App Views (Pure Stdlib)
 Serves:
@@ -2104,6 +2104,9 @@ document.getElementById("zReset").addEventListener("click", () => {{
 }});
 
 
+window.addEventListener("error", (ev) => {{
+  try {{ fetch("/api/client_diag", {{ method: "POST", headers: {{"Content-Type":"application/json"}}, body: JSON.stringify({{kind:"JS_ERR",name:"history",detail:String((ev&&ev.message)||"err").slice(0,220)}}), keepalive:true }}).catch(()=>{{}}); }} catch(_) {{}}
+}});
 let _htToastT = null;
 function hToast(msg) {{
   let el = document.getElementById("histToast");

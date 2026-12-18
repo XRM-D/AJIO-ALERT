@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v38 · 18 Dec 2026 · 06:06 PM IST
+# DMRX ALERT | bot.py | v40 · 18 Dec 2026 · 06:16 PM IST
 import asyncio
 import time
 import csv
@@ -6683,12 +6683,12 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"<b>❌ Invalid cookies JSON: {html.escape(str(exc))}</b>", parse_mode=ParseMode.HTML)
 
 
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _override_text: Optional[str] = None):
     chat_id = update.effective_chat.id
     ok = await _ensure_access(chat_id, update.effective_user, context, reply_fn=update.message.reply_text)
     if not ok:
         return
-    text = (update.message.text or update.message.caption or "").strip()
+    text = (_override_text if _override_text is not None else (update.message.text or update.message.caption or "")).strip()
 
     # Handle persistent bottom quick-nav bar taps
     if text == "➕ Add Product":
@@ -6748,6 +6748,38 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat_id in PENDING_INPUT:
         state_obj = PENDING_INPUT.pop(chat_id)
         mode = state_obj.get("mode")
+
+        if mode == "gemini_key":
+            if not _is_admin(chat_id):
+                return
+            gk = text.strip()
+            if gk.lower() in ("clear", "remove", "delete", "off"):
+                _gdb = SessionLocal()
+                try:
+                    set_setting(_gdb, "gemini_api_key", "")
+                finally:
+                    _gdb.close()
+                await update.message.reply_text("<b>🗑️ Gemini API key cleared.</b>", parse_mode=ParseMode.HTML)
+                return
+            if not (gk.startswith("AIza") and len(gk) >= 25):
+                PENDING_INPUT[chat_id] = state_obj
+                await update.message.reply_text("<b>❌ Invalid Gemini API key.</b> It should start with <code>AIza...</code> (or send <code>/cancel</code>).", parse_mode=ParseMode.HTML)
+                return
+            _gdb = SessionLocal()
+            try:
+                set_setting(_gdb, "gemini_api_key", gk)
+            finally:
+                _gdb.close()
+            try:
+                await update.message.delete()
+            except Exception:
+                pass
+            await update.message.reply_text(
+                "<b>✅ Gemini API Key Saved!</b>\n<blockquote><b>Ab koi bhi Ajio/Reliance store tag ki photo seedha bot me bhejo — ART number auto-detect hoke product track ho jayega.</b></blockquote>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=main_menu_keyboard(chat_id),
+            )
+            return
 
         if mode == "exp_query":
             if not _is_admin(chat_id):
@@ -9839,6 +9871,322 @@ async def cmd_render(update: Update, context: ContextTypes.DEFAULT_TYPE):
         db.close()
     await update.message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
 
+def _get_gemini_api_key(db=None) -> str:
+    val = ""
+    if db is not None:
+        try:
+            val = str(get_setting_str(db, "gemini_api_key", "") or "").strip()
+        except Exception:
+            val = ""
+    return val or str(os.getenv("GEMINI_API_KEY", "") or "").strip()
+
+
+async def cmd_geminikey(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not _is_admin(chat_id):
+        await update.message.reply_text("<b>🔒 Admin only command.</b>", parse_mode=ParseMode.HTML)
+        return
+    args = list(getattr(context, "args", None) or [])
+    if args:
+        gk = args[0].strip()
+        if gk.lower() in ("clear", "remove", "delete", "off"):
+            _gdb = SessionLocal()
+            try:
+                set_setting(_gdb, "gemini_api_key", "")
+            finally:
+                _gdb.close()
+            await update.message.reply_text("<b>🗑️ Gemini API key cleared.</b>", parse_mode=ParseMode.HTML)
+            return
+        if not (gk.startswith("AIza") and len(gk) >= 25):
+            await update.message.reply_text("<b>❌ Invalid key.</b> Usage: <code>/geminikey AIza...</code>", parse_mode=ParseMode.HTML)
+            return
+        _gdb = SessionLocal()
+        try:
+            set_setting(_gdb, "gemini_api_key", gk)
+        finally:
+            _gdb.close()
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+        await update.message.reply_text(
+            "<b>✅ Gemini API Key Saved!</b>\n<blockquote><b>Ab Ajio/Reliance tag ki photo bhejo — bot auto ART number nikal kar product track karega.</b></blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    _gdb = SessionLocal()
+    try:
+        cur_k = _get_gemini_api_key(_gdb)
+    finally:
+        _gdb.close()
+    PENDING_INPUT[chat_id] = {"mode": "gemini_key"}
+    st_txt = "Configured ✅" if cur_k else "Not set ❌"
+    await update.message.reply_text(
+        f"<b>🤖 GEMINI VISION API KEY ({st_txt})</b>\n"
+        "<blockquote><b>Paste your Google AI Studio key (<code>AIza...</code>) as the next message.\n"
+        "Security: message auto-delete ho jayega aur key logs me print nahi hogi.\n"
+        "Remove karne ke liye bhejo: <code>clear</code></b></blockquote>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str) -> dict:
+    import base64
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    prompt = (
+        "Read this Reliance Retail / Ajio clothing or footwear price tag photo. "
+        "Extract ONLY valid JSON with keys: "
+        "art_no (digits only for ART number, e.g. 443118128009; empty string if not visible), "
+        "color (e.g. STONE, NAVY; empty if missing), "
+        "size (e.g. M, L, UK 9; empty if missing), "
+        "mrp (integer or 0). No markdown, no explanation."
+    )
+    payload = {
+        "contents": [{
+            "parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
+            ]
+        }],
+        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 120},
+    }
+    models = ("gemini-2.5-flash-lite", "gemini-2.5-flash")
+    last_err = ""
+    async with httpx.AsyncClient(timeout=20.0) as cli:
+        for mdl in models:
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={api_key}"
+                r = await cli.post(url, json=payload)
+                if r.status_code != 200:
+                    last_err = f"HTTP {r.status_code}"
+                    continue
+                data = r.json()
+                txt = (
+                    data.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                ).strip()
+                m = re.search(r"\{[\s\S]*?\}", txt)
+                if m:
+                    parsed = json.loads(m.group(0))
+                    raw_art = re.sub(r"\D", "", str(parsed.get("art_no") or ""))
+                    if re.match(r"^[4-7]\d{8}(?:\d{3})?$", raw_art):
+                        parsed["art_no"] = raw_art
+                        return parsed
+                # Fallback regex scan in raw response text
+                m2 = re.search(r"\b([4-7]\d{8}(?:\d{3})?)\b", txt)
+                if m2:
+                    return {"art_no": m2.group(1), "color": "", "size": "", "mrp": 0}
+                return {"art_no": "", "error": "Tag par ART number clear nahi dikha."}
+            except Exception as exc:
+                last_err = str(exc)[:80]
+    return {"art_no": "", "error": last_err or "Gemini Vision failed"}
+
+
+async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    ok = await _ensure_access(chat_id, update.effective_user, context, reply_fn=update.message.reply_text)
+    if not ok:
+        return
+    msg = update.message
+    if not msg or not msg.photo:
+        return
+    _gdb = SessionLocal()
+    try:
+        g_key = _get_gemini_api_key(_gdb)
+    finally:
+        _gdb.close()
+    if not g_key:
+        await msg.reply_text(
+            "<b>📷 Tag Photo Scanner setup nahi hai.</b>\n"
+            "<blockquote><b>Admin command <code>/geminikey</code> chala kar apni free Google AI Studio key paste karein — phir photo bhejte hi ART number auto-track ho jayega.</b></blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    st_msg = await msg.reply_text("<b>📷 Tag scan kar raha hoon (ART number)…</b>", parse_mode=ParseMode.HTML)
+    try:
+        tg_file = await msg.photo[-1].get_file()
+        img_bytes = bytes(await tg_file.download_as_bytearray())
+        res = await _extract_tag_art_with_gemini(img_bytes, g_key)
+    except Exception as exc:
+        logger.warning("Photo tag scan failed: %s", exc)
+        await st_msg.edit_text("<b>❌ Photo read nahi hui — dobara clear photo bhejo.</b>", parse_mode=ParseMode.HTML)
+        return
+
+    art_no = str(res.get("art_no") or "").strip()
+    if not art_no:
+        err_note = html.escape(str(res.get("error") or "ART number nahi mila."))
+        await st_msg.edit_text(f"<b>⚠️ {err_note}</b>\n<blockquote><b>Clear close-up photo bhejo ya direct 12-digit ART number type karo.</b></blockquote>", parse_mode=ParseMode.HTML)
+        return
+
+    meta_parts = [f"ART <code>{art_no}</code>"]
+    if res.get("size"):
+        meta_parts.append(f"Size {html.escape(str(res['size']))}")
+    if res.get("color"):
+        meta_parts.append(html.escape(str(res["color"])))
+    if int(res.get("mrp") or 0) > 0:
+        meta_parts.append(f"MRP ₹{int(res['mrp']):,}")
+    await st_msg.edit_text(f"<b>🏷️ {' · '.join(meta_parts)}</b>\n<b>🔎 Ajio par search &amp; track kar raha hoon…</b>", parse_mode=ParseMode.HTML)
+
+    # Reuse handle_text seamlessly by routing the extracted ART digits into it!
+    try:
+        await handle_text(update, context, _override_text=art_no)
+    except Exception as exc:
+        logger.warning("Photo->ART track failed: %s", exc)
+        await msg.reply_text(f"<b>⚠️ ART <code>{art_no}</code> mil gaya, par auto-track failed — is number ko directly paste karo.</b>", parse_mode=ParseMode.HTML)
+
+
+async def _run_ai_diag_summary(report_json: str, api_key: str) -> str:
+    prompt = (
+        "You are a senior SRE diagnosing a Python Telegram bot + Mini-App (DMRX ALERT) on Render Free Tier (512MB RAM). "
+        "Analyze ONLY the telemetry JSON below. Reply in concise Hinglish (under 180 words) with exact bullet points:\n"
+        "1. Overall Status\n2. Bugs / JS / Button Errors (exact cause + time)\n"
+        "3. Slowest Bottlenecks (exact ms)\n4. Top 2 Concrete Fixes\n"
+        "Never invent numbers not present in JSON.\n\n"
+        + report_json[:4500]
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 380},
+    }
+    async with httpx.AsyncClient(timeout=22.0) as cli:
+        for mdl in ("gemini-2.5-flash-lite", "gemini-2.5-flash"):
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={api_key}"
+                r = await cli.post(url, json=payload)
+                if r.status_code != 200:
+                    continue
+                data = r.json()
+                txt = (
+                    data.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                ).strip()
+                if txt:
+                    return txt
+            except Exception:
+                continue
+    return ""
+
+
+async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not _is_admin(chat_id):
+        await update.message.reply_text("<b>🔒 Admin only command.</b>", parse_mode=ParseMode.HTML)
+        return
+    st_msg = await update.message.reply_text("<b>🧪 Auto-QA Diagnostics chal raha hai (DB · Search · Errors · Timings)…</b>", parse_mode=ParseMode.HTML)
+
+    checks = {}
+    g_key = ""
+    s_keys = []
+    proxies = []
+    recent_db_errs = []
+
+    # 1) DB Ping
+    t0 = time.monotonic()
+    _db = SessionLocal()
+    try:
+        from sqlalchemy import text as _sa_text
+        _db.execute(_sa_text("SELECT 1"))
+        checks["db_ping_ms"] = int((time.monotonic() - t0) * 1000)
+        checks["db_status"] = "OK"
+        s_keys = _get_scraperapi_keys(_db)
+        proxies = _get_proxies(_db)
+        checks["scraperapi_keys_count"] = len(s_keys)
+        g_key = _get_gemini_api_key(_db)
+        try:
+            err_rows = (
+                _db.query(ActivityLog)
+                .filter(ActivityLog.status.in_(["ERROR", "ERR", "FAIL", "FAILED", "WARN", "WARNING"]))
+                .order_by(ActivityLog.id.desc())
+                .limit(20)
+                .all()
+            )
+            for er in err_rows:
+                recent_db_errs.append({
+                    "type": str(getattr(er, "event_type", "")),
+                    "status": str(getattr(er, "status", "")),
+                    "detail": re.sub(r"key\s+[^|\s]+", "key [hidden]", str(getattr(er, "details", "") or ""), flags=re.I)[:140],
+                })
+        except Exception:
+            pass
+    except Exception as exc:
+        checks["db_status"] = f"FAIL: {str(exc)[:80]}"
+        checks["db_ping_ms"] = int((time.monotonic() - t0) * 1000)
+    finally:
+        _db.close()
+
+    # 2) Live 1-page Ajio Search timing test
+    t_s = time.monotonic()
+    try:
+        sr = await asyncio.wait_for(
+            search_ajio_products(query="shoes", page_size=15, scraperapi_keys=s_keys, proxies=proxies, max_pages=1),
+            timeout=18.0,
+        )
+        items = (sr.get("items") or []) if isinstance(sr, dict) else []
+        checks["ajio_search_ms"] = int((time.monotonic() - t_s) * 1000)
+        checks["ajio_search_items"] = len(items)
+        checks["ajio_search_status"] = "OK" if items else "EMPTY"
+    except Exception as exc:
+        checks["ajio_search_ms"] = int((time.monotonic() - t_s) * 1000)
+        checks["ajio_search_status"] = f"FAIL: {str(exc)[:80]}"
+
+    # 3) Pull frontend/API auto-QA ring buffer
+    qa_events = []
+    try:
+        import webapp_app as _wa
+        qa_events = _wa.get_diag_snapshot(40)
+    except Exception:
+        pass
+
+    js_errs = [e for e in qa_events if str(e.get("kind", "")).startswith("JS_")]
+    api_errs = [e for e in qa_events if e.get("kind") == "API_ERR"]
+    slow_apis = [e for e in qa_events if e.get("kind") == "SLOW_API"]
+
+    payload_obj = {
+        "self_test": checks,
+        "counts": {
+            "js_errors": len(js_errs),
+            "api_errors": len(api_errs),
+            "slow_apis": len(slow_apis),
+            "db_err_rows": len(recent_db_errs),
+        },
+        "recent_js_errors": js_errs[-10:],
+        "recent_api_errors": api_errs[-10:],
+        "recent_slow_apis": slow_apis[-10:],
+        "recent_db_errors": recent_db_errs[:10],
+    }
+
+    scorecard = (
+        f"<b>🧪 DMRX AUTO-QA REPORT</b>\n"
+        f"<blockquote><b>"
+        f"DB Ping: {checks.get('db_status')} ({checks.get('db_ping_ms', 0)}ms)\n"
+        f"Ajio Search: {checks.get('ajio_search_status')} ({checks.get('ajio_search_ms', 0)}ms · {checks.get('ajio_search_items', 0)} items)\n"
+        f"Keys Active: {checks.get('scraperapi_keys_count', 0)}\n"
+        f"JS/Button Errors: {len(js_errs)} · API Errors: {len(api_errs)} · Slow APIs (≥3s): {len(slow_apis)}"
+        f"</b></blockquote>"
+    )
+
+    ai_txt = ""
+    if g_key:
+        ai_txt = await _run_ai_diag_summary(json.dumps(payload_obj, ensure_ascii=False), g_key)
+
+    if ai_txt:
+        out = scorecard + f"\n<b>🤖 AI Root-Cause Analysis</b>\n<blockquote>{html.escape(ai_txt)}</blockquote>"
+    else:
+        details_lines = []
+        for e in (js_errs[-3:] + api_errs[-3:] + slow_apis[-3:]):
+            details_lines.append(f"• [{e.get('ts')}] {e.get('kind')} {e.get('name')} ({e.get('ms')}ms): {e.get('detail')}")
+        extra = ("\n" + html.escape("\n".join(details_lines))) if details_lines else "\n• Zero captured frontend/API bugs so far!"
+        note = "" if g_key else "\n<i>(Tip: /geminikey set karke AI summary enable karein.)</i>"
+        out = scorecard + f"\n<b>📋 Recent Events</b><blockquote>{extra}</blockquote>" + note
+
+    await st_msg.edit_text(out[:3900], parse_mode=ParseMode.HTML)
+
+
 def main():
     if not TELEGRAM_BOT_TOKEN:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is missing in .env!")
@@ -9865,9 +10213,11 @@ def main():
     app.add_handler(CommandHandler("help", cmd_help, block=False))
     app.add_handler(CommandHandler("status", cmd_status, block=False))
     app.add_handler(CommandHandler("logs", cmd_logs, block=False))
+    app.add_handler(CommandHandler("diag", cmd_diag, block=False))
     app.add_handler(CommandHandler("settings", cmd_settings, block=False))
     app.add_handler(CommandHandler("render", cmd_render, block=False))
     app.add_handler(CommandHandler("setkey", cmd_setkey, block=False))
+    app.add_handler(CommandHandler("geminikey", cmd_geminikey, block=False))
     app.add_handler(CommandHandler("credits", cmd_credits, block=False))
     app.add_handler(CommandHandler("proxies", cmd_proxies, block=False))
     app.add_handler(CommandHandler("setlogo", cmd_setlogo, block=False))
@@ -9882,6 +10232,7 @@ def main():
     app.add_handler(CommandHandler("debug_last", cmd_debug_last, block=False))
     app.add_handler(CallbackQueryHandler(handle_callback, block=False))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document, block=False))
+    app.add_handler(MessageHandler(filters.PHOTO & ~filters.COMMAND, handle_tag_photo, block=False))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_text, block=False))
 
     start_monitor_ticker(app)

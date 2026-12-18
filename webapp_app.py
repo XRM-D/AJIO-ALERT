@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v38 · 18 Dec 2026 · 06:06 PM IST
+# DMRX ALERT | webapp_app.py | v40 · 18 Dec 2026 · 06:16 PM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -903,6 +903,36 @@ def _build_product_analytics_json(db, pid: int, alert_id: int = 0, scope: str = 
     }
 
 
+
+# ---------- AUTO-QA DIAGNOSTIC RING BUFFER (v40) ----------
+from collections import deque as _diag_deque
+_DIAG_LOCK = threading.Lock()
+_DIAG_EVENTS = _diag_deque(maxlen=200)
+
+
+def record_diag_event(kind: str, name: str, ms: int = 0, status: int = 0, detail: str = "") -> None:
+    try:
+        clean_d = re.sub(r"(?:AIza[0-9A-Za-z_-]{15,}|api_key=[^&\s]+|bot[0-9]+:[A-Za-z0-9_-]+)", "[REDACTED]", str(detail or ""))[:260]
+        ev = {
+            "ts": datetime.now(IST).strftime("%d %b %H:%M:%S") if "IST" in globals() else datetime.utcnow().strftime("%H:%M:%S"),
+            "kind": str(kind or "INFO")[:24],
+            "name": str(name or "")[:64],
+            "ms": int(ms or 0),
+            "status": int(status or 0),
+            "detail": clean_d,
+        }
+        with _DIAG_LOCK:
+            _DIAG_EVENTS.append(ev)
+    except Exception:
+        pass
+
+
+def get_diag_snapshot(limit: int = 60) -> list:
+    with _DIAG_LOCK:
+        items = list(_DIAG_EVENTS)
+    return items[-max(1, min(200, int(limit or 60))):]
+
+
 def handle_api(method: str, name: str, body: dict, init_data: str):
     """Returns (status, dict)."""
     _t_api = time.monotonic()
@@ -918,6 +948,18 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 return 200, _data(db, chat_id, is_adm)
             if method == "GET" and name == "logs":
                 return 200, _query_filtered_logs(db, body or {}, chat_id, is_adm)
+            if method == "GET" and name == "diag/events":
+                _require_admin(chat_id)
+                return 200, {"events": get_diag_snapshot(80)}
+            if method == "POST" and name == "client_diag":
+                record_diag_event(
+                    str((body or {}).get("kind") or "JS_ERR"),
+                    str((body or {}).get("name") or "ui"),
+                    int((body or {}).get("ms") or 0),
+                    int((body or {}).get("status") or 0),
+                    str((body or {}).get("detail") or ""),
+                )
+                return 200, {"ok": True}
 
             if method != "POST":
                 raise ApiError("Not found", 404)
@@ -1464,6 +1506,11 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
         _ms_api = int((time.monotonic() - _t_api) * 1000)
         if name != "logs" or _ms_api >= 250:
             logger.info("[PERF] API %s status=%d ms=%d uid=%s", name, _api_st, _ms_api, _api_uid)
+        if name != "client_diag":
+            if _api_st >= 400:
+                record_diag_event("API_ERR", name, _ms_api, _api_st, f"HTTP {_api_st}")
+            elif _ms_api >= 3000:
+                record_diag_event("SLOW_API", name, _ms_api, _api_st, f"{_ms_api}ms")
 
 
 # ---------- FULL-FEATURE TELEGRAM MINI-APP UI ----------
@@ -1815,6 +1862,26 @@ function toast(msg) {
   clearTimeout(_toastT);
   _toastT = setTimeout(() => el.classList.remove('show'), 2300);
 }
+
+function _reportClientDiag(kind, name, ms, status, detail) {
+  try {
+    const initData = (tg && tg.initData) ? tg.initData : '';
+    fetch('/api/client_diag', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Init-Data': initData },
+      body: JSON.stringify({ kind, name, ms: Math.round(ms || 0), status: status || 0, detail: String(detail || '').slice(0, 240) }),
+      keepalive: true,
+    }).catch(() => {});
+  } catch (_) {}
+}
+window.addEventListener('error', (ev) => {
+  const loc = (ev && ev.filename ? String(ev.filename).split('/').pop() : '') + ':' + (ev && ev.lineno || 0);
+  _reportClientDiag('JS_ERR', loc || 'window', 0, 0, (ev && ev.message) || 'Unknown JS error');
+});
+window.addEventListener('unhandledrejection', (ev) => {
+  const msg = ev && ev.reason ? (ev.reason.message || String(ev.reason)) : 'Promise rejected';
+  _reportClientDiag('JS_PROMISE', 'rejection', 0, 0, msg);
+});
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
