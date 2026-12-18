@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v43 · 18 Dec 2026 · 06:38 PM IST
+# DMRX ALERT | bot.py | v44 · 18 Dec 2026 · 07:12 PM IST
 import asyncio
 import time
 import csv
@@ -6658,8 +6658,15 @@ async def cmd_debug_last(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ==================== MESSAGE HANDLERS ====================
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    doc = update.message.document
-    if not doc or not (doc.file_name or "").endswith(".json"):
+    doc = update.message.document if update.message else None
+    if not doc:
+        return
+    _fname = (doc.file_name or "").lower()
+    _mime = (doc.mime_type or "").lower()
+    if _mime.startswith("image/") or _fname.endswith((".jpg", ".jpeg", ".png", ".webp", ".heic")):
+        await handle_tag_photo(update, context)
+        return
+    if not _fname.endswith(".json"):
         return
     if not _is_admin(update.effective_chat.id):
         await update.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
@@ -6752,6 +6759,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
     if chat_id in PENDING_INPUT:
         state_obj = PENDING_INPUT.pop(chat_id)
         mode = state_obj.get("mode")
+
+        if mode == "ai_chat":
+            if not _is_admin(chat_id):
+                return
+            if text.lower() in ("exit", "stop", "bye", "band", "cancel"):
+                await update.message.reply_text("<b>✅ AI Chat mode band kar diya.</b>", parse_mode=ParseMode.HTML)
+                return
+            # Stay in continuous AI chat mode until user taps Exit or /cancel
+            PENDING_INPUT[chat_id] = {"mode": "ai_chat"}
+            await _handle_ai_chat_query(update, context, text)
+            return
 
         if mode == "gemini_key":
             if not _is_admin(chat_id):
@@ -7470,6 +7488,23 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
             elif sub_ai == "ai_diag":
                 await cmd_diag(update, context)
+            elif sub_ai == "ai_chat":
+                PENDING_INPUT[chat_id] = {"mode": "ai_chat"}
+                await q.message.reply_text(
+                    "<b>💬 AI COPILOT CHAT ACTIVE</b>\n"
+                    "<blockquote><b>Ab kuch bhi poochho ya bol ke kaam karwao — jaise:\n"
+                    "• \"bot me kya problem hai?\"\n"
+                    "• \"sab products check karo\"\n"
+                    "• \"expired keys hatao\"\n"
+                    "• \"interval 10 min kar do\"\n"
+                    "• \"diag run karo\"\n\n"
+                    "Band karne ke liye <code>/cancel</code> bhejo ya neeche Exit dabao.</b></blockquote>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Exit AI Chat", callback_data="cfg:ai_exit", style="danger")]]),
+                )
+            elif sub_ai == "ai_exit":
+                PENDING_INPUT.pop(chat_id, None)
+                await q.message.reply_text("<b>✅ AI Chat mode band kar diya.</b>", parse_mode=ParseMode.HTML)
             return
         if action == "adm":
             if not _is_admin(chat_id):
@@ -9710,6 +9745,7 @@ async def post_init(app: Application) -> None:
         [
             BotCommand("start", "Open DMRX ALERT Dashboard"),
             BotCommand("web", "Open DMRX ALERT WebView Directly"),
+            BotCommand("ai", "Chat with AI Copilot & Control Bot"),
             BotCommand("diag", "Run Full Auto-QA & AI Diagnostics"),
             BotCommand("geminikey", "Set / Manage Gemini AI Key"),
             BotCommand("list", "My Tracked Watchlist"),
@@ -9968,7 +10004,8 @@ def _render_ai_menu_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
         f"</b></blockquote>"
     )
     kb = InlineKeyboardMarkup([
-        [styled_btn("🧪 Run Full Auto-QA + AI Report", callback_data="cfg:ai_diag", style="success")],
+        [styled_btn("💬 Chat with AI Copilot", callback_data="cfg:ai_chat", style="success")],
+        [styled_btn("🧪 Run Full Auto-QA + AI Report", callback_data="cfg:ai_diag", style="primary")],
         [styled_btn("🔑 Set / Change AI Key", callback_data="cfg:ai_setkey", style="primary"),
          styled_btn("🔄 Refresh", callback_data="cfg:ai_menu", style="primary")],
         [styled_btn("🗑️ Clear AI Key", callback_data="cfg:ai_clearkey", style="danger"),
@@ -10073,31 +10110,57 @@ async def _discover_gemini_models_async(cli: httpx.AsyncClient, api_key: str) ->
         return []
 
 
-async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str) -> dict:
+def _extract_gemini_text(data: dict) -> str:
+    """Safely extract all non-thought text parts from Gemini 3.x/4 responses."""
+    try:
+        cands = data.get("candidates") or []
+        if not cands:
+            return ""
+        parts = (cands[0].get("content") or {}).get("parts") or []
+        chunks = [str(p.get("text") or "") for p in parts if not p.get("thought") and p.get("text")]
+        if not chunks:
+            chunks = [str(p.get("text") or "") for p in parts if p.get("text")]
+        return "".join(chunks).strip()
+    except Exception:
+        return ""
+
+
+def _fmt_pbar(pct: int, stage: str) -> str:
+    pct = max(0, min(100, int(pct)))
+    filled = round(pct / 10)
+    bar = "█" * filled + "░" * (10 - filled)
+    return f"<code>[{bar}] {pct}%</code>\n<b>{stage}</b>"
+
+
+async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str, mime_type: str = "image/jpeg") -> dict:
     import base64
     b64 = base64.b64encode(image_bytes).decode("ascii")
     prompt = (
-        "Read this Reliance Retail / Ajio clothing or footwear price tag photo. "
-        "Extract ONLY valid JSON with keys: "
-        "art_no (digits only for ART number, e.g. 443118128009; empty string if not visible), "
-        "color (e.g. STONE, NAVY; empty if missing), "
-        "size (e.g. M, L, UK 9; empty if missing), "
-        "mrp (integer or 0). No markdown, no explanation."
+        "Read this Reliance Retail / Ajio / Trends / Netplay / Performax clothing or footwear price tag photo carefully. "
+        "Return ONLY valid JSON with keys: "
+        "art_no (digits only for ART / Article number, usually 9 to 12 digits like 443118128009; empty string if not visible), "
+        "color (e.g. STONE, NAVY; empty string if missing), "
+        "size (e.g. M, L, UK 9; empty string if missing), "
+        "mrp (integer or 0). No markdown, no extra text."
     )
     payload = {
         "contents": [{
             "parts": [
                 {"text": prompt},
-                {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
+                {"inline_data": {"mime_type": mime_type or "image/jpeg", "data": b64}},
             ]
         }],
-        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 120},
+        "generationConfig": {
+            "temperature": 0.0,
+            "maxOutputTokens": 512,
+            "responseMimeType": "application/json",
+        },
     }
     tried = set()
     queue = list(_GEMINI_DEFAULT_MODELS)
     discovered = False
     last_err = ""
-    async with httpx.AsyncClient(timeout=20.0) as cli:
+    async with httpx.AsyncClient(timeout=25.0) as cli:
         while queue:
             mdl = queue.pop(0)
             if mdl in tried:
@@ -10118,21 +10181,18 @@ async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str) -> dict
                 data = r.json()
                 _tok = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
                 _record_gemini_usage(_tok, mdl, "")
-                txt = (
-                    data.get("candidates", [{}])[0]
-                    .get("content", {})
-                    .get("parts", [{}])[0]
-                    .get("text", "")
-                ).strip()
+                txt = _extract_gemini_text(data)
                 m = re.search(r"\{[\s\S]*?\}", txt)
                 if m:
-                    parsed = json.loads(m.group(0))
-                    raw_art = re.sub(r"\D", "", str(parsed.get("art_no") or ""))
-                    if re.match(r"^[4-7]\d{8}(?:\d{3})?$", raw_art):
-                        parsed["art_no"] = raw_art
-                        return parsed
-                # Fallback regex scan in raw response text
-                m2 = re.search(r"\b([4-7]\d{8}(?:\d{3})?)\b", txt)
+                    try:
+                        parsed = json.loads(m.group(0))
+                        raw_art = re.sub(r"\D", "", str(parsed.get("art_no") or ""))
+                        if re.match(r"^[4-7]\d{8,11}$", raw_art):
+                            parsed["art_no"] = raw_art
+                            return parsed
+                    except Exception:
+                        pass
+                m2 = re.search(r"\b([4-7]\d{8,11})\b", txt)
                 if m2:
                     return {"art_no": m2.group(1), "color": "", "size": "", "mrp": 0}
                 return {"art_no": "", "error": "Tag par ART number clear nahi dikha."}
@@ -10143,12 +10203,18 @@ async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str) -> dict
 
 async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
-    ok = await _ensure_access(chat_id, update.effective_user, context, reply_fn=update.message.reply_text)
+    msg = update.effective_message
+    if not msg:
+        return
+    ok = await _ensure_access(chat_id, update.effective_user, context, reply_fn=msg.reply_text)
     if not ok:
         return
-    msg = update.message
-    if not msg or not msg.photo:
+    has_photo = bool(msg.photo)
+    has_doc_img = bool(msg.document and ((msg.document.mime_type or "").lower().startswith("image/") or (msg.document.file_name or "").lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".heic"))))
+    if not has_photo and not has_doc_img:
         return
+
+    logger.info("[PHOTO] Received tag image from chat=%s (photo=%s, doc=%s)", chat_id, has_photo, has_doc_img)
     _gdb = SessionLocal()
     try:
         g_key = _get_gemini_api_key(_gdb)
@@ -10161,20 +10227,46 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode=ParseMode.HTML,
         )
         return
-    st_msg = await msg.reply_text("<b>📷 Tag scan kar raha hoon (ART number)…</b>", parse_mode=ParseMode.HTML)
+
+    t_start = time.monotonic()
+    st_msg = await msg.reply_text(
+        _fmt_pbar(15, "📥 Photo download ho rahi hai…"),
+        parse_mode=ParseMode.HTML,
+    )
+
+    async def _step(pct: int, stage: str):
+        try:
+            await st_msg.edit_text(_fmt_pbar(pct, stage), parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+
     try:
-        tg_file = await msg.photo[-1].get_file()
+        if has_photo:
+            tg_file = await msg.photo[-1].get_file()
+            mime_t = "image/jpeg"
+        else:
+            tg_file = await msg.document.get_file()
+            mime_t = (msg.document.mime_type or "image/jpeg").lower()
+            if not mime_t.startswith("image/"):
+                mime_t = "image/jpeg"
         img_bytes = bytes(await tg_file.download_as_bytearray())
-        res = await _extract_tag_art_with_gemini(img_bytes, g_key)
+        await _step(35, "🤖 AI tag scan kar raha hai (ART / Color / Size)…")
+        res = await _extract_tag_art_with_gemini(img_bytes, g_key, mime_type=mime_t)
     except Exception as exc:
         logger.warning("Photo tag scan failed: %s", exc)
-        await st_msg.edit_text("<b>❌ Photo read nahi hui — dobara clear photo bhejo.</b>", parse_mode=ParseMode.HTML)
+        await _step(100, "❌ Photo read failed — clear close-up photo bhejo.")
         return
 
     art_no = str(res.get("art_no") or "").strip()
     if not art_no:
         err_note = html.escape(str(res.get("error") or "ART number nahi mila."))
-        await st_msg.edit_text(f"<b>⚠️ {err_note}</b>\n<blockquote><b>Clear close-up photo bhejo ya direct 12-digit ART number type karo.</b></blockquote>", parse_mode=ParseMode.HTML)
+        try:
+            await st_msg.edit_text(
+                f"{_fmt_pbar(100, '⚠️ ' + err_note)}\n<blockquote><b>Clear close-up photo bhejo ya direct 12-digit ART number type karo.</b></blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
         return
 
     meta_parts = [f"ART <code>{art_no}</code>"]
@@ -10184,33 +10276,36 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         meta_parts.append(html.escape(str(res["color"])))
     if int(res.get("mrp") or 0) > 0:
         meta_parts.append(f"MRP ₹{int(res['mrp']):,}")
-    await st_msg.edit_text(f"<b>🏷️ {' · '.join(meta_parts)}</b>\n<b>🔎 Ajio par search &amp; track kar raha hoon…</b>", parse_mode=ParseMode.HTML)
 
-    # Reuse handle_text seamlessly by routing the extracted ART digits into it!
+    await _step(65, f"🏷️ {' · '.join(meta_parts)} mil gaya\n🔎 Ajio par product search ho raha hai…")
+
     try:
+        await _step(85, f"📦 {' · '.join(meta_parts)}\n⚙️ Product details &amp; tracker setup…")
         await handle_text(update, context, _override_text=art_no)
+        elapsed_s = round(time.monotonic() - t_start, 1)
+        await _step(100, f"✅ Done! {' · '.join(meta_parts)} ({elapsed_s}s)")
     except Exception as exc:
         logger.warning("Photo->ART track failed: %s", exc)
-        await msg.reply_text(f"<b>⚠️ ART <code>{art_no}</code> mil gaya, par auto-track failed — is number ko directly paste karo.</b>", parse_mode=ParseMode.HTML)
+        await _step(100, f"⚠️ ART <code>{art_no}</code> mila, par auto-track fail hua — direct number paste karo.")
 
 
 async def _run_ai_diag_summary(report_json: str, api_key: str) -> str:
     prompt = (
         "You are a senior SRE diagnosing a Python Telegram bot + Mini-App (DMRX ALERT) on Render Free Tier (512MB RAM). "
         "Analyze ONLY the telemetry JSON below. Reply in concise Hinglish (under 180 words) with exact bullet points:\n"
-        "1. Overall Status\n2. Bugs / JS / Button Errors (exact cause + time)\n"
+        "1. Overall Status\n2. Bugs / JS / Button Errors (exact cause + IST time)\n"
         "3. Slowest Bottlenecks (exact ms)\n4. Top 2 Concrete Fixes\n"
-        "Never invent numbers not present in JSON.\n\n"
-        + report_json[:4500]
+        "Never invent numbers or errors not present in JSON. Complete every sentence cleanly.\n\n"
+        + report_json[:4800]
     )
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 380},
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 900},
     }
     tried = set()
     queue = list(_GEMINI_DEFAULT_MODELS)
     discovered = False
-    async with httpx.AsyncClient(timeout=22.0) as cli:
+    async with httpx.AsyncClient(timeout=25.0) as cli:
         while queue:
             mdl = queue.pop(0)
             if mdl in tried:
@@ -10230,17 +10325,217 @@ async def _run_ai_diag_summary(report_json: str, api_key: str) -> str:
                 data = r.json()
                 _tok = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
                 _record_gemini_usage(_tok, mdl, "")
-                txt = (
-                    data.get("candidates", [{}])[0]
-                    .get("content", {})
-                    .get("parts", [{}])[0]
-                    .get("text", "")
-                ).strip()
+                txt = _extract_gemini_text(data)
                 if txt:
                     return txt
             except Exception:
                 continue
     return ""
+
+
+async def _handle_ai_chat_query(update: Update, context: ContextTypes.DEFAULT_TYPE, user_query: str):
+    chat_id = update.effective_chat.id
+    msg = update.effective_message
+    if not msg or not _is_admin(chat_id):
+        return
+    _gdb = SessionLocal()
+    try:
+        g_key = _get_gemini_api_key(_gdb)
+        if not g_key:
+            await msg.reply_text("<b>❌ Gemini API key set nahi hai.</b> Pehle <code>/geminikey</code> se key add karo.", parse_mode=ParseMode.HTML)
+            return
+        # Build live bot state snapshot (no secrets!)
+        alerts_q = _gdb.query(ProductAlert).filter(ProductAlert.is_active == True).order_by(ProductAlert.id.desc()).limit(12).all()
+        alerts_brief = [
+            {
+                "id": a.id,
+                "platform": getattr(a, "platform", "ajio"),
+                "title": str(getattr(a, "title", "") or "")[:55],
+                "price": getattr(a, "last_price", 0),
+                "target": getattr(a, "target_price", 0),
+            }
+            for a in alerts_q
+        ]
+        total_active = _gdb.query(ProductAlert).filter(ProductAlert.is_active == True).count()
+        s_keys_cnt = len(_get_scraperapi_keys(_gdb))
+        interval_min = get_setting_int(_gdb, "check_interval_min", 15)
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=6)
+        err_rows = (
+            _gdb.query(ActivityLog)
+            .filter(ActivityLog.created_at >= cutoff, ActivityLog.status.in_(["ERROR", "ERR", "FAIL", "FAILED", "WARN", "WARNING"]))
+            .order_by(ActivityLog.id.desc())
+            .limit(10)
+            .all()
+        )
+        errs_6h = []
+        for er in err_rows:
+            _ts = getattr(er, "created_at", None)
+            _ts_s = _ts.astimezone(IST).strftime("%d %b %I:%M %p") if _ts else ""
+            errs_6h.append({
+                "ts": _ts_s,
+                "type": str(getattr(er, "event_type", "")),
+                "detail": re.sub(r"key\s+[^|\s]+", "key [hidden]", str(getattr(er, "details", "") or ""), flags=re.I)[:120],
+            })
+        g_stats = _get_gemini_stats(_gdb)
+    finally:
+        _gdb.close()
+
+    qa_events = []
+    try:
+        qa_events = webapp_app.get_diag_snapshot(25)
+    except Exception:
+        pass
+
+    ctx_obj = {
+        "active_alerts_count": total_active,
+        "sample_alerts": alerts_brief,
+        "scraperapi_keys_count": s_keys_cnt,
+        "check_interval_min": interval_min,
+        "gemini_today": {"calls": g_stats["calls_today"], "tokens": g_stats["tokens_today"], "model": g_stats["last_model"]},
+        "errors_last_6h": errs_6h,
+        "frontend_qa_events": qa_events[-10:],
+    }
+
+    st_msg = await msg.reply_text("<b>🤖 AI soch raha hai…</b>", parse_mode=ParseMode.HTML)
+    sys_prompt = (
+        "You are DMRX ALERT Bot's built-in AI Copilot speaking concise, friendly Hinglish to the bot admin. "
+        "You have live bot telemetry JSON below. Answer accurately using ONLY the live data. "
+        "If the user asks you to perform a supported bot action, set 'action' to ONE of these exact values:\n"
+        "- 'run_diag': run full Auto-QA /diag test\n"
+        "- 'check_now': check prices of all active products now\n"
+        "- 'remove_expired_keys': remove expired/0-credit ScraperAPI keys\n"
+        "- 'set_interval': change check interval in minutes (put integer minutes in 'arg', e.g. '10')\n"
+        "- 'list_alerts': show tracked watchlist\n"
+        "- 'show_status': show bot status & server health\n"
+        "- 'track_art_or_url': track a product URL or Ajio ART number (put URL or ART digits in 'arg')\n"
+        "- 'none': just answer/explain without running an action\n\n"
+        'Return ONLY valid JSON: {"reply": "<short Hinglish answer, max 160 words>", "action": "<action_name>", "arg": "<optional string>"}.\n\n'
+        "LIVE BOT CONTEXT:\n" + json.dumps(ctx_obj, ensure_ascii=False)[:4200] + "\n\nUSER MESSAGE:\n" + user_query[:800]
+    )
+    payload = {
+        "contents": [{"parts": [{"text": sys_prompt}]}],
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 900, "responseMimeType": "application/json"},
+    }
+    tried = set()
+    queue = list(_GEMINI_DEFAULT_MODELS)
+    discovered = False
+    raw_txt = ""
+    last_err = ""
+    async with httpx.AsyncClient(timeout=25.0) as cli:
+        while queue:
+            mdl = queue.pop(0)
+            if mdl in tried:
+                continue
+            tried.add(mdl)
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
+                r = await cli.post(url, json=payload, headers={"x-goog-api-key": g_key})
+                if r.status_code != 200:
+                    last_err = f"HTTP {r.status_code}"
+                    _record_gemini_usage(0, mdl, last_err)
+                    if r.status_code == 404 and not queue and not discovered:
+                        discovered = True
+                        for dm in await _discover_gemini_models_async(cli, g_key):
+                            if dm not in tried:
+                                queue.append(dm)
+                    continue
+                data = r.json()
+                _tok = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
+                _record_gemini_usage(_tok, mdl, "")
+                raw_txt = _extract_gemini_text(data)
+                if raw_txt:
+                    break
+            except Exception as exc:
+                last_err = str(exc)[:80]
+
+    if not raw_txt:
+        await st_msg.edit_text(f"<b>⚠️ AI reply failed ({html.escape(last_err or 'no response')}).</b>", parse_mode=ParseMode.HTML)
+        return
+
+    reply_txt = raw_txt
+    action = "none"
+    arg = ""
+    m = re.search(r"\{[\s\S]*\}", raw_txt)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            reply_txt = str(obj.get("reply") or raw_txt).strip()
+            action = str(obj.get("action") or "none").strip()
+            arg = str(obj.get("arg") or "").strip()
+        except Exception:
+            pass
+
+    kb_chat = InlineKeyboardMarkup([[
+        styled_btn("🧪 Run /diag", callback_data="cfg:ai_diag", style="primary"),
+        styled_btn("❌ Exit AI Chat", callback_data="cfg:ai_exit", style="danger"),
+    ]])
+    await st_msg.edit_text(
+        f"<b>🤖 AI Copilot</b>\n<blockquote>{html.escape(reply_txt[:3400])}</blockquote>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_chat,
+    )
+
+    # Execute requested action cleanly
+    try:
+        if action == "run_diag":
+            await cmd_diag(update, context)
+        elif action == "check_now":
+            await cmd_checknow(update, context)
+        elif action == "list_alerts":
+            await cmd_list(update, context)
+        elif action == "show_status":
+            await cmd_status(update, context)
+        elif action == "set_interval":
+            mins = int(re.sub(r"\D", "", arg) or "0")
+            if 1 <= mins <= 1440:
+                _idb = SessionLocal()
+                try:
+                    set_setting(_idb, "check_interval_min", str(mins))
+                finally:
+                    _idb.close()
+                await msg.reply_text(f"<b>✅ Check interval updated to {mins} min!</b>", parse_mode=ParseMode.HTML)
+        elif action == "remove_expired_keys":
+            _kdb = SessionLocal()
+            try:
+                keys_now = _get_scraperapi_keys(_kdb)
+                if keys_now:
+                    details = await check_all_scraperapi_credits(keys_now)
+                    active_k = [k for k, d in zip(keys_now, details) if bool(d.get("ok") and int(d.get("remaining") or 0) > 0)]
+                    rem_c = len(keys_now) - len(active_k)
+                    if rem_c > 0:
+                        _save_scraperapi_keys(_kdb, active_k)
+                        await msg.reply_text(f"<b>🧹 {rem_c} expired key(s) removed ({len(active_k)} active kept).</b>", parse_mode=ParseMode.HTML)
+                    else:
+                        await msg.reply_text(f"<b>✅ Sabhi {len(active_k)} ScraperAPI keys active hain — koi expired key nahi mili.</b>", parse_mode=ParseMode.HTML)
+            finally:
+                _kdb.close()
+        elif action == "track_art_or_url" and arg:
+            await handle_text(update, context, _override_text=arg)
+    except Exception as act_exc:
+        logger.warning("AI action %s failed: %s", action, act_exc)
+        await msg.reply_text(f"<b>⚠️ Action <code>{html.escape(action)}</code> failed: {html.escape(str(act_exc)[:120])}</b>", parse_mode=ParseMode.HTML)
+
+
+async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    msg = update.effective_message
+    if not msg:
+        return
+    if not _is_admin(chat_id):
+        await msg.reply_text("<b>🔒 Admin only command.</b>", parse_mode=ParseMode.HTML)
+        return
+    q_txt = " ".join(getattr(context, "args", None) or []).strip()
+    if not q_txt:
+        PENDING_INPUT[chat_id] = {"mode": "ai_chat"}
+        await msg.reply_text(
+            "<b>💬 AI COPILOT CHAT ON</b>\n"
+            "<blockquote><b>Seedha apna sawal ya command likho (ya <code>/ai bot me kya error hai?</code> bhejo).\n"
+            "Main live logs, timings, errors check karke bataunga aur bolne par bot actions bhi chalaunga.</b></blockquote>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[styled_btn("❌ Exit AI Chat", callback_data="cfg:ai_exit", style="danger")]]),
+        )
+        return
+    await _handle_ai_chat_query(update, context, q_txt)
 
 
 async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -10271,15 +10566,22 @@ async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
         checks["scraperapi_keys_count"] = len(s_keys)
         g_key = _get_gemini_api_key(_db)
         try:
+            _cutoff_6h = datetime.now(timezone.utc) - timedelta(hours=6)
             err_rows = (
                 _db.query(ActivityLog)
-                .filter(ActivityLog.status.in_(["ERROR", "ERR", "FAIL", "FAILED", "WARN", "WARNING"]))
+                .filter(
+                    ActivityLog.created_at >= _cutoff_6h,
+                    ActivityLog.status.in_(["ERROR", "ERR", "FAIL", "FAILED", "WARN", "WARNING"]),
+                )
                 .order_by(ActivityLog.id.desc())
                 .limit(20)
                 .all()
             )
             for er in err_rows:
+                _ets = getattr(er, "created_at", None)
+                _ets_s = _ets.astimezone(IST).strftime("%d %b %I:%M %p IST") if _ets else ""
                 recent_db_errs.append({
+                    "ts": _ets_s,
                     "type": str(getattr(er, "event_type", "")),
                     "status": str(getattr(er, "status", "")),
                     "detail": re.sub(r"key\s+[^|\s]+", "key [hidden]", str(getattr(er, "details", "") or ""), flags=re.I)[:140],
@@ -10386,6 +10688,7 @@ def main():
     app.add_handler(CommandHandler("help", cmd_help, block=False))
     app.add_handler(CommandHandler("status", cmd_status, block=False))
     app.add_handler(CommandHandler("logs", cmd_logs, block=False))
+    app.add_handler(CommandHandler("ai", cmd_ai, block=False))
     app.add_handler(CommandHandler("diag", cmd_diag, block=False))
     app.add_handler(CommandHandler("settings", cmd_settings, block=False))
     app.add_handler(CommandHandler("render", cmd_render, block=False))
@@ -10405,7 +10708,7 @@ def main():
     app.add_handler(CommandHandler("debug_last", cmd_debug_last, block=False))
     app.add_handler(CallbackQueryHandler(handle_callback, block=False))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document, block=False))
-    app.add_handler(MessageHandler(filters.PHOTO & ~filters.COMMAND, handle_tag_photo, block=False))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_tag_photo, block=False))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_text, block=False))
 
     start_monitor_ticker(app)

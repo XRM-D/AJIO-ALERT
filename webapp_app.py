@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v43 · 18 Dec 2026 · 06:38 PM IST
+# DMRX ALERT | webapp_app.py | v44 · 18 Dec 2026 · 07:12 PM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -1016,7 +1016,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                         try:
                             _r = _hx.post(
                                 f"https://generativelanguage.googleapis.com/v1beta/models/{_mdl}:generateContent",
-                                json={"contents": [{"parts": [{"text": _prompt}]}], "generationConfig": {"temperature": 0.1, "maxOutputTokens": 300}},
+                                json={"contents": [{"parts": [{"text": _prompt}]}], "generationConfig": {"temperature": 0.1, "maxOutputTokens": 700}},
                                 headers={"x-goog-api-key": _gk},
                                 timeout=18.0,
                             )
@@ -1028,7 +1028,8 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                                 set_setting(db, f"gemini_tokens:{_day}", str(get_setting_int(db, f"gemini_tokens:{_day}", 0) + _tk))
                                 set_setting(db, "gemini_last_model", _mdl)
                                 set_setting(db, "gemini_last_err", "")
-                                _ai_summary = (_j.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")).strip()
+                                _parts_ai = ((_j.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+                                _ai_summary = "".join(str(p.get("text") or "") for p in _parts_ai if not p.get("thought") and p.get("text")).strip()
                                 if _ai_summary:
                                     break
                             else:
