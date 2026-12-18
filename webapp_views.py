@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_views.py | v36 · 18 Dec 2026 · 05:44 PM IST
+# DMRX ALERT | webapp_views.py | v37 · 18 Dec 2026 · 05:54 PM IST
 """
 DMRX ALERT — Zero-OOM Dark-Mode Telegram Mini-App Views (Pure Stdlib)
 Serves:
@@ -1346,7 +1346,7 @@ html, body {
 .btn-hist { background: var(--card2); color: var(--text); border: 1px solid var(--border); }
 .toast {
   position: fixed; left: 50%; bottom: 86px; transform: translateX(-50%) translateY(16px);
-  background: #1e293b; color: #f8fafc; border: 1px solid #334155;
+  background: var(--text); color: var(--bg); border: 1px solid var(--border);
   padding: 9px 16px; border-radius: 10px; font-size: 13px; font-weight: 700;
   opacity: 0; pointer-events: none; transition: all 0.2s ease; z-index: 99;
 }
@@ -1718,28 +1718,24 @@ def render_history_page(
 .thumb-ph {{ display:flex; align-items:center; justify-content:center; font-size:22px; background: var(--card2); }}
 .p-meta {{ min-width: 0; flex: 1; }}
 .p-brand {{ font-size: 12px; color: var(--muted); font-weight: 600; display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }}
-.p-title {{ font-size: 14.5px; font-weight: 700; color: #f8fafc; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }}
+.p-title {{ font-size: 14.5px; font-weight: 700; color: var(--text); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }}
 .hero-row {{ display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-top: 12px; }}
-.hero-price {{ font-size: 30px; font-weight: 800; letter-spacing: -0.02em; color: #ffffff; }}
+.hero-price {{ font-size: 30px; font-weight: 800; letter-spacing: -0.02em; color: var(--text); }}
 .mrp {{ font-size: 15px; color: var(--muted); text-decoration: line-through; }}
-body {{
-  background: radial-gradient(circle at 18% -10%, rgba(56,189,248,0.13), transparent 45%),
-              radial-gradient(circle at 88% 12%, rgba(34,197,94,0.09), transparent 40%),
-              #070b14;
-}}
+body {{ background: var(--bg); color: var(--text); }}
 .card {{
-  background: linear-gradient(165deg, #151e31 0%, #0d1424 100%);
-  border: 1px solid rgba(148,163,184,0.16);
-  border-radius: 18px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
   box-shadow: var(--shadow);
 }}
 .thumb {{ box-shadow: var(--shadow); border: 1px solid var(--border); }}
 .kpi-grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 11px; margin-bottom: 13px; }}
 .kpi {{
   position: relative; overflow: hidden;
-  background: linear-gradient(165deg, #162035 0%, #0d1423 100%);
-  border: 1px solid rgba(148,163,184,0.17);
-  border-radius: 16px; padding: 13px 14px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px; padding: 13px 14px;
   box-shadow: var(--shadow);
   transition: transform 0.15s ease;
 }}
@@ -1752,60 +1748,55 @@ body {{
 .kpi:nth-child(3) {{ --kpi-glow: rgba(56,189,248,0.75); }}
 .kpi:nth-child(4) {{ --kpi-glow: rgba(167,139,250,0.70); }}
 .kpi:active {{ transform: translateY(1px) scale(0.99); }}
-.kpi-lbl {{ font-size: 10.5px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 700; }}
-.kpi-val {{ font-size: 21px; font-weight: 800; margin-top: 4px; text-shadow: 0 2px 10px rgba(0,0,0,0.4); }}
-.kpi-sub {{ font-size: 11px; color: #64748b; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+.kpi-lbl {{ font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; font-weight: 700; }}
+.kpi-val {{ font-size: 21px; font-weight: 800; margin-top: 4px; color: var(--text); }}
+.kpi-sub {{ font-size: 11px; color: var(--muted); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
 .sec-head {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 10px; flex-wrap: nowrap; }}
-.sec-t {{ font-size: 13px; font-weight: 800; color: #f1f5f9; margin-bottom: 8px; letter-spacing: -0.01em; }}
+.sec-t {{ font-size: 13px; font-weight: 800; color: var(--text); margin-bottom: 8px; letter-spacing: -0.01em; }}
 .ranges {{ display: flex; gap: 4px; flex-shrink: 0; }}
 .r-btn {{
-  background: linear-gradient(180deg, #1c2840 0%, #111a2d 100%);
-  color: #94a3b8; border: 1px solid rgba(148,163,184,0.18);
+  background: var(--card2);
+  color: var(--muted); border: 1px solid var(--border);
   border-radius: 9px; padding: 5px 8px; font-size: 11px; font-weight: 800;
   cursor: pointer; min-height: 30px;
-  box-shadow: var(--shadow);
   transition: all 0.12s ease;
 }}
-.r-btn:active {{ transform: translateY(2px); box-shadow: 0 1px 0 #070b14; }}
+.r-btn:active {{ transform: scale(0.96); }}
 .r-btn.act {{
-  background: linear-gradient(180deg, rgba(56,189,248,0.30) 0%, rgba(14,165,233,0.16) 100%);
-  color: #bae6fd; border-color: rgba(56,189,248,0.62);
-  box-shadow: var(--shadow); background: var(--accent) !important; color: var(--accent-fg) !important; border-color: var(--accent) !important;
+  background: var(--accent) !important;
+  color: var(--accent-fg) !important;
+  border-color: var(--accent) !important;
 }}
 .tip {{
-  background: linear-gradient(180deg, #0c1322 0%, #090e1a 100%);
-  border: 1px solid rgba(56,189,248,0.22); border-radius: 12px; padding: 8px 11px;
+  background: var(--card2);
+  color: var(--text);
+  border: 1px solid var(--border); border-radius: 10px; padding: 8px 11px;
   font-size: 11.5px; margin-bottom: 9px; display: flex; align-items: center;
   justify-content: space-between; gap: 6px; white-space: nowrap; overflow-x: auto;
   scrollbar-width: none; min-height: 36px;
-  box-shadow: inset 0 2px 6px rgba(0,0,0,0.45);
 }}
 .tip::-webkit-scrollbar {{ display: none; }}
 .zoom-bar {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; }}
 .zoom-grp {{ display: flex; align-items: center; gap: 5px; }}
 .z-btn {{
-  background: linear-gradient(180deg, #1d2942 0%, #121b2e 100%);
-  color: #e2e8f0; border: 1px solid rgba(148,163,184,0.2);
+  background: var(--card2);
+  color: var(--text); border: 1px solid var(--border);
   border-radius: 9px; padding: 4px 10px; font-size: 12px; font-weight: 800;
   cursor: pointer; min-height: 30px; min-width: 32px;
   display: inline-flex; align-items: center; justify-content: center;
-  box-shadow: var(--shadow);
   transition: all 0.1s ease;
 }}
-.z-btn:active {{ transform: translateY(2px); box-shadow: 0 1px 0 #070b14; background: #1e293b; }}
+.z-btn:active {{ transform: scale(0.95); }}
 .btn-buy {{
-  background: linear-gradient(180deg, #22c55e 0%, #16a34a 100%) !important;
-  color: #052e16 !important; font-weight: 800 !important;
-  border: 1px solid rgba(134,239,172,0.45) !important;
-  box-shadow: var(--shadow) !important; background: var(--accent) !important; color: var(--accent-fg) !important;
-  transition: transform 0.1s ease, box-shadow 0.1s ease !important;
+  background: var(--accent) !important;
+  color: var(--accent-fg) !important; font-weight: 800 !important;
+  border: 1px solid var(--accent) !important;
+  box-shadow: var(--shadow) !important;
+  transition: transform 0.1s ease, opacity 0.1s ease !important;
 }}
-.btn-buy:active {{
-  transform: translateY(3px) !important;
-  box-shadow: 0 1px 0 #14532d, 0 4px 10px rgba(34,197,94,0.25) !important;
-}}
-.z-btn.act {{ background: rgba(56,189,248,0.16); color: #7dd3fc; border-color: rgba(56,189,248,0.48); }}
-.z-lvl {{ font-size: 11.5px; font-weight: 700; color: #7dd3fc; min-width: 38px; text-align: center; }}
+.btn-buy:active {{ transform: scale(0.985) !important; opacity: 0.92 !important; }}
+.z-btn.act {{ background: var(--pill-bg); color: var(--accent); border-color: var(--accent); }}
+.z-lvl {{ font-size: 11.5px; font-weight: 700; color: var(--accent); min-width: 38px; text-align: center; }}
 .chart-box {{ position: relative; width: 100%; touch-action: pan-y; user-select: none; -webkit-user-select: none; overflow: hidden; border-radius: 8px; }}
 .chart-box.zoomed {{ touch-action: none; }}
 .chart-svg {{ width: 100%; height: 224px; display: block; cursor: crosshair; }}
@@ -1814,27 +1805,27 @@ body {{
   display: none; align-items: center; touch-action: none; user-select: none; cursor: pointer;
 }}
 .pan-track.show {{ display: flex; }}
-.pan-rail {{ width: 100%; height: 5px; border-radius: 99px; background: #1e293b; position: relative; overflow: hidden; }}
+.pan-rail {{ width: 100%; height: 5px; border-radius: 99px; background: var(--border); position: relative; overflow: hidden; }}
 .pan-thumb {{
   position: absolute; top: 0; bottom: 0; left: 0%; width: 100%;
   border-radius: 99px; background: var(--accent);
   transition: opacity 0.15s ease;
 }}
-.chart-hint {{ font-size: 10.5px; color: #64748b; text-align: center; margin-top: 2px; }}
+.chart-hint {{ font-size: 10.5px; color: var(--muted); text-align: center; margin-top: 2px; }}
 .legend {{ display: flex; gap: 12px; font-size: 11px; color: var(--muted); margin-top: 8px; }}
 .lg-i {{ display: inline-flex; align-items: center; gap: 5px; }}
 .lg-dot {{ width: 10px; height: 3px; border-radius: 2px; }}
 .sz-wrap {{ display: flex; flex-wrap: wrap; gap: 6px; }}
 .sz-pill {{ padding: 5px 10px; border-radius: 8px; font-size: 12px; font-weight: 700; }}
-.sz-in {{ background: rgba(34,197,94,0.14); color: #4ade80; border: 1px solid rgba(34,197,94,0.35); }}
-.sz-out {{ background: rgba(148,163,184,0.08); color: #64748b; border: 1px solid #1f2937; text-decoration: line-through; }}
+.sz-in {{ background: rgba(34,197,94,0.14); color: var(--green); border: 1px solid rgba(34,197,94,0.35); }}
+.sz-out {{ background: var(--card2); color: var(--muted); border: 1px solid var(--border); text-decoration: line-through; opacity: 0.72; }}
 .cp-list {{ display: flex; flex-direction: column; gap: 8px; }}
 .cp-row {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; background: var(--card2); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }}
 .cp-info {{ min-width: 0; flex: 1; }}
 .cp-head {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
-.cp-code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 800; color: #f8fafc; font-size: 13px; }}
+.cp-code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 800; color: var(--text); font-size: 13px; }}
 .cp-desc {{ font-size: 12px; color: var(--muted); margin-top: 3px; }}
-.cp-btn {{ background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.4); border-radius: 8px; padding: 6px 12px; font-weight: 700; font-size: 12px; cursor: pointer; min-height: 36px; }}
+.cp-btn {{ background: var(--pill-bg); color: var(--accent); border: 1px solid var(--accent); border-radius: 8px; padding: 6px 12px; font-weight: 700; font-size: 12px; cursor: pointer; min-height: 36px; }}
 .sticky-bar {{
   position: fixed; left: 0; right: 0; bottom: 0;
   background: var(--header); backdrop-filter: blur(12px);
@@ -1891,7 +1882,7 @@ body {{
         <span id="histLoadTxt">⚡ Syncing price history...</span>
         <span id="histLoadPct" class="num" style="color:var(--green)">14%</span>
       </div>
-      <div style="height:6px;border-radius:99px;background:#1e293b;overflow:hidden">
+      <div style="height:6px;border-radius:99px;background:var(--border);overflow:hidden">
         <div id="histLoadBar" style="height:100%;width:14%;background:var(--accent);border-radius:99px;transition:width .25s ease"></div>
       </div>
     </div>
@@ -2255,7 +2246,7 @@ function drawChart() {{
   for (let g = 0; g <= 3; g++) {{
     const v = Math.round(minV + (maxV - minV) * (g / 3));
     const y = yAt(v).toFixed(1);
-    grid += `<line x1="${{PL}}" y1="${{y}}" x2="${{W-PR}}" y2="${{y}}" stroke="#1e293b" stroke-width="1"/>`;
+    grid += `<line x1="${{PL}}" y1="${{y}}" x2="${{W-PR}}" y2="${{y}}" stroke="var(--border)" stroke-width="1"/>`;
     grid += `<text x="${{PL-6}}" y="${{Number(y)+3}}" text-anchor="end" fill="#64748b" font-size="9.5">₹${{v}}</text>`;
   }}
   let avgLine = "";

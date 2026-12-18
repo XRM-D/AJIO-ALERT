@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v36 · 18 Dec 2026 · 05:44 PM IST
+# DMRX ALERT | webapp_app.py | v37 · 18 Dec 2026 · 05:54 PM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -1885,7 +1885,7 @@ async function api(method, path, body = null) {
   const _t0 = performance.now();
   const _key = String(path || '').split('?')[0].split('/')[0].toLowerCase();
   const _lbl = _apiLabel(path);
-  const _silent = (_key === 'ping' || _key === 'perf' || _key === 'telemetry' || _key === 'poll');
+  const _silent = (_key === 'ping' || _key === 'perf' || _key === 'telemetry' || _key === 'poll' || (body && body.__silent) || String(path||'').includes('_silent=1'));
   const initData = (tg && tg.initData) ? tg.initData : '';
   const opts = { method, headers: { 'X-Init-Data': initData } };
   if (method === 'POST') {
@@ -1926,6 +1926,18 @@ function closeModal() {
   document.getElementById('modalBack').classList.add('hide');
 }
 
+
+let _logsAutoT = null;
+function _syncLogsAutoRefresh() {
+  clearInterval(_logsAutoT);
+  _logsAutoT = setInterval(() => {
+    if (document.hidden) return;
+    if (typeof S !== 'undefined' && S.tab === 'logs' && typeof loadLogs === 'function') {
+      loadLogs(true);
+    }
+  }, 10000);
+}
+_syncLogsAutoRefresh();
 async function loadData(silent = false) {
   try {
     if (!silent && !S.data) {
