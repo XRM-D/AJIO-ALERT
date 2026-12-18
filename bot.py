@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v44 · 18 Dec 2026 · 07:12 PM IST
+# DMRX ALERT | bot.py | v47 · 18 Dec 2026 · 07:29 PM IST
 import asyncio
 import time
 import csv
@@ -7180,7 +7180,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
         if _art_codes:
             _art_codes = _art_codes[:25]
             _art_msg = await update.message.reply_text(
-                f"<b>🔎 Looking up {len(_art_codes)} Ajio ART number(s)…</b>",
+                f"<b>🔎 Searching <code>{html.escape(', '.join(_art_codes[:3]))}</code>…</b>",
                 parse_mode=ParseMode.HTML,
             )
             _adb = SessionLocal()
@@ -7190,39 +7190,53 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
             finally:
                 _adb.close()
             _resolved_urls = []
+            _not_found_arts = []
             for _code in _art_codes:
                 if "_" in _code:
                     _resolved_urls.append(f"https://www.ajio.com/p/{_code.lower()}")
                     continue
                 _base9 = _code[:9]
                 _found_u = ""
-                try:
-                    _sr = await asyncio.wait_for(
-                        search_ajio_products(
-                            query=_base9,
-                            page_size=15,
-                            scraperapi_keys=_art_keys,
-                            proxies=_art_proxies,
-                            max_pages=1,
-                        ),
-                        timeout=20.0,
-                    )
-                    _items = (_sr.get("items") or []) if isinstance(_sr, dict) else []
-                    for _it in _items:
-                        _iu = str(_it.get("url") or "")
-                        if _base9 in _iu and "/p/" in _iu:
-                            _found_u = _iu
+                _q_list = [_code, _base9] if len(_code) > 9 else [_code]
+                for _aq in _q_list:
+                    try:
+                        _sr = await asyncio.wait_for(
+                            search_ajio_products(
+                                query=_aq,
+                                page_size=15,
+                                scraperapi_keys=_art_keys,
+                                proxies=_art_proxies,
+                                max_pages=1,
+                            ),
+                            timeout=20.0,
+                        )
+                        _items = (_sr.get("items") or []) if isinstance(_sr, dict) else []
+                        for _it in _items:
+                            _iu = str(_it.get("url") or "")
+                            if _base9 in _iu and "/p/" in _iu:
+                                _found_u = _iu
+                                break
+                        if not _found_u and _items and str(_items[0].get("url") or "").startswith("http"):
+                            _found_u = str(_items[0]["url"])
+                        if _found_u:
                             break
-                    if not _found_u and _items and str(_items[0].get("url") or "").startswith("http"):
-                        _found_u = str(_items[0]["url"])
-                except Exception as _ae:
-                    logger.info("ART search fallback for %s: %s", _code, _ae)
-                _resolved_urls.append(_found_u or f"https://www.ajio.com/p/{_base9}")
+                    except Exception as _ae:
+                        logger.info("ART search fallback for %s: %s", _aq, _ae)
+                if _found_u:
+                    _resolved_urls.append(_found_u)
+                else:
+                    _not_found_arts.append(_code)
             urls = _resolved_urls
             try:
                 await _art_msg.delete()
             except Exception:
                 pass
+            if not urls and _not_found_arts:
+                await update.message.reply_text(
+                    f"<b>❌ <code>{html.escape(', '.join(_not_found_arts))}</code> Ajio par nahi mila.</b>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
     if not urls:
         await update.message.reply_text(
             "<b>Paste any Ajio, Amazon, Flipkart, or Myntra link — or an Ajio ART No. (e.g. <code>443118128009</code>) — to track (or /start).</b>",
@@ -10074,6 +10088,8 @@ async def cmd_geminikey(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+_BOT_BOOT_UTC = datetime.now(timezone.utc)
+
 _GEMINI_DEFAULT_MODELS = (
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
@@ -10136,12 +10152,10 @@ async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str, mime_ty
     import base64
     b64 = base64.b64encode(image_bytes).decode("ascii")
     prompt = (
-        "Read this Reliance Retail / Ajio / Trends / Netplay / Performax clothing or footwear price tag photo carefully. "
-        "Return ONLY valid JSON with keys: "
-        "art_no (digits only for ART / Article number, usually 9 to 12 digits like 443118128009; empty string if not visible), "
-        "color (e.g. STONE, NAVY; empty string if missing), "
-        "size (e.g. M, L, UK 9; empty string if missing), "
-        "mrp (integer or 0). No markdown, no extra text."
+        "Read this clothing/footwear price tag photo and extract ONLY the ART / Article number digits "
+        "(usually 9 to 12 digits printed after 'ART:', e.g. 443118128009 or 443126332002). "
+        "Ignore MRP, size, color, barcode, and everything else. "
+        'Return ONLY valid JSON: {"art_no": "<digits only or empty string>"}.'
     )
     payload = {
         "contents": [{
@@ -10250,7 +10264,7 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not mime_t.startswith("image/"):
                 mime_t = "image/jpeg"
         img_bytes = bytes(await tg_file.download_as_bytearray())
-        await _step(35, "🤖 AI tag scan kar raha hai (ART / Color / Size)…")
+        await _step(35, "🤖 Number scan ho raha hai…")
         res = await _extract_tag_art_with_gemini(img_bytes, g_key, mime_type=mime_t)
     except Exception as exc:
         logger.warning("Photo tag scan failed: %s", exc)
@@ -10269,24 +10283,15 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         return
 
-    meta_parts = [f"ART <code>{art_no}</code>"]
-    if res.get("size"):
-        meta_parts.append(f"Size {html.escape(str(res['size']))}")
-    if res.get("color"):
-        meta_parts.append(html.escape(str(res["color"])))
-    if int(res.get("mrp") or 0) > 0:
-        meta_parts.append(f"MRP ₹{int(res['mrp']):,}")
-
-    await _step(65, f"🏷️ {' · '.join(meta_parts)} mil gaya\n🔎 Ajio par product search ho raha hai…")
-
+    await _step(55, f"🔢 <code>{art_no}</code> · 🔎 Searching…")
     try:
-        await _step(85, f"📦 {' · '.join(meta_parts)}\n⚙️ Product details &amp; tracker setup…")
+        await _step(75, f"🔎 <code>{art_no}</code> search ho raha hai…")
         await handle_text(update, context, _override_text=art_no)
         elapsed_s = round(time.monotonic() - t_start, 1)
-        await _step(100, f"✅ Done! {' · '.join(meta_parts)} ({elapsed_s}s)")
+        await _step(100, f"✅ Done! <code>{art_no}</code> ({elapsed_s}s)")
     except Exception as exc:
-        logger.warning("Photo->ART track failed: %s", exc)
-        await _step(100, f"⚠️ ART <code>{art_no}</code> mila, par auto-track fail hua — direct number paste karo.")
+        logger.warning("Photo->num track failed: %s", exc)
+        await _step(100, f"⚠️ <code>{art_no}</code> mila, par track fail hua — direct number bhejo.")
 
 
 async def _run_ai_diag_summary(report_json: str, api_key: str) -> str:
@@ -10345,24 +10350,24 @@ async def _handle_ai_chat_query(update: Update, context: ContextTypes.DEFAULT_TY
             await msg.reply_text("<b>❌ Gemini API key set nahi hai.</b> Pehle <code>/geminikey</code> se key add karo.", parse_mode=ParseMode.HTML)
             return
         # Build live bot state snapshot (no secrets!)
-        alerts_q = _gdb.query(ProductAlert).filter(ProductAlert.is_active == True).order_by(ProductAlert.id.desc()).limit(12).all()
-        alerts_brief = [
-            {
+        alerts_q = _gdb.query(Alert).filter(Alert.is_active == True).order_by(Alert.id.desc()).limit(12).all()
+        alerts_brief = []
+        for a in alerts_q:
+            pr = a.product
+            alerts_brief.append({
                 "id": a.id,
-                "platform": getattr(a, "platform", "ajio"),
-                "title": str(getattr(a, "title", "") or "")[:55],
-                "price": getattr(a, "last_price", 0),
-                "target": getattr(a, "target_price", 0),
-            }
-            for a in alerts_q
-        ]
-        total_active = _gdb.query(ProductAlert).filter(ProductAlert.is_active == True).count()
+                "platform": getattr(pr, "platform", "ajio") if pr else "ajio",
+                "title": str(getattr(pr, "title", "") or "")[:55] if pr else f"Product #{a.product_id}",
+                "price": int(getattr(pr, "final_payable", 0) or getattr(pr, "current_price", 0) or 0) if pr else 0,
+                "target": int(getattr(a, "target_price", 0) or 0),
+            })
+        total_active = _gdb.query(Alert).filter(Alert.is_active == True).count()
+        total_products = _gdb.query(Product).count()
         s_keys_cnt = len(_get_scraperapi_keys(_gdb))
         interval_min = get_setting_int(_gdb, "check_interval_min", 15)
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=6)
         err_rows = (
             _gdb.query(ActivityLog)
-            .filter(ActivityLog.created_at >= cutoff, ActivityLog.status.in_(["ERROR", "ERR", "FAIL", "FAILED", "WARN", "WARNING"]))
+            .filter(ActivityLog.created_at >= _BOT_BOOT_UTC, ActivityLog.status.in_(["ERROR", "ERR", "FAIL", "FAILED", "WARN", "WARNING"]))
             .order_by(ActivityLog.id.desc())
             .limit(10)
             .all()
@@ -10388,6 +10393,7 @@ async def _handle_ai_chat_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     ctx_obj = {
         "active_alerts_count": total_active,
+        "tracked_products_count": total_products,
         "sample_alerts": alerts_brief,
         "scraperapi_keys_count": s_keys_cnt,
         "check_interval_min": interval_min,
@@ -10566,11 +10572,10 @@ async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
         checks["scraperapi_keys_count"] = len(s_keys)
         g_key = _get_gemini_api_key(_db)
         try:
-            _cutoff_6h = datetime.now(timezone.utc) - timedelta(hours=6)
             err_rows = (
                 _db.query(ActivityLog)
                 .filter(
-                    ActivityLog.created_at >= _cutoff_6h,
+                    ActivityLog.created_at >= _BOT_BOOT_UTC,
                     ActivityLog.status.in_(["ERROR", "ERR", "FAIL", "FAILED", "WARN", "WARNING"]),
                 )
                 .order_by(ActivityLog.id.desc())
