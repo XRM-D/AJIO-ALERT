@@ -1,12 +1,13 @@
-# DMRX ALERT 🚀
-
-Multi-platform Indian e-commerce price, stock & coupon alert bot (**Ajio, Myntra, Flipkart, Amazon India**) with an integrated **Telegram Mini-App** (`/app`, `/history`, `/dashboard`), deployed on **Render Free Tier (512 MB RAM, 0.1 vCPU)** with **PostgreSQL (Neon)** / SQLite fallback.
-
-- **Current Build:** `v57 · 18 Dec 2026 · 08:42 PM IST`
-- **Repository:** `https://github.com/XRM-D/AJIO-ALERT`
-- **Live URL:** `https://ajio-alert.onrender.com`
-
----
+### Latest Release — `v60 · 18 Dec 2026 · 09:20 PM IST`
+- **Ajio 200 OK Empty-Search Credit-Burn Fix (`scraper.py`)**:
+  - Fixed `search_ajio_products` rejecting valid Ajio `200 OK` 0-result JSON responses (e.g. 12-digit ART `443127732015` when Ajio expects `base9` `443127732`), which previously burned 8 ScraperAPI calls (~88 credits) and crashed with `Ajio search failed (direct: HTTP 403)` before `base9` fallback could run. Now accepts valid JSON on the 1st call (1 cr, ~3s) so `base9` fallback runs immediately.
+- **BuyHatke `len:43k pd:1 pts=0` & 302 Canonical URL Fix (`webapp_views.py`)**:
+  - Preserves T1 `302` canonical URL (`price-in-india-...`) even when T1's final page returns `403`, and immediately fetches `<canon_url>/__data.json` via 1-credit `sapi_ssr` (~1.5s) before falling back to 28s `sapi_render`.
+  - Widened `predictedData → history` parser regex to handle nested JSON objects and stringified prices inside BuyHatke's 43KB SSR payload.
+- **Scrollable Logs + One-Tap Combined Copy (`webapp_app.py` + `bot.py`)**:
+  - Increased Activity Logs per page from `30` → **`200`** (smoothly scrollable in WebView) and Render Logs buffer from `180` → **`500`** lines.
+  - Added **`📋 Copy All (Render + Activity)`** button in both Render Health and Activity Logs tabs.
+  - Fixed WebView `saveOcrKey` input selector (`ocrKeyInp`).
 
 ## ✨ Key Features
 

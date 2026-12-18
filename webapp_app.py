@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v57 · 18 Dec 2026 · 08:42 PM IST
+# DMRX ALERT | webapp_app.py | v60 · 18 Dec 2026 · 09:20 PM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -513,7 +513,7 @@ def _query_filtered_logs(db, params: dict, chat_id: int, is_adm: bool) -> dict:
     q_kw = str(params.get("q") or "").strip().lower()
     uid_raw = params.get("uid")
     page = max(1, int(params.get("page") or 1))
-    per_page = 30
+    per_page = max(20, min(500, int(params.get('per_page') or 200)))
 
     now_ist = datetime.now(IST)
     today_start = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -767,11 +767,66 @@ def _run_bg_scrape(chat_id: int, url: str, hint: str = "", trigger: str = "TRACK
             _BUSY.discard(chat_id)
 
 
+def _extract_art_codes(text: str) -> list:
+    """Extracts Ajio/Reliance tag ART codes (e.g. 443118128009, 443118128_stone, art:443118128009)."""
+    raw = re.findall(r"(?:ART\s*[:#-]?\s*)?\b([4-7]\d{8}(?:\d{3})?(?:_[a-zA-Z0-9]+)?)\b", text or "", flags=re.I)
+    out = []
+    for c in raw:
+        cl = c.strip()
+        if cl and cl.lower() not in [x.lower() for x in out]:
+            out.append(cl)
+    return out[:12]
+
+
+def _resolve_art_to_url(code: str) -> str:
+    """Resolves a 9-12 digit Ajio ART code to its Ajio PDP URL using search_ajio_products (12-digit + base9 fallback)."""
+    code = re.sub(r"^art:", "", (code or "").strip(), flags=re.I).strip()
+    if not code:
+        return ""
+    if "_" in code:
+        return f"https://www.ajio.com/p/{code.lower()}"
+    s_fn = _CTX.get("ajio_search")
+    if not s_fn:
+        return ""
+    db = SessionLocal()
+    try:
+        keys_now = _CTX["get_keys"](db)
+        px_now = _CTX["get_proxies"](db)
+    finally:
+        db.close()
+    base9 = code[:9]
+    q_list = [code, base9] if len(code) > 9 else [code]
+    for aq in q_list:
+        try:
+            sr = _run_coro(
+                s_fn(query=aq, page_size=15, scraperapi_keys=keys_now, proxies=px_now, max_pages=1),
+                timeout=30,
+            ) or {}
+            items = sr.get("items") or []
+            for it in items:
+                iu = str(it.get("url") or "")
+                if base9 in iu and "/p/" in iu:
+                    return iu
+            if items and str(items[0].get("url") or "").startswith("http"):
+                return str(items[0]["url"])
+        except Exception:
+            continue
+    return ""
+
+
 def _add(chat_id: int, body: dict) -> dict:
     text = str(body.get("text") or body.get("url") or "")[:2000]
     urls = extract_all_supported_urls(text)
     if not urls:
-        raise ApiError("Valid Ajio / Myntra / Flipkart / Amazon link nahi mila.")
+        arts = _extract_art_codes(text)
+        if arts:
+            resolved = _resolve_art_to_url(arts[0])
+            if resolved:
+                urls = [resolved]
+            else:
+                raise ApiError(f"ART {arts[0]} Ajio par resolve nahi hua — 10s baad retry karo.")
+    if not urls:
+        raise ApiError("Valid Ajio / Myntra / Flipkart / Amazon link ya Ajio ART No. nahi mila.")
     return _run_bg_scrape(chat_id, urls[0], hint=extract_share_title_hint(text), trigger="TRACK")
 
 
@@ -1022,7 +1077,11 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 set_setting(db, f"wallet_cards:{chat_id}", json.dumps(list(dict.fromkeys(cards))))
                 return 200, {"ok": True}
             if name == "links":
-                return 200, {"links": extract_all_supported_urls(str(body.get("text") or "")[:8000])}
+                _raw_lt = str(body.get("text") or "")[:8000]
+                _found_l = extract_all_supported_urls(_raw_lt)
+                if not _found_l:
+                    _found_l = [f"art:{c}" for c in _extract_art_codes(_raw_lt)]
+                return 200, {"links": _found_l}
             if name == "add":
                 db.close()
                 return 200, _add(chat_id, body)
@@ -1040,7 +1099,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                         raise ApiError("Product nahi mila.", 404)
                 h_fn = _CTX.get("history_json")
                 if h_fn:
-                    res = h_fn(db, pid) or {}
+                    res = h_fn(db, pid, force=bool(body.get("force", False))) or {}
                 else:
                     snaps = db.query(PriceSnapshot).filter(PriceSnapshot.product_id == pid).order_by(PriceSnapshot.recorded_at.asc()).limit(400).all()
                     pts = []
@@ -1402,8 +1461,44 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                         if len(_sc_cache) > 40:
                             _sc_cache.clear()
                         _sc_cache[_sc_key] = (time.time(), dict(res))
-                elapsed_s = round(time.monotonic() - t0_s, 1)
                 raw_items = list(res.get("items") or [])
+                # ART number search upgrade in WebView: if 12-digit ART returned empty or blank redirect stub (price==0),
+                # query base9 for full product cards (photo+price+MRP) or live-scrape the redirected PDP!
+                _m_art_q = re.fullmatch(r"(?:ART\s*[:#-]?\s*)?([4-7]\d{8}(?:\d{3})?)", q_str, re.I)
+                if _m_art_q:
+                    _art_num = _m_art_q.group(1)
+                    _art_b9 = _art_num[:9]
+                    _is_stub = (not raw_items) or (len(raw_items) == 1 and int(raw_items[0].get("price") or 0) == 0)
+                    if _is_stub and len(_art_num) > 9:
+                        try:
+                            _b9_kw = dict(call_kwargs, query=_art_b9, max_pages=1, page_size=15)
+                            _b9_res = _run_coro(s_fn(**_b9_kw), timeout=30) or {}
+                            _b9_items = list(_b9_res.get("items") or [])
+                            if _b9_items:
+                                raw_items = _b9_items
+                                res["credits_used"] = int(res.get("credits_used") or 0) + int(_b9_res.get("credits_used") or 0)
+                                res["total_scanned"] = len(raw_items)
+                                res["total_on_ajio"] = int(_b9_res.get("total_on_ajio") or len(raw_items))
+                        except Exception:
+                            pass
+                    # If still a redirect stub with URL, hydrate photo/price/title via live PDP scrape
+                    if len(raw_items) == 1 and int(raw_items[0].get("price") or 0) == 0 and str(raw_items[0].get("url") or "").startswith("http"):
+                        _pv_fn = _CTX.get("live_preview")
+                        if _pv_fn:
+                            try:
+                                _live_d = _run_coro(_pv_fn(raw_items[0]["url"]), timeout=25) or {}
+                                if _live_d and int(_live_d.get("price") or _live_d.get("current_price") or 0) > 0:
+                                    raw_items[0]["brand"] = str(_live_d.get("brand") or raw_items[0].get("brand") or "Ajio")
+                                    raw_items[0]["title"] = str(_live_d.get("title") or raw_items[0].get("title") or _art_num)
+                                    raw_items[0]["price"] = int(_live_d.get("price") or _live_d.get("current_price") or 0)
+                                    raw_items[0]["mrp"] = int(_live_d.get("mrp") or 0)
+                                    raw_items[0]["discount_pct"] = int(_live_d.get("off") or _live_d.get("discount_pct") or 0)
+                                    raw_items[0]["image_url"] = str(_live_d.get("img") or _live_d.get("image_url") or "")
+                                    if _live_d.get("url"):
+                                        raw_items[0]["url"] = str(_live_d["url"])
+                            except Exception:
+                                pass
+                elapsed_s = round(time.monotonic() - t0_s, 1)
 
                 _now_utc = datetime.utcnow()
                 matched = []
@@ -2711,7 +2806,7 @@ function viewSearch() {
         ${sr ? `<span class="mpill">${sr.items.length} matched · ${sr.elapsed_s}s</span>` : '<span class="mpill">Live API</span>'}
       </div>
       <div class="irow">
-        <input class="inp" id="sqInp" placeholder="e.g. Netplay shirt, Levis jeans, Nike shoes..." value="${esc(S.sq)}">
+        <input class="inp" id="sqInp" placeholder="e.g. Netplay shirt, Levis jeans, ya ART No. 443118128009..." value="${esc(S.sq)}">
         <button class="btn pri" style="width:78px;flex-shrink:0" data-act="runAjioSearch" ${S.sloading ? 'disabled' : ''}>${S.sloading ? '...' : 'Search'}</button>
       </div>
       <div class="brow c3">
@@ -2916,7 +3011,8 @@ function viewLogs() {
         ` : ''}
 
         ${isAdm
-          ? `<div class="brow c3"><button class="btn sm" data-act="reloadLogs">↻ Refresh</button><button class="btn sm pri" data-act="copyActivityLogs">📋 Copy Logs</button><button class="btn sm err" data-act="clearAllLogs">🗑️ Clear</button></div>`
+          ? `<div class="brow c2"><button class="btn sm" data-act="reloadLogs">↻ Refresh</button><button class="btn sm pri" data-act="copyActivityLogs">📋 Copy Activity</button></div>
+             <div class="brow c2"><button class="btn sm pri" data-act="copyAllLogsCombined">📋 Copy All (Render + Activity)</button><button class="btn sm err" data-act="clearAllLogs">🗑️ Clear</button></div>`
           : `<div class="brow c2"><button class="btn sm" data-act="reloadLogs">↻ Refresh</button><button class="btn sm pri" data-act="copyActivityLogs">📋 Copy Logs</button></div>`}
       </div>
 
@@ -3094,9 +3190,12 @@ function viewAdmin() {
               ${rd.problems.map(pr => `<div class="tli-sub" style="color:var(--text)">• ${esc(pr)}</div>`).join('')}
             </div>
           ` : `<div style="font-size:11.5px;color:var(--ok)">✅ Koi server problem detect nahi hui — sab smooth chal raha hai.</div>`}
-          <div class="brow c3">
+          <div class="brow c2">
             <button class="btn sm pri" data-act="checkRender">↻ Check Now</button>
-            <button class="btn sm" data-act="copyRenderLogs">📋 Copy Logs</button>
+            <button class="btn sm" data-act="copyRenderLogs">📋 Copy Render</button>
+          </div>
+          <div class="brow c2">
+            <button class="btn sm pri" data-act="copyAllLogsCombined">📋 Copy All (Render + Activity)</button>
             <button class="btn sm" data-act="dlRenderLogs">⬇️ Save .txt</button>
           </div>
         `}
@@ -3462,8 +3561,8 @@ document.addEventListener('click', async (e) => {
 
     if (act === 'openTrackModal') {
       openModal('+ Track Product Link(s)', `
-        <span class="lbl">Paste 1 or multiple Ajio / Myntra / Flipkart / Amazon URLs</span>
-        <textarea class="ta" id="trackUrlsTa" placeholder="https://www.ajio.com/..."></textarea>
+        <span class="lbl">Paste Ajio / Myntra / Flipkart / Amazon URLs or Ajio ART No.</span>
+        <textarea class="ta" id="trackUrlsTa" placeholder="https://www.ajio.com/... ya 443118128009"></textarea>
         <button class="btn pri" data-act="submitTrack">Start Tracking</button>
       `);
       return;
@@ -3754,13 +3853,34 @@ document.addEventListener('click', async (e) => {
       copyText(hdr + '\n' + lines.join('\n'), `📋 ${rows.length} logs copied!`);
       return;
     }
+    if (act === 'copyAllLogsCombined') {
+      toast('⏳ Gathering Render + Activity logs...');
+      try {
+        if (!S.rdata || !S.rdata.raw_text) {
+          S.rdata = await api('POST', 'admin/render/health', { filter: S.rflt || 'all', q: S.rq || '' });
+        }
+        const _ldAll = await api('POST', 'logs/query', { range: S.lrange || 'today', date: S.ldate || '', filter: S.lflt || 'all', q: S.lq || '', uid: S.luid || 0, page: 1, per_page: 250 });
+        const _rows = (_ldAll && _ldAll.logs) || [];
+        const _rTxt = (S.rdata && S.rdata.raw_text) || '(No Render logs yet)';
+        const _aHdr = `=== DMRX ALERT ACTIVITY LOGS (${_rows.length}/${(_ldAll && _ldAll.total) || _rows.length}) | Range: ${(_ldAll && _ldAll.label) || S.lrange || 'today'} | Filter: ${S.lflt || 'all'} ===`;
+        const _aLines = _rows.map(lg => {
+          const det = String(lg.det || '').replace(/\s*·\s*Key\s+[^|\n]+/gi, '').trim();
+          return `[${lg.t || ''}] [${lg.st || 'OK'}] [${lg.ev || 'INFO'}] ${lg.user ? lg.user + ' · ' : ''}${lg.title || ''} (${lg.cr || 0} cr)${det ? ' — ' + det : ''}`;
+        });
+        const _combined = _rTxt.trim() + '\n\n' + _aHdr + '\n' + _aLines.join('\n');
+        copyText(_combined, `📋 Combined Render + ${_rows.length} Activity logs copied!`);
+      } catch (err) {
+        toast(err.message || 'Copy All failed');
+      }
+      return;
+    }
     if (act === 'clearLogUid') { S.luid = 0; S.luidName = ''; S.lrange = 'today'; S.lpage = 1; loadLogs(); return; }
     if (act === 'logPage') { S.lpage = Math.max(1, Number(actEl.dataset.p || 1)); loadLogs(); return; }
     if (act === 'clearAllLogs') { await api('POST', 'admin/logs/clear', {}); toast('Logs cleared'); loadLogs(); return; }
     if (act === 'checkRender') { await loadRenderHealth(); toast('Render health updated'); return; }
     if (act === 'loadOcrStats') { await loadOcrStats(); return; }
     if (act === 'saveOcrKey') {
-      const k = (document.getElementById('aiKeyInp')?.value || '').trim();
+      const k = (document.getElementById('ocrKeyInp')?.value || '').trim();
       await api('POST', 'admin/ocr_key', { key: k });
       toast(k ? '✅ OCR.Space Key saved!' : '🗑️ OCR Key cleared (demo active)');
       await loadOcrStats();

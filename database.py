@@ -1,4 +1,4 @@
-# DMRX ALERT | database.py | v57 · 18 Dec 2026 · 08:42 PM IST
+# DMRX ALERT | database.py | v60 · 18 Dec 2026 · 09:20 PM IST
 import os
 from datetime import datetime, timezone
 from sqlalchemy import (
@@ -31,9 +31,9 @@ else:
         connect_args=connect_args,
         pool_pre_ping=True,
         pool_recycle=240,
-        pool_size=5,
-        max_overflow=10,
-        pool_timeout=30,
+        pool_size=8,
+        max_overflow=16,
+        pool_timeout=20,
     )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()

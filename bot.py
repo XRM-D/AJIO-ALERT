@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v57 · 18 Dec 2026 · 08:42 PM IST
+# DMRX ALERT | bot.py | v60 · 18 Dec 2026 · 09:20 PM IST
 import asyncio
 import time
 import csv
@@ -851,9 +851,17 @@ def _time_ago(dt: Optional[datetime]) -> str:
 
 
 # ==================== HEALTH & TELEGRAM MINI-APP SERVER (ZERO-OOM) ====================
+_HTTP_CONC_SEM = threading.Semaphore(24)
+
+
 class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64
+
+    def process_request_thread(self, request, client_address):
+        with _HTTP_CONC_SEM:
+            super().process_request_thread(request, client_address)
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
@@ -972,10 +980,11 @@ class _HealthHandler(BaseHTTPRequestHandler):
             if path == "/history_data":
                 pid = int((qs.get("pid") or ["0"])[0])
                 sig = (qs.get("sig") or [""])[0]
+                force_flag = str((qs.get("force") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
                 if pid <= 0 or not _verify_webapp_token("hist", pid, sig):
                     self._send_bytes(403, b'{"error":"Invalid or expired link."}', "application/json; charset=utf-8", sec_headers)
                     return
-                data_out = get_history_data_json(db, pid)
+                data_out = get_history_data_json(db, pid, force=force_flag)
                 if data_out is None:
                     self._send_bytes(404, b'{"error":"Product not found."}', "application/json; charset=utf-8", sec_headers)
                     return
@@ -4370,6 +4379,61 @@ def _render_status_rich_bundle(chat_id: int) -> Tuple[str, str, InlineKeyboardMa
     return rich_html, fallback_html, kb
 
 
+def _visible_html_len(h: str) -> int:
+    """Returns rendered visible character length of Telegram HTML (tags do not count toward Telegram's 1024-char caption cap)."""
+    return len(html.unescape(re.sub(r"<[^>]+>", "", h or "")))
+
+
+def _collect_card_image_candidates(p: Product, eff_plat: str) -> List[str]:
+    """Returns deduplicated candidate image URLs: HD primary -> raw primary -> images_json fallbacks."""
+    cands: List[str] = []
+    def _add(u: str) -> None:
+        u = (u or "").strip()
+        if u.startswith("//"):
+            u = "https:" + u
+        if u.startswith("http") and u not in cands:
+            cands.append(u)
+    raw_primary = (getattr(p, "image_url", "") or "").strip()
+    if eff_plat == "ajio" and raw_primary:
+        _add(_upgrade_ajio_image_hd(raw_primary))
+    _add(raw_primary)
+    try:
+        extra_imgs = json.loads(getattr(p, "images_json", "[]") or "[]")
+        if isinstance(extra_imgs, list):
+            for eu in extra_imgs[:4]:
+                if isinstance(eu, str) and eu.strip():
+                    if eff_plat == "ajio":
+                        _add(_upgrade_ajio_image_hd(eu))
+                    _add(eu)
+    except Exception:
+        pass
+    return cands[:5]
+
+
+async def _download_photo_bytes(urls: List[str], eff_plat: str) -> Optional[bytes]:
+    """Downloads product photo bytes directly when Telegram's server fails to fetch CDN URLs (e.g. Ajio CDN or bulk burst)."""
+    ref = "https://www.ajio.com/" if eff_plat == "ajio" else "https://www.google.com/"
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Referer": ref,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=hdrs) as client:
+            for u in urls[:3]:
+                try:
+                    r = await client.get(u)
+                    if r.status_code == 200 and r.content and len(r.content) >= 1024:
+                        ct = (r.headers.get("content-type") or "").lower()
+                        if "image" in ct or r.content[:4] in (b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1", b"\x89PNG", b"RIFF"):
+                            return r.content
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return None
+
+
 async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon: str = "", delete_msg=None, keep_prev: bool = False, scrape_sec: float = 0.0):
     al = _get_user_alert(db, chat_id, p.id)
     if scrape_sec <= 0:
@@ -4381,14 +4445,16 @@ async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon:
             except Exception:
                 pass
     fallback_html = format_product_card(p, db=db, selected_coupon=selected_coupon, active_alert=al, scrape_sec=scrape_sec)
-    rich_html = format_product_card_rich(p, db=db, selected_coupon=selected_coupon, active_alert=al, scrape_sec=scrape_sec)
+    # Clamp ONLY visible length (Telegram allows 1024 visible chars, NOT raw HTML length!) so photo + Receipt Bill NEVER drop
+    if _visible_html_len(fallback_html) > 1015:
+        fallback_html = re.sub(r"(<b>[^<]{48})[^<]+(</b>)", r"\1…\2", fallback_html, count=2)
     _c_list = json.loads(p.coupons_json or "[]")
     _d_c, _fm_c, _p_c = _plat_fees(db, getattr(p, "platform", ""), getattr(p, "url", ""))
     _b_c = calculate_final_bill(p.current_price, _c_list, _d_c, _fm_c, _p_c, selected_coupon=selected_coupon)
     _best_code = _b_c.get("best_coupon_code", "") if _b_c.get("best_coupon_savings", 0) > 0 else ""
     kb = product_keyboard(p, active_alert=al, coupon_code=_best_code)
     eff_plat = getattr(p, "platform", "") or detect_platform(getattr(p, "url", "")) or "ajio"
-    img = _upgrade_ajio_image_hd(p.image_url or "") if eff_plat == "ajio" else (p.image_url or "")
+    img_cands = _collect_card_image_candidates(p, eff_plat)
     if not keep_prev:
         await _cleanup_ui_msgs(bot, chat_id)
     if delete_msg:
@@ -4396,11 +4462,12 @@ async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon:
             await delete_msg.delete()
         except Exception:
             pass
-    if img.startswith("http") and len(fallback_html) <= 1020:
+    # 1) Try direct Telegram URL fetch across HD -> raw -> images_json candidates
+    for cand_url in img_cands:
         try:
             ph = await bot.send_photo(
                 chat_id=chat_id,
-                photo=img,
+                photo=cand_url,
                 caption=fallback_html,
                 parse_mode=ParseMode.HTML,
                 reply_markup=kb,
@@ -4409,8 +4476,34 @@ async def _send_product_card(bot, chat_id: int, p: Product, db, selected_coupon:
                 _track_ui_msg(chat_id, ph.message_id)
             return
         except Exception as exc:
-            logger.debug("Unified send_photo failed, falling back to rich text card: %s", exc)
-    await _send_rich_html(bot, chat_id, rich_html, fallback_html, reply_markup=kb, clean_prev=False, track_ui=not keep_prev)
+            logger.debug("send_photo URL candidate failed (%s): %s", cand_url[:60], exc)
+    # 2) Binary download fallback (handles Ajio CDN blocks or Telegram URL fetch timeouts during bulk bursts)
+    if img_cands:
+        img_bytes = await _download_photo_bytes(img_cands, eff_plat)
+        if img_bytes:
+            try:
+                ph = await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=img_bytes,
+                    caption=fallback_html,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+                if not keep_prev:
+                    _track_ui_msg(chat_id, ph.message_id)
+                return
+            except Exception as exc:
+                logger.debug("send_photo binary upload failed: %s", exc)
+    # 3) Last-resort text card: still keep the unified Receipt Order Bill format (NEVER old Detail|Info table!)
+    msg = await bot.send_message(
+        chat_id=chat_id,
+        text=fallback_html,
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+        disable_web_page_preview=False,
+    )
+    if not keep_prev:
+        _track_ui_msg(chat_id, msg.message_id)
 
 
 
@@ -7175,39 +7268,50 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
                 _adb.close()
             _resolved_urls = []
             _not_found_arts = []
+            _retry_err_arts = []
             for _code in _art_codes:
                 if "_" in _code:
                     _resolved_urls.append(f"https://www.ajio.com/p/{_code.lower()}")
                     continue
                 _base9 = _code[:9]
                 _found_u = ""
+                _had_net_err = False
                 _q_list = [_code, _base9] if len(_code) > 9 else [_code]
-                for _aq in _q_list:
-                    try:
-                        _sr = await asyncio.wait_for(
-                            search_ajio_products(
-                                query=_aq,
-                                page_size=15,
-                                scraperapi_keys=_art_keys,
-                                proxies=_art_proxies,
-                                max_pages=1,
-                            ),
-                            timeout=20.0,
-                        )
-                        _items = (_sr.get("items") or []) if isinstance(_sr, dict) else []
-                        for _it in _items:
-                            _iu = str(_it.get("url") or "")
-                            if _base9 in _iu and "/p/" in _iu:
-                                _found_u = _iu
-                                break
-                        if not _found_u and _items and str(_items[0].get("url") or "").startswith("http"):
-                            _found_u = str(_items[0]["url"])
-                        if _found_u:
+                for _attempt in range(2):
+                    if _attempt > 0:
+                        if _found_u or not _had_net_err:
                             break
-                    except Exception as _ae:
-                        logger.info("ART search fallback for %s: %s", _aq, _ae)
+                        await asyncio.sleep(1.0)
+                    _had_net_err = False
+                    for _aq in _q_list:
+                        try:
+                            _sr = await asyncio.wait_for(
+                                search_ajio_products(
+                                    query=_aq,
+                                    page_size=15,
+                                    scraperapi_keys=_art_keys,
+                                    proxies=_art_proxies,
+                                    max_pages=1,
+                                ),
+                                timeout=30.0,
+                            )
+                            _items = (_sr.get("items") or []) if isinstance(_sr, dict) else []
+                            for _it in _items:
+                                _iu = str(_it.get("url") or "")
+                                if _base9 in _iu and "/p/" in _iu:
+                                    _found_u = _iu
+                                    break
+                            if not _found_u and _items and str(_items[0].get("url") or "").startswith("http"):
+                                _found_u = str(_items[0]["url"])
+                            if _found_u:
+                                break
+                        except Exception as _ae:
+                            _had_net_err = True
+                            logger.info("ART search fallback for %s (try %d): %s", _aq, _attempt + 1, _ae)
                 if _found_u:
                     _resolved_urls.append(_found_u)
+                elif _had_net_err:
+                    _retry_err_arts.append(_code)
                 else:
                     _not_found_arts.append(_code)
             urls = _resolved_urls
@@ -7215,11 +7319,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
                 await _art_msg.delete()
             except Exception:
                 pass
-            if not urls and _not_found_arts:
-                await update.message.reply_text(
-                    f"<b>❌ <code>{html.escape(', '.join(_not_found_arts))}</code> Ajio par nahi mila.</b>",
-                    parse_mode=ParseMode.HTML,
-                )
+            if not urls and (_not_found_arts or _retry_err_arts):
+                _msg_parts = []
+                if _retry_err_arts:
+                    _msg_parts.append(f"<b>⚠️ <code>{html.escape(', '.join(_retry_err_arts))}</code> — Ajio/API busy ya timeout hua, 5s baad dubara bhejo.</b>")
+                if _not_found_arts:
+                    _msg_parts.append(f"<b>❌ <code>{html.escape(', '.join(_not_found_arts))}</code> Ajio par nahi mila.</b>")
+                await update.message.reply_text("\n".join(_msg_parts), parse_mode=ParseMode.HTML)
                 return
     if not urls:
         await update.message.reply_text(
@@ -9567,7 +9673,7 @@ def _collect_render_health(db, flt: str = "all", q: str = "") -> dict:
         if q_low and q_low not in clean_msg.lower() and q_low not in r["name"].lower() and q_low not in r["lvl"].lower():
             continue
         out_logs.append({"t": r["t"], "lvl": r["lvl"], "name": r["name"], "msg": clean_msg})
-        if len(out_logs) >= 180:
+        if len(out_logs) >= 500:
             break
 
     raw_lines = [f"[{x['t']}] [{x['lvl']}] [{x['name']}] {x['msg']}" for x in reversed(out_logs)]
@@ -10009,7 +10115,18 @@ def _fmt_pbar(pct: int, stage: str) -> str:
 
 
 _BOT_BOOT_UTC = datetime.now(timezone.utc)
-_OCR_SEM = asyncio.Semaphore(5)  # Bulk photo support: up to 5 parallel OCR scans safely on 512MB RAM
+_OCR_SEM = asyncio.Semaphore(6)  # Global OCR concurrency cap (512MB RAM safe)
+_USER_OCR_SEMS: Dict[int, asyncio.Semaphore] = {}
+
+
+def _get_user_ocr_sem(chat_id: int) -> asyncio.Semaphore:
+    if len(_USER_OCR_SEMS) > 200:
+        _USER_OCR_SEMS.clear()
+    sem = _USER_OCR_SEMS.get(chat_id)
+    if sem is None:
+        sem = asyncio.Semaphore(3)  # Fair per-user cap so 1 bulk user never blocks 10-20 other users
+        _USER_OCR_SEMS[chat_id] = sem
+    return sem
 
 
 def _prep_tag_image_fast(image_bytes: bytes, mime_type: str = "image/jpeg"):
@@ -10120,8 +10237,9 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 mime_t = "image/jpeg"
         img_bytes = bytes(await tg_file.download_as_bytearray())
         asyncio.create_task(_step(50, "⚡ Fast OCR scanning…"))
-        async with _OCR_SEM:
-            res = await _extract_tag_art_with_ocrspace(img_bytes, api_key=ocr_key, mime_type=mime_t)
+        async with _get_user_ocr_sem(chat_id):
+            async with _OCR_SEM:
+                res = await _extract_tag_art_with_ocrspace(img_bytes, api_key=ocr_key, mime_type=mime_t)
     except Exception as exc:
         logger.warning("Photo OCR scan failed: %s", exc)
         await _step(100, "❌ Photo read failed — clear close-up photo bhejo.")

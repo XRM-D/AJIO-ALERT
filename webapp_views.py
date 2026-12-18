@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_views.py | v57 · 18 Dec 2026 · 08:42 PM IST
+# DMRX ALERT | webapp_views.py | v60 · 18 Dec 2026 · 09:20 PM IST
 """
 DMRX ALERT — Zero-OOM Dark-Mode Telegram Mini-App Views (Pure Stdlib)
 Serves:
@@ -677,7 +677,7 @@ def _parse_buyhatke_html(raw_html: str) -> Dict[str, object]:
             pass
 
     # 0b) Real BuyHatke SSR format: predictedData:{...history:[{from:"...",to:"...",price:N},...]}
-    hist_m = re.search(r'predictedData"?\s*:\s*\{[^{}]{0,400}"?history"?\s*:\s*\[(.*?)\]', raw_html, re.DOTALL)
+    hist_m = re.search(r'predictedData"?\s*:\s*\{.{0,2200}?"?history"?\s*:\s*\[(.*?)\]', raw_html, re.DOTALL)
     if not hist_m:
         hist_m = re.search(r'"?history"?\s*:\s*\[(\s*\{\s*"?from"?\s*:.*?)\]', raw_html, re.DOTALL)
     if hist_m:
@@ -694,7 +694,7 @@ def _parse_buyhatke_html(raw_html: str) -> Dict[str, object]:
 
         matched_pd = 0
         for m in re.finditer(
-            r'from"?\s*:\s*["\']([\d: .T-]+)["\']\s*,\s*"?to"?\s*:\s*["\']([\d: .T-]+)["\']\s*,\s*"?price"?\s*:\s*(\d+(?:\.\d+)?)',
+            r'from"?\s*:\s*["\']([\d: .TZ-]+)["\']\s*,\s*"?to"?\s*:\s*["\']([\d: .TZ-]+)["\']\s*,\s*"?price"?\s*:\s*["\']?(\d+(?:\.\d+)?)["\']?',
             hist_chunk,
         ):
             pr_val = _parse_price_int(float(m.group(3)))
@@ -822,13 +822,33 @@ def _parse_buyhatke_html(raw_html: str) -> Dict[str, object]:
 _HIST_INFLIGHT: Dict[str, threading.Event] = {}
 _HIST_INFLIGHT_LOCK = threading.Lock()
 _HIST_BG_INFLIGHT: set = set()
+_HIST_PREWARM_SEM = threading.Semaphore(2)
 _HIST_KEY_COOLDOWN: Dict[str, float] = {}
 _BH_DIRECT_BLOCKED_UNTIL: float = 0.0
 _BH_BEST_TIER: Tuple[str, float] = ("", 0.0)
 
 
+def _ajio_slug_fallback_url(prod) -> str:
+    """Builds a slugged Ajio URL (ajio.com/<slug>/p/<sku>) when prod.url is a bare /p/<sku> ART redirect."""
+    try:
+        u = (getattr(prod, "url", "") or "").strip()
+        if "ajio.com" not in u.lower():
+            return ""
+        m = re.search(r"https?://(?:www\.|m\.)?ajio\.com/p/([A-Za-z0-9_]+)", u, re.I)
+        if not m:
+            return ""
+        sku_part = m.group(1)
+        raw_name = f"{getattr(prod, 'brand', '') or ''} {getattr(prod, 'title', '') or ''}".strip().lower()
+        slug = re.sub(r"[^a-z0-9]+", "-", raw_name).strip("-")[:80]
+        if not slug:
+            return ""
+        return f"https://www.ajio.com/{slug}/p/{sku_part}"
+    except Exception:
+        return ""
+
+
 def prewarm_history_async(product_url: str) -> None:
-    """Starts a daemon background thread right after a user pastes a link so Price History opens in ~0.1s."""
+    """Starts a bounded daemon background thread (max 2 concurrent) so bulk scans never flood ScraperAPI."""
     clean_u = _clean_product_url_for_history(product_url)
     if not clean_u:
         return
@@ -838,6 +858,8 @@ def prewarm_history_async(product_url: str) -> None:
     with _HIST_INFLIGHT_LOCK:
         if clean_u in _HIST_INFLIGHT:
             return
+    if not _HIST_PREWARM_SEM.acquire(blocking=False):
+        return
     def _runner():
         db_bg = None
         try:
@@ -852,10 +874,14 @@ def prewarm_history_async(product_url: str) -> None:
                     db_bg.close()
                 except Exception:
                     pass
+            try:
+                _HIST_PREWARM_SEM.release()
+            except Exception:
+                pass
     threading.Thread(target=_runner, daemon=True, name="hist-prewarm").start()
 
 
-def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) -> Dict[str, object]:
+def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, force: bool = False, fallback_url: str = "") -> Dict[str, object]:
     """
     Fast, adaptive Price History engine using httpx + ScraperAPI (Free+Paid compatible):
       - T1: Direct httpx GET (0 cr, 6s; auto-skipped for 30m once Render datacenter IP is blocked)
@@ -872,16 +898,21 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
         return {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
 
     now_t = time.time()
-    cached = _HIST_CACHE.get(clean_u)
-    if cached and (now_t - cached[0]) < cached[1]:
-        if cached[2].get("points") or cached[2].get("atl") or not allow_paid:
-            return cached[2]
+    if force:
+        with _HIST_CACHE_LOCK:
+            _HIST_CACHE.pop(clean_u, None)
+        _HIST_KEY_COOLDOWN.clear()
+    else:
+        cached = _HIST_CACHE.get(clean_u)
+        if cached and (now_t - cached[0]) < cached[1]:
+            if cached[2].get("points") or cached[2].get("atl"):
+                return cached[2]
 
-    # Check 24h persistent Postgres/SQLite cache (0.05s, 0 credits, survives Render restarts!)
-    db_cached = _db_get_hist_cache(db, clean_u)
-    if db_cached:
-        _HIST_CACHE[clean_u] = (now_t, _HIST_TTL_OK, db_cached)
-        return db_cached
+        # Check 24h persistent Postgres/SQLite cache (0.05s, 0 credits, survives Render restarts!)
+        db_cached = _db_get_hist_cache(db, clean_u)
+        if db_cached and (db_cached.get("points") or db_cached.get("atl")):
+            _HIST_CACHE[clean_u] = (now_t, _HIST_TTL_OK, db_cached)
+            return db_cached
 
     # Only paid/full requests participate in _HIST_INFLIGHT so 0-credit prewarm NEVER blocks the user!
     wait_ev = None
@@ -972,6 +1003,8 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
                         except Exception:
                             pass
                 elif st in (403, 429, 503, 520, 521, 522, 525):
+                    if fu:
+                        _extract_canon(body or "", fu)
                     _BH_DIRECT_BLOCKED_UNTIL = time.time() + 1800.0
             except Exception as exc:
                 t1_tag = _short_err(exc)
@@ -982,15 +1015,17 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
         api_keys = _get_active_scraperapi_keys(db) if (allow_paid and len(pts_map) < 2 and db is not None) else []
         if len(pts_map) < 2 and api_keys:
             if t1_tag == "200" and 15_000 <= last_len <= 120_000 and len(pts_map) < 2:
-                # Direct T1 already returned BuyHatke's client-rendered SPA shell -> skip redundant T2/T3 and go straight to render!
+                # Direct T1 returned BuyHatke's client-rendered SPA shell -> try render first, keep prem/ssr as fallbacks!
                 tiers: List[Tuple[str, Dict[str, str], float]] = [
-                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 20.0),
+                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 28.0),
+                    ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "desktop"}, 10.0),
+                    ("sapi_ssr", {"follow_redirect": "true", "device_type": "desktop"}, 8.0),
                 ]
             else:
                 tiers = [
                     ("sapi_ssr", {"follow_redirect": "true", "device_type": "desktop"}, 9.0),
                     ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "desktop"}, 12.0),
-                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 20.0),
+                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 28.0),
                 ]
                 # Adaptive fast-lane: try the last working tier first (30m TTL)
                 if _BH_BEST_TIER[0] and time.time() < _BH_BEST_TIER[1]:
@@ -1045,12 +1080,34 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
                 else:
                     t4_tag = val
 
-            _bh_deadline = time.monotonic() + 24.0
+            # Round-robin rotate healthy keys so concurrent users never collide on keys[0]
+            if len(healthy_keys) > 1:
+                _hrr = int(globals().get("_HIST_KEY_RR", 0))
+                globals()["_HIST_KEY_RR"] = (_hrr + 1) % len(healthy_keys)
+                _hoff = _hrr % len(healthy_keys)
+                healthy_keys = healthy_keys[_hoff:] + healthy_keys[:_hoff]
+
+            _bh_deadline = time.monotonic() + 42.0
             for tname, tparams, t_out in tiers:
                 if len(pts_map) >= 2 or time.monotonic() >= _bh_deadline:
                     break
                 target_u = canon_url if "price-in-india-" in canon_url else entry_url
-                max_real_tries = 2 if tname == "sapi_ssr" else 1
+                if tname == "sapi_ssr" and "price-in-india-" in canon_url and len(pts_map) < 2 and healthy_keys:
+                    try:
+                        _dj_u0 = canon_url.split("?", 1)[0].rstrip("/") + "/__data.json"
+                        _dj_st0, _, _dj_tx0, _ = _httpx_get_text(
+                            "https://api.scraperapi.com",
+                            params={"api_key": healthy_keys[0], "url": _dj_u0, "follow_redirect": "true"},
+                            timeout=8.0,
+                        )
+                        if _dj_st0 == 200 and _dj_tx0.lstrip().startswith("{"):
+                            _merge(_parse_buyhatke_html(_dj_tx0))
+                            if len(pts_map) >= 2:
+                                _BH_BEST_TIER = ("sapi_ssr", time.time() + 1800.0)
+                                break
+                    except Exception:
+                        pass
+                max_real_tries = 2 if tname in ("sapi_ssr", "sapi_render") else 1
                 real_tries = 0
                 for ak in healthy_keys:
                     if len(pts_map) >= 2 or real_tries >= max_real_tries:
@@ -1129,10 +1186,18 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
                     _HIST_CACHE.pop(next(iter(_HIST_CACHE)), None)
             if has_useful:
                 _HIST_CACHE[clean_u] = (time.time(), _HIST_TTL_OK, res)
-            elif allow_paid and db is not None:
-                _HIST_CACHE[clean_u] = (time.time(), 5.0, res)
         if has_useful:
             _db_set_hist_cache(db, clean_u, res)
+            return res
+        # If bare Ajio /p/<sku> URL returned empty, retry once with slugged Ajio URL (ajio.com/<slug>/p/<sku>)
+        _fb_clean = _clean_product_url_for_history(fallback_url) if fallback_url else ""
+        if _fb_clean and _fb_clean != clean_u and allow_paid and db is not None:
+            fb_res = _fetch_buyhatke_history(_fb_clean, db=db, allow_paid=True, force=force, fallback_url="")
+            if fb_res and (fb_res.get("points") or fb_res.get("atl")):
+                with _HIST_CACHE_LOCK:
+                    _HIST_CACHE[clean_u] = (time.time(), _HIST_TTL_OK, fb_res)
+                _db_set_hist_cache(db, clean_u, fb_res)
+                return fb_res
         return res
     finally:
         if own_ev is not None:
@@ -1358,9 +1423,9 @@ def _get_cached_buyhatke_history(product_url: str) -> Optional[Dict[str, object]
     """Returns cached external history immediately (0ms) or None if not yet cached."""
     clean_u = _clean_product_url_for_history(product_url)
     if not clean_u:
-        return {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
+        return None
     cached = _HIST_CACHE.get(clean_u)
-    if cached and (time.time() - cached[0]) < cached[1]:
+    if cached and (time.time() - cached[0]) < cached[1] and (cached[2].get("points") or cached[2].get("atl")):
         return cached[2]
     return None
 
@@ -1419,7 +1484,7 @@ def _build_local_points(db, prod: Product) -> List[dict]:
     return points
 
 
-def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
+def get_history_data_json(db, product_id: int, force: bool = False) -> Optional[Dict[str, object]]:
     """Async JSON endpoint payload for /history_data so /history renders in <50ms with a live % loader."""
     t0 = time.monotonic()
     _h_src = "local"
@@ -1427,27 +1492,30 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
     if not prod:
         return None
     points = _build_local_points(db, prod)
-    # 0-SECOND FAST PATH: Check RAM + 24h DB cache immediately (<5ms).
-    # If cold, return local DB history INSTANTLY and warm external history in a background thread (never block 58s!).
+    # 0-SECOND FAST PATH: Check RAM + 24h DB cache immediately (<5ms) — ONLY accept non-empty hits!
     _clean_u = _clean_product_url_for_history((prod.url or "").strip())
+    _fb_slug_u = _ajio_slug_fallback_url(prod)
     _now_t = time.time()
     bh_data = None
     _hist_warming = False
     if _clean_u:
-        _c_entry = _HIST_CACHE.get(_clean_u)
-        if _c_entry and (_now_t - _c_entry[0]) < _c_entry[1]:
-            bh_data = _c_entry[2]
-            _h_src = "ram_cache"
-        if bh_data is None:
-            _dbc = _db_get_hist_cache(db, _clean_u)
-            if _dbc:
-                _HIST_CACHE[_clean_u] = (_now_t, _HIST_TTL_OK, _dbc)
-                bh_data = _dbc
-                _h_src = "db_cache"
+        if not force:
+            _c_entry = _HIST_CACHE.get(_clean_u)
+            if _c_entry and (_now_t - _c_entry[0]) < _c_entry[1] and (_c_entry[2].get("points") or _c_entry[2].get("atl")):
+                bh_data = _c_entry[2]
+                _h_src = "ram_cache"
+            if bh_data is None:
+                _dbc = _db_get_hist_cache(db, _clean_u)
+                if _dbc and (_dbc.get("points") or _dbc.get("atl")):
+                    _HIST_CACHE[_clean_u] = (_now_t, _HIST_TTL_OK, _dbc)
+                    bh_data = _dbc
+                    _h_src = "db_cache"
         if bh_data is None:
             try:
-                bh_data = _fetch_buyhatke_history(prod.url, db=db, allow_paid=True) or {}
-                _h_src = "live"
+                bh_data = _fetch_buyhatke_history(
+                    prod.url, db=db, allow_paid=True, force=force, fallback_url=_fb_slug_u
+                ) or {}
+                _h_src = "live_force" if force else "live"
             except Exception:
                 bh_data = {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
     else:
@@ -2116,7 +2184,7 @@ function hToast(msg) {{
   clearTimeout(_htToastT);
   _htToastT = setTimeout(() => el.classList.remove("show"), 2800);
 }}
-async function loadAsyncHistory() {{
+async function loadAsyncHistory(isForce) {{
   const box = document.getElementById("histLoader");
   const txt = document.getElementById("histLoadTxt");
   const pct = document.getElementById("histLoadPct");
@@ -2140,10 +2208,10 @@ async function loadAsyncHistory() {{
   }}, 260);
   try {{
     const _ac = new AbortController();
-    const _acT = setTimeout(() => _ac.abort(), 26000);
+    const _acT = setTimeout(() => _ac.abort(), 46000);
     let r;
     try {{
-      r = await fetch("/history_data" + location.search, {{cache: "no-store", signal: _ac.signal}});
+      const _qs = location.search || ""; const _sep = _qs.includes("?") ? "&" : "?"; const _fUrl = "/history_data" + _qs + (isForce ? (_sep + "force=1") : ""); r = await fetch(_fUrl, {{cache: "no-store", signal: _ac.signal}});
     }} finally {{
       clearTimeout(_acT);
     }}
@@ -2173,14 +2241,14 @@ async function loadAsyncHistory() {{
         hToast(`⚠️ Graph empty · ${{totalS}}s`);
         bar.style.background = "#f59e0b";
         box.style.cursor = "pointer";
-        box.onclick = () => {{ box.onclick = null; bar.style.background = ""; loadAsyncHistory(); }};
+        box.onclick = () => {{ box.onclick = null; bar.style.background = ""; loadAsyncHistory(true); }};
       }}
       setRangeDays(curDays);
     }} else {{
       txt.textContent = `⚠️ Archive empty (${{totalS}}s) — tap to retry`;
       bar.style.background = "#f59e0b";
       box.style.cursor = "pointer";
-      box.onclick = () => {{ box.onclick = null; bar.style.background = ""; loadAsyncHistory(); }};
+      box.onclick = () => {{ box.onclick = null; bar.style.background = ""; loadAsyncHistory(true); }};
     }}
   }} catch (e) {{
     clearInterval(iv);

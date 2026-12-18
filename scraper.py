@@ -1,4 +1,4 @@
-# DMRX ALERT | scraper.py | v57 · 18 Dec 2026 · 08:42 PM IST
+# DMRX ALERT | scraper.py | v60 · 18 Dec 2026 · 09:20 PM IST
 import logging
 logger = logging.getLogger("scraper")
 import asyncio
@@ -1975,6 +1975,19 @@ def _matches_strict_query(query: str, brand: str, title: str, color: str, brick:
     return True
 
 
+def _is_valid_ajio_search_json(js: Any) -> bool:
+    """True for any real Ajio /api/search JSON (including valid 200 OK 0-result responses so we never burn 80+ credits retrying!)."""
+    if not isinstance(js, dict):
+        return False
+    return (
+        isinstance(js.get("products"), list)
+        or bool(_extract_ajio_search_redirect(js))
+        or isinstance(js.get("pagination"), dict)
+        or "freeTextSearch" in js
+        or "currentQuery" in js
+    )
+
+
 def _extract_ajio_search_redirect(data: Any) -> str:
     """Extracts direct Ajio PDP redirect returned by /api/search (e.g. redirect='/p/443118128_stone')."""
     if not isinstance(data, dict):
@@ -2287,6 +2300,16 @@ def _merge_ajio_search_pages(pages: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+_AJIO_SEARCH_SEM: Optional[asyncio.Semaphore] = None
+
+
+def _get_ajio_search_sem() -> asyncio.Semaphore:
+    global _AJIO_SEARCH_SEM
+    if _AJIO_SEARCH_SEM is None:
+        _AJIO_SEARCH_SEM = asyncio.Semaphore(6)
+    return _AJIO_SEARCH_SEM
+
+
 async def search_ajio_products(
     query: str,
     min_price: int = 0,
@@ -2368,6 +2391,12 @@ async def search_ajio_products(
     _raw_sk = [k.strip() for k in (scraperapi_keys or []) if k and k.strip()]
     _now_sk = time.time()
     keys = [k for k in _raw_sk if _KEY_LAST_REMAINING.get(k, 1) > 0 and _KEY_COOLDOWN.get(k, 0) <= _now_sk] or _raw_sk
+    # Round-robin rotate keys across concurrent users/bulk scans so all requests don't hammer keys[0] and trigger 429!
+    if len(keys) > 1:
+        _rr = int(globals().get("_AJIO_SEARCH_RR", 0))
+        globals()["_AJIO_SEARCH_RR"] = (_rr + 1) % len(keys)
+        _off = _rr % len(keys)
+        keys = keys[_off:] + keys[:_off]
 
     first_parsed: Optional[Dict[str, Any]] = None
     win_backend: Optional[Dict[str, Any]] = None
@@ -2398,7 +2427,7 @@ async def search_ajio_products(
                 if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                     cr = _estimate_sapi_credits(params, r.headers)
                     js = r.json()
-                    if isinstance(js, dict) and (isinstance(js.get("products"), list) or bool(_extract_ajio_search_redirect(js))):
+                    if _is_valid_ajio_search_json(js):
                         return _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean), cr
             except Exception:
                 pass
@@ -2412,31 +2441,32 @@ async def search_ajio_products(
             first_parsed = _turbo_pages[0]
             win_backend = {"kind": "sapi", "label": _t_lbl, "key": _t_key, "extra": _t_extra, "t_out": _t_out}
             globals()["_AJIO_SEARCH_FAST_TIER"] = (time.time(), _t_lbl)
-    for key in ([] if first_parsed is not None else keys):
-        for label, extra, t_out in _tiers:
-            params = {"api_key": key, "url": first_url, **extra}
-            try:
-                r = await client.get("https://api.scraperapi.com", params=params, timeout=t_out)
-                if r.status_code in (401, 403, 429):
-                    errors.append(f"{label}: HTTP {r.status_code}")
-                    break
-                if r.status_code != 200:
-                    errors.append(f"{label}: HTTP {r.status_code}")
-                    continue
-                total_credits += _estimate_sapi_credits(params, r.headers)
-                if "access denied" in (r.text or "")[:800].lower():
-                    errors.append(f"{label}: Akamai")
-                    continue
-                js = r.json()
-                if isinstance(js, dict) and (isinstance(js.get("products"), list) or bool(_extract_ajio_search_redirect(js))):
-                    first_parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
-                    win_backend = {"kind": "sapi", "label": label, "key": key, "extra": extra, "t_out": t_out}
-                    globals()["_AJIO_SEARCH_FAST_TIER"] = (time.time(), label)
-                    break
-            except Exception as exc:
-                errors.append(f"{label}: {str(exc)[:50]}")
-        if first_parsed is not None:
-            break
+    async with _get_ajio_search_sem():
+        for key in ([] if first_parsed is not None else keys):
+            for label, extra, t_out in _tiers:
+                params = {"api_key": key, "url": first_url, **extra}
+                try:
+                    r = await client.get("https://api.scraperapi.com", params=params, timeout=t_out)
+                    if r.status_code in (401, 403, 429):
+                        errors.append(f"{label}: HTTP {r.status_code}")
+                        break
+                    if r.status_code != 200:
+                        errors.append(f"{label}: HTTP {r.status_code}")
+                        continue
+                    total_credits += _estimate_sapi_credits(params, r.headers)
+                    if "access denied" in (r.text or "")[:800].lower():
+                        errors.append(f"{label}: Akamai")
+                        continue
+                    js = r.json()
+                    if _is_valid_ajio_search_json(js):
+                        first_parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
+                        win_backend = {"kind": "sapi", "label": label, "key": key, "extra": extra, "t_out": t_out}
+                        globals()["_AJIO_SEARCH_FAST_TIER"] = (time.time(), label)
+                        break
+                except Exception as exc:
+                    errors.append(f"{label}: {str(exc)[:50]}")
+            if first_parsed is not None:
+                break
 
     # Fallback 1: Direct Ajio API
     if first_parsed is None:
@@ -2444,7 +2474,7 @@ async def search_ajio_products(
             r = await client.get(first_url, headers=headers, timeout=6.0)
             if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                 js = r.json()
-                if isinstance(js, dict) and (isinstance(js.get("products"), list) or bool(_extract_ajio_search_redirect(js))):
+                if _is_valid_ajio_search_json(js):
                     first_parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
                     win_backend = {"kind": "direct", "label": "ajio_direct_search"}
             else:
@@ -2460,7 +2490,7 @@ async def search_ajio_products(
                     r = await pclient.get(first_url, headers=headers)
                 if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                     js = r.json()
-                    if isinstance(js, dict) and (isinstance(js.get("products"), list) or bool(_extract_ajio_search_redirect(js))):
+                    if _is_valid_ajio_search_json(js):
                         first_parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
                         win_backend = {"kind": "proxy", "label": "proxy_ajio_search", "proxy": px}
                         break
@@ -2495,20 +2525,20 @@ async def search_ajio_products(
                         if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                             cr = _estimate_sapi_credits(params, r.headers)
                             js = r.json()
-                            if isinstance(js, dict) and (isinstance(js.get("products"), list) or bool(_extract_ajio_search_redirect(js))):
+                            if _is_valid_ajio_search_json(js):
                                 return _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean), cr
                     elif win_backend["kind"] == "direct":
                         r = await client.get(u, headers=headers, timeout=6.0)
                         if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                             js = r.json()
-                            if isinstance(js, dict) and (isinstance(js.get("products"), list) or bool(_extract_ajio_search_redirect(js))):
+                            if _is_valid_ajio_search_json(js):
                                 return _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean), 0
                     elif win_backend["kind"] == "proxy":
                         async with httpx.AsyncClient(proxy=win_backend["proxy"], timeout=6.0, follow_redirects=True) as pclient:
                             r = await pclient.get(u, headers=headers)
                         if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                             js = r.json()
-                            if isinstance(js, dict) and (isinstance(js.get("products"), list) or bool(_extract_ajio_search_redirect(js))):
+                            if _is_valid_ajio_search_json(js):
                                 return _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean), 0
                 except Exception:
                     pass
