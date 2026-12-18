@@ -820,6 +820,8 @@ def _parse_buyhatke_html(raw_html: str) -> Dict[str, object]:
 
 _HIST_INFLIGHT: Dict[str, threading.Event] = {}
 _HIST_INFLIGHT_LOCK = threading.Lock()
+_HIST_BG_INFLIGHT: set = set()
+_HIST_KEY_COOLDOWN: Dict[str, float] = {}
 _BH_DIRECT_BLOCKED_UNTIL: float = 0.0
 _BH_BEST_TIER: Tuple[str, float] = ("", 0.0)
 
@@ -1336,8 +1338,8 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
             bh_data = {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
             _do_spawn = False
             with _HIST_CACHE_LOCK:
-                if _clean_u not in _HIST_INFLIGHT:
-                    _HIST_INFLIGHT.add(_clean_u)
+                if _clean_u not in _HIST_BG_INFLIGHT:
+                    _HIST_BG_INFLIGHT.add(_clean_u)
                     _do_spawn = True
             if _do_spawn:
                 def _bg_warm_hist(_u=prod.url, _ck=_clean_u):
@@ -1352,7 +1354,7 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
                         pass
                     finally:
                         with _HIST_CACHE_LOCK:
-                            _HIST_INFLIGHT.discard(_ck)
+                            _HIST_BG_INFLIGHT.discard(_ck)
                 threading.Thread(target=_bg_warm_hist, daemon=True).start()
     else:
         bh_data = {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
