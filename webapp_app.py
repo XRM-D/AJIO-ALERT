@@ -2505,7 +2505,9 @@ function viewLogs() {
           </div>
         ` : ''}
 
-        ${isAdm ? `<div class="brow c2"><button class="btn sm" data-act="reloadLogs">↻ Refresh Logs</button><button class="btn sm err" data-act="clearAllLogs">🗑️ Clear Logs</button></div>` : ''}
+        ${isAdm
+          ? `<div class="brow c3"><button class="btn sm" data-act="reloadLogs">↻ Refresh</button><button class="btn sm pri" data-act="copyActivityLogs">📋 Copy Logs</button><button class="btn sm err" data-act="clearAllLogs">🗑️ Clear</button></div>`
+          : `<div class="brow c2"><button class="btn sm" data-act="reloadLogs">↻ Refresh</button><button class="btn sm pri" data-act="copyActivityLogs">📋 Copy Logs</button></div>`}
       </div>
 
       <div class="card">
@@ -3232,6 +3234,16 @@ document.addEventListener('click', async (e) => {
 
     if (act === 'searchLogs') { S.lq = (document.getElementById('logQInp')?.value || '').trim(); S.lpage = 1; loadLogs(); return; }
     if (act === 'reloadLogs') { loadLogs(); return; }
+    if (act === 'copyActivityLogs') {
+      const ld = S.logsData || {};
+      const rows = ld.logs || [];
+      if (!rows.length) { toast('Copy karne ke liye koi log nahi hai'); return; }
+      const hdr = `=== DMRX ALERT ACTIVITY LOGS (${rows.length}/${ld.total || rows.length}) | Filter: ${S.ltype || 'all'} ===`;
+      const lines = rows.map(lg => `[${lg.at || ''}] [${lg.status || 'OK'}] [${lg.type || ''}] ${lg.user ? lg.user + ' · ' : ''}${lg.title || ''} (${lg.cr || 0} cr) — ${lg.details || ''}`);
+      copyText(hdr + '\n' + lines.join('\n'));
+      toast(`📋 ${rows.length} logs copied!`);
+      return;
+    }
     if (act === 'clearLogUid') { S.luid = 0; S.luidName = ''; S.lpage = 1; loadLogs(); return; }
     if (act === 'logPage') { S.lpage = Math.max(1, Number(actEl.dataset.p || 1)); loadLogs(); return; }
     if (act === 'clearAllLogs') { await api('POST', 'admin/logs/clear', {}); toast('Logs cleared'); loadLogs(); return; }
