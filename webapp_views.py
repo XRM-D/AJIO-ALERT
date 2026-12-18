@@ -1307,7 +1307,35 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
     if not prod:
         return None
     points = _build_local_points(db, prod)
-    bh_data = _fetch_buyhatke_history(prod.url, db=db)
+    # 0-SECOND FAST PATH: Check RAM + 24h DB cache immediately (<5ms).
+    # If cold, return local DB history INSTANTLY and warm external history in a background thread (never block 58s!).
+    _clean_u = _clean_product_url_for_history((prod.url or "").strip())
+    _now_t = time.time()
+    bh_data = None
+    if _clean_u:
+        _c_entry = _HIST_CACHE.get(_clean_u)
+        if _c_entry and (_now_t - _c_entry[0]) < _c_entry[1]:
+            bh_data = _c_entry[2]
+        if bh_data is None:
+            _dbc = _db_get_hist_cache(db, _clean_u)
+            if _dbc:
+                _HIST_CACHE[_clean_u] = (_now_t, _HIST_TTL_OK, _dbc)
+                bh_data = _dbc
+        if bh_data is None:
+            bh_data = {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
+            def _bg_warm_hist(_u=prod.url):
+                try:
+                    from database import SessionLocal as _SL
+                    _sdb = _SL()
+                    try:
+                        _fetch_buyhatke_history(_u, db=_sdb, allow_paid=True)
+                    finally:
+                        _sdb.close()
+                except Exception:
+                    pass
+            threading.Thread(target=_bg_warm_hist, daemon=True).start()
+    else:
+        bh_data = {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
     bh_pts = list(bh_data.get("points") or [])
     bh_compare = list(bh_data.get("compare") or [])
     has_bh = (len(bh_pts) >= 2) or (int(bh_data.get("atl") or 0) > 0 and int(bh_data.get("ath") or 0) > 0)

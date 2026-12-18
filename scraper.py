@@ -71,9 +71,9 @@ def _get_http_client() -> httpx.AsyncClient:
     global _SHARED_CLIENT
     if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed:
         _SHARED_CLIENT = httpx.AsyncClient(
-            timeout=httpx.Timeout(45.0, connect=10.0),
+            timeout=httpx.Timeout(18.0, connect=5.0),
             follow_redirects=True,
-            limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
+            limits=httpx.Limits(max_connections=50, max_keepalive_connections=25),
         )
     return _SHARED_CLIENT
 
@@ -1270,6 +1270,18 @@ async def _fetch_via_scraperapi(
         ("scraperapi_in_premium_html", {"api_key": scraperapi_key, "url": resolved_url, "country_code": "in", "device_type": "desktop", "premium": "true"}, False),
     ])
 
+    # LIVE TURBO FAST-LANE: hit last winning tier FIRST (remembered 20m) so we never waste 10-45s on Akamai-blocked standard tier!
+    _fast_pdp = globals().get("_AJIO_PDP_FAST_TIER")
+    if _fast_pdp and (time.time() - _fast_pdp[0]) < 1200:
+        _win_lbl = _fast_pdp[1]
+        attempts.sort(key=lambda x: 0 if x[0] == _win_lbl else 1)
+
+    _tier_timeouts = {
+        "scraperapi_in_json": 9.0,
+        "scraperapi_in_account_json": 9.0,
+        "scraperapi_in_premium_json": 13.0,
+        "scraperapi_in_premium_html": 15.0,
+    }
     last_err = ""
     credits_spent = 0
     client = _get_http_client()
@@ -1279,6 +1291,7 @@ async def _fetch_via_scraperapi(
                 "https://api.scraperapi.com",
                 params=params,
                 headers=base_headers if send_hdrs else None,
+                timeout=_tier_timeouts.get(label, 12.0),
             )
             if resp.status_code == 401:
                 _KEY_LAST_REMAINING[scraperapi_key] = 0
@@ -1315,6 +1328,7 @@ async def _fetch_via_scraperapi(
                         parsed["api_key_masked"] = mask_api_key(scraperapi_key)
                         parsed["api_key_raw"] = scraperapi_key
                         parsed["fetch_method"] = label
+                        globals()["_AJIO_PDP_FAST_TIER"] = (time.time(), label)
                         return parsed, ""
             except Exception:
                 pass
@@ -1598,7 +1612,7 @@ async def fetch_ajio_product(
                 try:
                     cv = await asyncio.wait_for(
                         verify_ajio_cart_coupons(res["first_in_stock_variant_sku"], int(res["current_price"]), proxies=proxy_pool, cookies=cookies),
-                        timeout=7.5,
+                        timeout=3.0,
                     )
                     if cv:
                         res["coupons"] = _merge_cart_coupons(res.get("coupons") or [], cv)
@@ -1638,7 +1652,7 @@ async def fetch_ajio_product(
                 try:
                     cv = await asyncio.wait_for(
                         verify_ajio_cart_coupons(res["first_in_stock_variant_sku"], int(res["current_price"]), proxies=proxy_pool, cookies=cookies),
-                        timeout=7.5,
+                        timeout=3.0,
                     )
                     if cv:
                         res["coupons"] = _merge_cart_coupons(res.get("coupons") or [], cv)
@@ -1659,7 +1673,7 @@ async def fetch_ajio_product(
             try:
                 cv = await asyncio.wait_for(
                     verify_ajio_cart_coupons(res["first_in_stock_variant_sku"], int(res["current_price"]), proxies=proxy_pool, cookies=cookies),
-                    timeout=7.5,
+                    timeout=3.0,
                 )
                 if cv:
                     res["coupons"] = _merge_cart_coupons(res.get("coupons") or [], cv)
@@ -2298,12 +2312,45 @@ async def search_ajio_products(
     win_backend: Optional[Dict[str, Any]] = None
     total_credits = 0
 
-    # 1. Fetch first page (start_page) via fastest working backend
-    for key in keys:
-        for label, extra, t_out in (
-            ("sapi_ajio_search", {"country_code": "in", "device_type": "desktop"}, 14.0),
-            ("sapi_ajio_search_prem", {"country_code": "in", "device_type": "desktop", "premium": "true"}, 20.0),
-        ):
+    # 1. Fetch first page (or ALL pages in parallel when fast tier is warm!) for minimum live latency
+    _tiers = [
+        ("sapi_ajio_search", {"country_code": "in", "device_type": "desktop"}, 8.5),
+        ("sapi_ajio_search_prem", {"country_code": "in", "device_type": "desktop", "premium": "true"}, 12.0),
+    ]
+    _last_m = globals().get("_AJIO_SEARCH_FAST_TIER")
+    if _last_m and (time.time() - _last_m[0]) < 900 and _last_m[1] == "sapi_ajio_search_prem":
+        _tiers.reverse()
+
+    # Parallel turbo path: if fast tier is warm and we have keys + multiple pages, fire pages concurrently right away!
+    _turbo_pages: List[Dict[str, Any]] = []
+    if _last_m and (time.time() - _last_m[0]) < 900 and keys and eff_max_pages > 1:
+        _t_lbl, _t_extra, _t_out = _tiers[0]
+        _t_key = keys[0]
+        _par_cnt = 2 if _t_lbl == "sapi_ajio_search_prem" else min(eff_max_pages, 3)
+        async def _fetch_turbo(pg_idx: int):
+            u = _build_url(pg_idx)
+            params = {"api_key": _t_key, "url": u, **_t_extra}
+            try:
+                r = await client.get("https://api.scraperapi.com", params=params, timeout=_t_out)
+                if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
+                    cr = _estimate_sapi_credits(params, r.headers)
+                    js = r.json()
+                    if isinstance(js, dict) and isinstance(js.get("products"), list):
+                        return _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean), cr
+            except Exception:
+                pass
+            return None, 0
+        _t_res = await asyncio.gather(*(_fetch_turbo(eff_start + i) for i in range(_par_cnt)))
+        for _pr, _pcr in _t_res:
+            total_credits += _pcr
+            if _pr is not None:
+                _turbo_pages.append(_pr)
+        if _turbo_pages:
+            first_parsed = _turbo_pages[0]
+            win_backend = {"kind": "sapi", "label": _t_lbl, "key": _t_key, "extra": _t_extra, "t_out": _t_out}
+            globals()["_AJIO_SEARCH_FAST_TIER"] = (time.time(), _t_lbl)
+    for key in ([] if first_parsed is not None else keys):
+        for label, extra, t_out in _tiers:
             params = {"api_key": key, "url": first_url, **extra}
             try:
                 r = await client.get("https://api.scraperapi.com", params=params, timeout=t_out)
@@ -2321,6 +2368,7 @@ async def search_ajio_products(
                 if isinstance(js, dict) and isinstance(js.get("products"), list):
                     first_parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
                     win_backend = {"kind": "sapi", "label": label, "key": key, "extra": extra, "t_out": t_out}
+                    globals()["_AJIO_SEARCH_FAST_TIER"] = (time.time(), label)
                     break
             except Exception as exc:
                 errors.append(f"{label}: {str(exc)[:50]}")
@@ -2362,10 +2410,10 @@ async def search_ajio_products(
     # 2. If Ajio has more products beyond page 0, fetch remaining pages (up to eff_max_pages) concurrently!
     total_on_ajio = int(first_parsed.get("total_on_ajio") or 0)
     first_scanned = int(first_parsed.get("total_scanned") or 0)
-    pages_collected = [first_parsed]
-    pages_fetched = 1
+    pages_collected = list(_turbo_pages) if _turbo_pages else [first_parsed]
+    pages_fetched = len(pages_collected)
 
-    if eff_max_pages > 1 and first_scanned > 0 and total_on_ajio > (eff_start + 1) * eff_ps:
+    if not _turbo_pages and eff_max_pages > 1 and first_scanned > 0 and total_on_ajio > (eff_start + 1) * eff_ps:
         needed_extra = min(
             eff_max_pages - 1,
             max(0, ((total_on_ajio - 1) // eff_ps) - eff_start),

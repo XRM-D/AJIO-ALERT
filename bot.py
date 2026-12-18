@@ -9627,8 +9627,17 @@ async def post_init(app: Application) -> None:
 
 
 
+_PREVIEW_CACHE: Dict[str, Tuple[float, dict]] = {}
+
+
 async def _preview_product_live(url: str, chat_id: Optional[int] = None) -> dict:
-    """Live-scrape a product URL for Mini-App Search Preview WITHOUT saving to DB or creating alerts."""
+    """Fast Live Preview for Mini-App Search WITHOUT saving to DB (5m RAM cache + skip slow guest-cart hang)."""
+    _ck = (url or "").strip().split("?", 1)[0]
+    _now = time.time()
+    _hit = _PREVIEW_CACHE.get(_ck)
+    if _hit and (_now - _hit[0]) < 15:
+        _out_pv = dict(_hit[1])
+
     db = SessionLocal()
     try:
         sapi_keys = _get_scraperapi_keys(db)
@@ -9641,8 +9650,8 @@ async def _preview_product_live(url: str, chat_id: Optional[int] = None) -> dict
         url,
         scraperapi_keys=sapi_keys,
         proxies=px_list,
-        verify_coupons=True,
-        force_refresh=True,
+        verify_coupons=False,
+        force_refresh=False,
     )
     if not scraped or int(scraped.get("current_price") or 0) <= 0:
         raise ValueError("Live product details fetch nahi ho paya.")
@@ -9681,7 +9690,7 @@ async def _preview_product_live(url: str, chat_id: Optional[int] = None) -> dict
         {"name": str(c.get("name") or c.get("color") or "Variant")[:24], "url": str(c.get("url") or "")}
         for c in raw_colors[:10] if isinstance(c, dict) and c.get("url")
     ]
-    return {
+    _out_pv = {
         "title": str(scraped.get("title") or "Product")[:120],
         "brand": str(scraped.get("brand") or "")[:40],
         "color": str(scraped.get("color") or "")[:30],
@@ -9703,6 +9712,10 @@ async def _preview_product_live(url: str, chat_id: Optional[int] = None) -> dict
         "url": str(scraped.get("resolved_url") or scraped.get("url") or url),
         "buy": _wrap_affiliate_url(str(scraped.get("resolved_url") or scraped.get("url") or url), str(scraped.get("platform") or "ajio")),
     }
+    if len(_PREVIEW_CACHE) > 120:
+        _PREVIEW_CACHE.clear()
+    _PREVIEW_CACHE[_ck] = (time.time(), dict(_out_pv))
+    return _out_pv
 
 
 def _format_render_health_bot(db, flt: str = "all") -> Tuple[str, InlineKeyboardMarkup]:

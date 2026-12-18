@@ -738,10 +738,14 @@ def _run_coro(coro, timeout: int = 90):
         return fut.result(timeout=timeout)
     except ApiError:
         raise
+    except TimeoutError:
+        fut.cancel()
+        raise ApiError("Server slow response de raha hai — 2 sec baad retry karo.", 504)
     except Exception as exc:
         fut.cancel()
         logger.warning("Mini App async call failed: %s", exc)
-        raise ApiError(f"Action fail ho gaya: {str(exc)[:90]}", 502)
+        err_msg = str(exc).strip() or type(exc).__name__
+        raise ApiError(f"Action fail ho gaya: {err_msg[:90]}", 502)
 
 
 def _run_bg_scrape(chat_id: int, url: str, hint: str = "", trigger: str = "TRACK", product_id=None) -> dict:
@@ -1237,6 +1241,10 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 db.close()
 
                 t0_s = time.monotonic()
+                _sc_key = (q_str.lower(), min_p, max_p, sort_by, start_page)
+                _sc_cache = globals().setdefault("_AJIO_SEARCH_CACHE", {})
+                _sc_hit = _sc_cache.get(_sc_key)
+                _sc_cached_res = dict(_sc_hit[1]) if (_sc_hit and (time.time() - _sc_hit[0]) < 15) else None
                 sig_params = inspect.signature(s_fn).parameters
                 call_kwargs = {
                     k: v for k, v in dict(
@@ -1251,7 +1259,15 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                         max_pages=3 if start_page == 0 else 2,
                     ).items() if k in sig_params
                 }
-                res = _run_coro(s_fn(**call_kwargs), timeout=65) or {}
+                if _sc_cached_res is not None:
+                    res = _sc_cached_res
+                    res["credits_used"] = 0
+                else:
+                    res = _run_coro(s_fn(**call_kwargs), timeout=45) or {}
+                    if res.get("items") is not None:
+                        if len(_sc_cache) > 40:
+                            _sc_cache.clear()
+                        _sc_cache[_sc_key] = (time.time(), dict(res))
                 elapsed_s = round(time.monotonic() - t0_s, 1)
                 raw_items = list(res.get("items") or [])
 
@@ -1349,7 +1365,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 if not u_str.startswith(("http://", "https://")):
                     raise ApiError("Valid product URL nahi mila.")
                 db.close()
-                res = _run_coro(p_fn(u_str, chat_id), timeout=75) or {}
+                res = _run_coro(p_fn(u_str, chat_id), timeout=28) or {}
                 res["coupons"] = _format_coupons_with_savings(res.pop("coupons_raw", []), int(res.get("price") or 0))
                 return 200, res
             if name == "admin/render/health":
@@ -1788,6 +1804,7 @@ function openModal(title, html) {
   document.getElementById('modalBack').classList.remove('hide');
 }
 function closeModal() {
+  S.pvReqId = (S.pvReqId || 0) + 1;
   document.getElementById('modalBack').classList.add('hide');
 }
 
@@ -1901,12 +1918,18 @@ function viewDeals() {
 
 /* ==================== PRODUCT DETAIL SHEET (INLINE SCRUBBABLE CHART + ALL WORKING BUTTONS) ==================== */
 async function openDeal(pid, scrollToAnalytics = false) {
+  S.pvReqId = (S.pvReqId || 0) + 1;
   S.detailPid = pid;
-  S.detailHist = null;
   S.detailHistRange = 'All';
-  S.detailAn = null;
-  S.detailHistLoading = true;
-  S.detailAnLoading = true;
+  S.histCache = S.histCache || {};
+  S.anCache = S.anCache || {};
+  const nowMs = Date.now();
+  const hc = S.histCache[pid];
+  const ac = S.anCache[pid + ':' + S.detailAnScope];
+  S.detailHist = (hc && (nowMs - hc.t) < 60000) ? hc.d : null;
+  S.detailAn = (ac && (nowMs - ac.t) < 60000) ? ac.d : null;
+  S.detailHistLoading = !S.detailHist;
+  S.detailAnLoading = !S.detailAn;
   const sh = document.getElementById('detailSheet');
   sh.classList.remove('hide');
   sh.scrollTop = 0;
@@ -1914,20 +1937,32 @@ async function openDeal(pid, scrollToAnalytics = false) {
 
   const al = (S.data.alerts || []).find(a => a.pid === pid);
   const aid = al ? al.id : 0;
-  Promise.allSettled([
-    api('POST', 'product/history', { pid }).then(r => { S.detailHist = r; }),
-    api('POST', 'product/analytics', { pid, aid, scope: S.detailAnScope }).then(r => { S.detailAn = r; })
-  ]).finally(() => {
-    S.detailHistLoading = false;
-    S.detailAnLoading = false;
-    if (S.detailPid === pid) {
-      renderDetailSheet();
-      if (scrollToAnalytics) {
-        const el = document.getElementById('anSection');
-        if (el) el.scrollIntoView({ behavior: 'smooth' });
+
+  if (S.detailHistLoading) {
+    api('POST', 'product/history', { pid }).then(r => {
+      S.histCache[pid] = { t: Date.now(), d: r };
+      if (S.detailPid === pid) S.detailHist = r;
+    }).catch(() => {}).finally(() => {
+      if (S.detailPid === pid) { S.detailHistLoading = false; renderDetailSheet(false); }
+    });
+  }
+  if (S.detailAnLoading) {
+    api('POST', 'product/analytics', { pid, aid, scope: S.detailAnScope }).then(r => {
+      S.anCache[pid + ':' + S.detailAnScope] = { t: Date.now(), d: r };
+      if (S.detailPid === pid) S.detailAn = r;
+    }).catch(() => {}).finally(() => {
+      if (S.detailPid === pid) {
+        S.detailAnLoading = false;
+        renderDetailSheet(false);
+        if (scrollToAnalytics) {
+          const el = document.getElementById('anSection');
+          if (el) el.scrollIntoView({ behavior: 'smooth' });
+        }
       }
-    }
-  });
+    });
+  } else if (scrollToAnalytics) {
+    setTimeout(() => { const el = document.getElementById('anSection'); if (el) el.scrollIntoView({ behavior: 'smooth' }); }, 60);
+  }
 }
 
 function closeDeal() {
@@ -2901,8 +2936,10 @@ document.addEventListener('click', async (e) => {
           </div>
         </div>
       `);
+      const _myPvId = (S.pvReqId = (S.pvReqId || 0) + 1);
       try {
         const pv = await api('POST', 'search/preview', { url: it.url });
+        if (S.pvReqId !== _myPvId) return;
         const cList = pv.coupons || [];
         S.pvCoupons = cList;
         S.pvImages = (pv.images && pv.images.length) ? pv.images : (pv.img ? [pv.img] : []);
@@ -2947,6 +2984,7 @@ document.addEventListener('click', async (e) => {
           </div>
         `);
       } catch (err) {
+        if (S.pvReqId !== _myPvId) return;
         openModal(mTitle, `
           <div class="empty" style="padding:14px">${esc(err.message || 'Live preview fetch fail ho gaya.')}</div>
           <div class="brow c2">
