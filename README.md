@@ -1,4 +1,4 @@
-### Latest Release — `v60 · 18 Dec 2026 · 09:20 PM IST`
+### Latest Release — `v61 · 18 Dec 2026 · 09:45 PM IST`
 - **Ajio 200 OK Empty-Search Credit-Burn Fix (`scraper.py`)**:
   - Fixed `search_ajio_products` rejecting valid Ajio `200 OK` 0-result JSON responses (e.g. 12-digit ART `443127732015` when Ajio expects `base9` `443127732`), which previously burned 8 ScraperAPI calls (~88 credits) and crashed with `Ajio search failed (direct: HTTP 403)` before `base9` fallback could run. Now accepts valid JSON on the 1st call (1 cr, ~3s) so `base9` fallback runs immediately.
 - **BuyHatke `len:43k pd:1 pts=0` & 302 Canonical URL Fix (`webapp_views.py`)**:
@@ -100,3 +100,12 @@ After Render redeploys, Telegram automatically updates the `/` command menu on s
 - **`v47`:** Digits-only tag scan display & search (removed extra ART/size/color/MRP labels).
 - **`v45`:** Filtered `/diag` DB errors to current deploy boot time (`_BOT_BOOT_UTC`).
 - **`v44`:** Added image-document routing to tag scanner and `%` progress bar.
+
+### v61 (18 Dec 2026 · 09:45 PM IST)
+- **Fixed `📊 Analyse` Button Crash**: Escaped raw `<1%` → `&lt;1%` in `bot.py` (`logs:analyse:*`) so Telegram HTML parser no longer throws `unsupported start tag "1%"`.
+- **Redesigned `/web` Command**: Sleek dark dashboard card with clean **`🖥 WEB`** and **`🏠 Home`** buttons.
+- **Redesigned `🧪 DMRX HEALTH & QA REPORT` (`/diag` & `cfg:run_qa`)**: Human-readable status badge (`🟢`/`🟡`/`🔴`), clean Core Systems & WebView/API sections, plain-English event notes, and `🔄 Re-Run QA` button. Live-scrape routes (`add`, `admin/ajio_search`, `product/refresh`, `product/history`, etc.) now use a realistic `15s` slow threshold instead of `3s`.
+- **Critical Security Fix (`_scrub_render_secrets`)**: Now scrubs URL-encoded `%3A` / `%3a` Telegram Bot Tokens in `/file/bot...` photo download URLs plus OCR `apikey=` parameters so tokens never leak in Render logs.
+- **Privacy Fix (Activity Logs & `.txt` Export)**: Removed `· Key ...` masked suffixes from future Activity Log writes and stripped legacy `· Key ...` strings from `.txt` / Copy exports.
+- **Full Button Audit**: Verified 70/70 WebView `data-act` buttons and 43/43 Telegram Bot `callback_data` handlers.
+

@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v60 · 18 Dec 2026 · 09:20 PM IST
+# DMRX ALERT | bot.py | v61 · 18 Dec 2026 · 09:45 PM IST
 import asyncio
 import time
 import csv
@@ -1386,7 +1386,7 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
     key_m = scraped.get("api_key_masked") or ""
     rem_txt = f" · Left: {cr_rem:,}/{cr_lim:,}" if (cr_rem is not None and cr_lim) else ""
     _cnote = str(scraped.get("credit_note") or "").strip()
-    key_txt = f" · {_cnote}" if _cnote else (f" · Key {key_m}{rem_txt}" if key_m else "")
+    key_txt = f" · {_cnote}" if _cnote else (rem_txt if rem_txt else "")
     if is_oos:
         det = f"⛔ Sold Out (0 sizes) · ({dur}s){key_txt}"
     else:
@@ -3296,7 +3296,7 @@ def _format_box_log_entry(r, u_map: Optional[Dict[int, str]] = None, show_user: 
     """Formats a single ActivityLog entry as a crisp bold Unicode box card."""
     et = (r.event_type or "").upper()
     st = (r.status or "INFO").upper()
-    det = (r.details or "").strip()
+    det = re.sub(r"\s*·\s*Key\s+[^\s|·]+", "", (r.details or "").strip(), flags=re.I)
     det_lo = det.lower()
     cr_n = int(r.credits_used or 0)
     ts_s = _fmt_ist_short_hm(r.created_at)
@@ -3809,7 +3809,7 @@ def _render_logs_analytics_bundle(db, range_key: str = "all") -> Tuple[str, str,
         for pk, (pc, pcr, perr) in sorted(plat_stats.items(), key=lambda kv: (kv[1][1], kv[1][0]), reverse=True)[:4]:
             raw_sh = (pcr * 100.0 / total_plat_cr) if total_cr > 0 else (pc * 100.0 / total_plat_ev)
             if raw_sh > 0 and raw_sh < 1.0:
-                sh_str = "<1%"
+                sh_str = "&lt;1%"
             elif active_store_cnt > 1 and raw_sh >= 99.5:
                 sh_str = "99.9%"
             else:
@@ -3824,7 +3824,7 @@ def _render_logs_analytics_bundle(db, range_key: str = "all") -> Tuple[str, str,
         top_p = sorted(prod_spend.values(), key=lambda v: (v[2], v[1]), reverse=True)[:5]
         for idx_p, (disp_lbl, pc, pcr) in enumerate(top_p, 1):
             raw_ps = (pcr * 100.0 / total_cr) if total_cr > 0 else 0.0
-            ps_str = "<1%" if (0 < raw_ps < 1.0) else f"{int(round(raw_ps))}%"
+            ps_str = "&lt;1%" if (0 < raw_ps < 1.0) else f"{int(round(raw_ps))}%"
             c_top.append(f"{idx_p}. {html.escape(disp_lbl)} ▸ {pcr:,} cr ({ps_str})")
     else:
         c_top.append("0 credits spent in this period")
@@ -6603,7 +6603,7 @@ async def _send_logs_txt_export(
             ev = (r.event_type or "INFO").upper()
             st = (r.status or "OK").upper()
             pt = (r.product_title or "").strip()
-            det = (r.details or "").strip()
+            det = re.sub(r"\s*·\s*Key\s+[^\s|·]+", "", (r.details or "").strip(), flags=re.I)
             url_s = (r.site_url or "").strip()
             out_lines.append(f"[{idx:04d}] [{ts_s}] [{ev}] [{st}] [{cr_s}]")
             if pt:
@@ -9562,7 +9562,10 @@ def _scrub_render_secrets(text: str) -> str:
     s = str(text or "")
     if TELEGRAM_BOT_TOKEN:
         s = s.replace(TELEGRAM_BOT_TOKEN, "[BOT_TOKEN]")
-    s = re.sub(r"(api_key=)[^&\s]+", r"\1[REDACTED]", s, flags=re.I)
+        s = s.replace(TELEGRAM_BOT_TOKEN.replace(":", "%3A"), "[BOT_TOKEN]")
+        s = s.replace(TELEGRAM_BOT_TOKEN.replace(":", "%3a"), "[BOT_TOKEN]")
+    s = re.sub(r"(/file/bot|/bot)\d+(?::|%3[aA])[A-Za-z0-9_%-]+", r"\1[BOT_TOKEN]", s)
+    s = re.sub(r"(api_?key=)[^&\s]+", r"\1[REDACTED]", s, flags=re.I)
     s = re.sub(r"(postgres(?:ql)?://)[^\s]+", r"\1[DB_URL_REDACTED]", s, flags=re.I)
     return s
 
@@ -9818,13 +9821,23 @@ async def cmd_web(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     app_u = _build_app_url()
     if not app_u:
-        await msg.reply_text("⚠️ WebView URL abhi configure nahi hai (HTTPS WEBAPP_BASE_URL chahiye).")
+        await msg.reply_text("<b>⚠️ WebView URL configure nahi hai</b>\n<i>HTTPS WEBAPP_BASE_URL set karo.</i>", parse_mode=ParseMode.HTML)
         return
+    card_txt = (
+        "<b>🖥 DMRX ALERT · WEB DASHBOARD</b>\n"
+        "<blockquote>"
+        "<b>⚡ Live Watchlist · Price Charts · Coupons</b>\n"
+        "<b>🔎 Ajio ART Search · Alerts · Activity Logs</b>"
+        "</blockquote>\n"
+        "<i>Niche <b>🖥 WEB</b> par tap karke dashboard kholo.</i>"
+    )
     kb = InlineKeyboardMarkup([
-        [styled_btn("🚀 Open DMRX ALERT WebView", web_app_url=app_u, style="success")],
-        [styled_btn("🏠 Home Menu", callback_data="menu:home")],
+        [
+            styled_btn("🖥 WEB", web_app_url=app_u, style="success"),
+            styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
+        ],
     ])
-    await msg.reply_text("👇 Niche tap karke seedha WebView kholo:", reply_markup=kb)
+    await msg.reply_text(card_txt, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 async def post_init(app: Application) -> None:
     """Registers clean slash commands in Telegram's / menu button and sends new-deploy alert."""
@@ -10360,23 +10373,78 @@ async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "recent_db_errors": recent_db_errs[:10],
     }
 
+    _db_ok = checks.get("db_status") == "OK"
+    _aj_ok = checks.get("ajio_search_status") == "OK"
+    _keys_n = int(checks.get("scraperapi_keys_count") or 0)
+    _aj_sec = round((checks.get("ajio_search_ms") or 0) / 1000.0, 1)
+
+    if (not _db_ok) or (not _aj_ok) or _keys_n == 0 or len(js_errs) > 0:
+        _overall = "🔴 NEEDS ATTENTION"
+    elif len(api_errs) > 0 or len(slow_apis) > 0:
+        _overall = "🟡 HEALTHY · MINOR ALERTS"
+    else:
+        _overall = "🟢 ALL SYSTEMS HEALTHY"
+
+    _db_line = f"🟢 OK · {checks.get('db_ping_ms', 0)}ms" if _db_ok else f"🔴 {html.escape(str(checks.get('db_status')))}"
+    _aj_line = f"🟢 OK · {_aj_sec}s ({checks.get('ajio_search_items', 0)} items)" if _aj_ok else f"🔴 {html.escape(str(checks.get('ajio_search_status')))} ({_aj_sec}s)"
+    _key_line = f"🟢 {_keys_n} Active" if _keys_n > 0 else "🔴 0 Active (Add key!)"
+
     scorecard = (
-        f"<b>🧪 DMRX AUTO-QA REPORT</b>\n"
-        f"<blockquote><b>"
-        f"DB Ping: {checks.get('db_status')} ({checks.get('db_ping_ms', 0)}ms)\n"
-        f"Ajio Search: {checks.get('ajio_search_status')} ({checks.get('ajio_search_ms', 0)}ms · {checks.get('ajio_search_items', 0)} items)\n"
-        f"Keys Active: {checks.get('scraperapi_keys_count', 0)}\n"
-        f"JS/Button Errors: {len(js_errs)} · API Errors: {len(api_errs)} · Slow APIs (≥3s): {len(slow_apis)}"
-        f"</b></blockquote>"
+        f"<b>🧪 DMRX HEALTH &amp; QA REPORT</b>\n"
+        f"<b>Status: {_overall}</b>\n\n"
+        f"<b>⚙️ Core Systems</b>\n"
+        f"<blockquote>"
+        f"<b>🗄 Database:</b> {_db_line}\n"
+        f"<b>🛍 Ajio Search:</b> {_aj_line}\n"
+        f"<b>🔑 ScraperAPI Pool:</b> {_key_line}"
+        f"</blockquote>\n"
+        f"<b>📱 WebView &amp; API Monitor</b>\n"
+        f"<blockquote>"
+        f"<b>🔘 Button / JS Errors:</b> {len(js_errs)}\n"
+        f"<b>⚠️ API Errors:</b> {len(api_errs)}\n"
+        f"<b>🐢 Slow Responses:</b> {len(slow_apis)}"
+        f"</blockquote>"
     )
 
+    _route_labels = {
+        "logs/query": "Logs Fetch",
+        "admin/ajio_search": "Ajio Search",
+        "add": "Track Product",
+        "data": "Dashboard Load",
+        "product/history": "Price History",
+        "product/refresh": "Live Refresh",
+        "product/color": "Color Switch",
+        "alert": "Alert Update",
+    }
     details_lines = []
     for e in (js_errs[-3:] + api_errs[-3:] + slow_apis[-3:]):
-        details_lines.append(f"• [{e.get('ts')}] {e.get('kind')} {e.get('name')} ({e.get('ms')}ms): {e.get('detail')}")
-    extra = ("\n" + html.escape("\n".join(details_lines))) if details_lines else "\n• Zero captured frontend/API bugs so far!"
-    out = scorecard + f"\n<b>📋 Recent Events</b><blockquote>{extra}</blockquote>"
+        _k = str(e.get("kind") or "")
+        _nm = _route_labels.get(str(e.get("name") or ""), str(e.get("name") or "API"))
+        _ts_short = str(e.get("ts") or "")
+        _ms_v = int(e.get("ms") or 0)
+        _sec_s = f"{round(_ms_v / 1000.0, 1)}s" if _ms_v >= 1000 else f"{_ms_v}ms"
+        _det = str(e.get("detail") or "")
+        if _k == "API_ERR":
+            _hint = "Session expired (reload WebView)" if "401" in _det else _det
+            details_lines.append(f"• ⚠️ {_nm} — {_hint} ({_ts_short})")
+        elif _k == "SLOW_API":
+            details_lines.append(f"• 🐢 {_nm} took {_sec_s} ({_ts_short})")
+        else:
+            details_lines.append(f"• 🔴 Button/JS error in {_nm}: {_det[:80]} ({_ts_short})")
 
-    await st_msg.edit_text(out[:3900], parse_mode=ParseMode.HTML)
+    if details_lines:
+        extra = "\n".join(html.escape(x) for x in details_lines)
+        out = scorecard + f"\n<b>📋 Recent Notes</b>\n<blockquote>{extra}</blockquote>"
+    else:
+        out = scorecard + "\n<b>📋 Recent Notes</b>\n<blockquote>✅ Zero bugs or slowdowns detected!</blockquote>"
+
+    _qa_kb = InlineKeyboardMarkup([
+        [
+            styled_btn("🔄 Re-Run QA", callback_data="cfg:run_qa", style="success"),
+            styled_btn("🏠 Home", callback_data="menu:home", style="primary"),
+        ]
+    ])
+    await st_msg.edit_text(out[:3900], parse_mode=ParseMode.HTML, reply_markup=_qa_kb)
 
 
 def main():

@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v60 · 18 Dec 2026 · 09:20 PM IST
+# DMRX ALERT | webapp_app.py | v61 · 18 Dec 2026 · 09:45 PM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -1654,10 +1654,15 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
         if name != "logs" or _ms_api >= 250:
             logger.info("[PERF] API %s status=%d ms=%d uid=%s", name, _api_st, _ms_api, _api_uid)
         if name != "client_diag":
+            _live_scrape_routes = {
+                "add", "admin/ajio_search", "product/refresh", "product/color",
+                "product/history", "admin/keys/check", "admin/keys/prune_expired",
+            }
+            _slow_thresh = 15000 if name in _live_scrape_routes else 3000
             if _api_st >= 400:
                 record_diag_event("API_ERR", name, _ms_api, _api_st, f"HTTP {_api_st}")
-            elif _ms_api >= 3000:
-                record_diag_event("SLOW_API", name, _ms_api, _api_st, f"{_ms_api}ms")
+            elif _ms_api >= _slow_thresh:
+                record_diag_event("SLOW_API", name, _ms_api, _api_st, f"{round(_ms_api / 1000.0, 1)}s")
 
 
 # ---------- FULL-FEATURE TELEGRAM MINI-APP UI ----------
