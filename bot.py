@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v51 · 18 Dec 2026 · 08:00 PM IST
+# DMRX ALERT | bot.py | v53 · 18 Dec 2026 · 08:12 PM IST
 import asyncio
 import time
 import csv
@@ -6771,6 +6771,33 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
             await _handle_ai_chat_query(update, context, text)
             return
 
+        if mode == "ocr_key":
+            if not _is_admin(chat_id):
+                return
+            ok_key = text.strip()
+            if ok_key.lower() in ("clear", "remove", "delete", "off"):
+                _odb = SessionLocal()
+                try:
+                    set_setting(_odb, "ocrspace_api_key", "")
+                finally:
+                    _odb.close()
+                await update.message.reply_text("<b>🗑️ OCR.Space key cleared.</b>", parse_mode=ParseMode.HTML)
+                return
+            if len(ok_key) < 6:
+                await update.message.reply_text("<b>❌ Invalid OCR key. Dobara <code>/ocrkey</code> try karo.</b>", parse_mode=ParseMode.HTML)
+                return
+            _odb = SessionLocal()
+            try:
+                set_setting(_odb, "ocrspace_api_key", ok_key)
+            finally:
+                _odb.close()
+            try:
+                await update.message.delete()
+            except Exception:
+                pass
+            await update.message.reply_text("<b>✅ OCR.Space Key Saved!</b> Ab tag photo bhejo.", parse_mode=ParseMode.HTML)
+            return
+
         if mode == "gemini_key":
             if not _is_admin(chat_id):
                 return
@@ -9761,6 +9788,7 @@ async def post_init(app: Application) -> None:
             BotCommand("web", "Open DMRX ALERT WebView Directly"),
             BotCommand("ai", "Chat with AI Copilot & Control Bot"),
             BotCommand("diag", "Run Full Auto-QA & AI Diagnostics"),
+            BotCommand("ocrkey", "Set Free OCR.Space Key (Tag Scan)"),
             BotCommand("geminikey", "Set / Manage Gemini AI Key"),
             BotCommand("list", "My Tracked Watchlist"),
             BotCommand("alerts", "Manage Alerts (Price, Size, Time)"),
@@ -10038,6 +10066,52 @@ def _get_gemini_api_key(db=None) -> str:
     return val or str(os.getenv("GEMINI_API_KEY", "") or "").strip()
 
 
+async def cmd_ocrkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    msg = update.effective_message
+    if not msg or not _is_admin(chat_id):
+        if msg:
+            await msg.reply_text("<b>🔒 Admin only command.</b>", parse_mode=ParseMode.HTML)
+        return
+    args = list(getattr(context, "args", None) or [])
+    if args:
+        ok_key = args[0].strip()
+        if ok_key.lower() in ("clear", "remove", "delete", "off"):
+            _odb = SessionLocal()
+            try:
+                set_setting(_odb, "ocrspace_api_key", "")
+            finally:
+                _odb.close()
+            await msg.reply_text("<b>🗑️ OCR.Space key cleared (default free demo key active).</b>", parse_mode=ParseMode.HTML)
+            return
+        if len(ok_key) < 6:
+            await msg.reply_text("<b>❌ Invalid key.</b> Usage: <code>/ocrkey YOUR_KEY</code>", parse_mode=ParseMode.HTML)
+            return
+        _odb = SessionLocal()
+        try:
+            set_setting(_odb, "ocrspace_api_key", ok_key)
+        finally:
+            _odb.close()
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        await msg.reply_text("<b>✅ OCR.Space Key Saved!</b>\n<blockquote><b>Ab tag photo bhejo — 100% non-AI fast OCR se number scan hoga.</b></blockquote>", parse_mode=ParseMode.HTML)
+        return
+    PENDING_INPUT[chat_id] = {"mode": "ocr_key"}
+    _odb = SessionLocal()
+    try:
+        cur = str(get_setting_str(_odb, "ocrspace_api_key", "") or "").strip()
+    finally:
+        _odb.close()
+    st_t = "Custom Key Active ✅" if cur else "Using free demo key (helloworld)"
+    await msg.reply_text(
+        f"<b>📷 OCR.SPACE API KEY ({st_t})</b>\n"
+        "<blockquote><b>Next message me apni OCR.Space key paste kar do (auto-delete ho jayegi).\nRemove karne ke liye bhejo: <code>clear</code></b></blockquote>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
 async def cmd_geminikey(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     if not _is_admin(chat_id):
@@ -10238,6 +10312,52 @@ async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str, mime_ty
     return {"art_no": "", "error": last_err or "Timeout — dobara bhejo"}
 
 
+async def _extract_tag_art_with_ocrspace(image_bytes: bytes, api_key: str = "helloworld", mime_type: str = "image/jpeg") -> dict:
+    """100% AI-free fast tag scanner using OCR.Space Engine 2 + strict ART regex."""
+    opt_bytes, opt_mime = _prep_tag_image_fast(image_bytes, mime_type)
+    eff_key = (api_key or "").strip() or "helloworld"
+    t0 = time.monotonic()
+    last_err = ""
+    async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=6.0)) as cli:
+        for eng in ("2", "1"):
+            try:
+                files = {"file": ("tag.jpg", opt_bytes, opt_mime)}
+                data = {
+                    "apikey": eff_key,
+                    "language": "eng",
+                    "OCREngine": eng,
+                    "isOverlayRequired": "false",
+                    "detectOrientation": "true",
+                    "scale": "true",
+                }
+                r = await cli.post("https://api.ocr.space/parse/image", data=data, files=files)
+                if r.status_code != 200:
+                    last_err = f"OCR HTTP {r.status_code}"
+                    continue
+                j = r.json()
+                if j.get("IsErroredOnProcessing"):
+                    err_m = j.get("ErrorMessage") or ["OCR error"]
+                    last_err = str(err_m[0] if isinstance(err_m, list) else err_m)[:90]
+                    continue
+                parsed_res = j.get("ParsedResults") or []
+                full_txt = "\n".join(str(p.get("ParsedText") or "") for p in parsed_res).strip()
+                # Normalize common OCR typos next to ART (O->0, I/l->1)
+                m_art = re.search(r"\bART\s*[:#.;-]?\s*([4-7][\dOIl ]{8,14})", full_txt, flags=re.I)
+                if m_art:
+                    cand = m_art.group(1).upper().replace("O", "0").replace("I", "1").replace("L", "1")
+                    cand = re.sub(r"\D", "", cand)
+                    if re.match(r"^[4-7]\d{8,11}$", cand):
+                        return {"art_no": cand[:12], "ms": int((time.monotonic() - t0) * 1000)}
+                # Fallback: standalone 12-digit or 9-digit Ajio/Reliance code (4-7 prefix)
+                m_any = re.search(r"\b([4-7]\d{11}|[4-7]\d{8})\b", full_txt)
+                if m_any:
+                    return {"art_no": m_any.group(1), "ms": int((time.monotonic() - t0) * 1000)}
+                last_err = "Tag par number clear nahi dikha."
+            except Exception as exc:
+                last_err = (str(exc) or type(exc).__name__)[:80]
+    return {"art_no": "", "error": last_err or "OCR failed", "ms": int((time.monotonic() - t0) * 1000)}
+
+
 async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     msg = update.effective_message
@@ -10252,18 +10372,11 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     logger.info("[PHOTO] Received tag image from chat=%s (photo=%s, doc=%s)", chat_id, has_photo, has_doc_img)
-    _gdb = SessionLocal()
+    _odb = SessionLocal()
     try:
-        g_key = _get_gemini_api_key(_gdb)
+        ocr_key = str(get_setting_str(_odb, "ocrspace_api_key", "") or os.getenv("OCRSPACE_API_KEY", "") or "helloworld").strip()
     finally:
-        _gdb.close()
-    if not g_key:
-        await msg.reply_text(
-            "<b>📷 Tag Photo Scanner setup nahi hai.</b>\n"
-            "<blockquote><b>Admin command <code>/geminikey</code> chala kar apni free Google AI Studio key paste karein — phir photo bhejte hi ART number auto-track ho jayega.</b></blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
+        _odb.close()
 
     t_start = time.monotonic()
     st_msg = await msg.reply_text(
@@ -10288,20 +10401,20 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not mime_t.startswith("image/"):
                 mime_t = "image/jpeg"
         img_bytes = bytes(await tg_file.download_as_bytearray())
-        await _step(35, "🤖 Number scan ho raha hai…")
+        await _step(45, "⚡ Fast OCR se number scan ho raha hai…")
         async with _GEMINI_VISION_SEM:
-            res = await _extract_tag_art_with_gemini(img_bytes, g_key, mime_type=mime_t)
+            res = await _extract_tag_art_with_ocrspace(img_bytes, api_key=ocr_key, mime_type=mime_t)
     except Exception as exc:
-        logger.warning("Photo tag scan failed: %s", exc)
+        logger.warning("Photo OCR scan failed: %s", exc)
         await _step(100, "❌ Photo read failed — clear close-up photo bhejo.")
         return
 
     art_no = str(res.get("art_no") or "").strip()
     if not art_no:
-        err_note = html.escape(str(res.get("error") or "ART number nahi mila."))
+        err_note = html.escape(str(res.get("error") or "Number nahi mila."))
         try:
             await st_msg.edit_text(
-                f"{_fmt_pbar(100, '⚠️ ' + err_note)}\n<blockquote><b>Clear close-up photo bhejo ya direct 12-digit ART number type karo.</b></blockquote>",
+                f"{_fmt_pbar(100, '⚠️ ' + err_note)}\n<blockquote><b>Clear close-up photo bhejo ya direct number type karo.</b></blockquote>",
                 parse_mode=ParseMode.HTML,
             )
         except Exception:
@@ -10721,6 +10834,7 @@ def main():
     app.add_handler(CommandHandler("settings", cmd_settings, block=False))
     app.add_handler(CommandHandler("render", cmd_render, block=False))
     app.add_handler(CommandHandler("setkey", cmd_setkey, block=False))
+    app.add_handler(CommandHandler("ocrkey", cmd_ocrkey, block=False))
     app.add_handler(CommandHandler("geminikey", cmd_geminikey, block=False))
     app.add_handler(CommandHandler("credits", cmd_credits, block=False))
     app.add_handler(CommandHandler("proxies", cmd_proxies, block=False))
