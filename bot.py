@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v37 · 18 Dec 2026 · 05:54 PM IST
+# DMRX ALERT | bot.py | v38 · 18 Dec 2026 · 06:06 PM IST
 import asyncio
 import time
 import csv
@@ -7115,9 +7115,63 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if getattr(_ent, "url", None):
             _ent_urls.append(str(_ent.url))
     urls = extract_all_supported_urls(text + (" " + " ".join(_ent_urls) if _ent_urls else ""))
+    # Support Reliance / Ajio store-tag ART numbers (e.g. 443118128009, 443126332002, ART: 443118128009, 443118128_stone)
+    if not urls:
+        _art_raw = re.findall(r"(?:ART\s*[:#-]?\s*)?\b([4-7]\d{8}(?:\d{3})?(?:_[a-zA-Z0-9]+)?)\b", text or "", flags=re.I)
+        _art_codes = []
+        for _ac in _art_raw:
+            _ac_l = _ac.strip()
+            if _ac_l and _ac_l.lower() not in [x.lower() for x in _art_codes]:
+                _art_codes.append(_ac_l)
+        if _art_codes:
+            _art_codes = _art_codes[:25]
+            _art_msg = await update.message.reply_text(
+                f"<b>🔎 Looking up {len(_art_codes)} Ajio ART number(s)…</b>",
+                parse_mode=ParseMode.HTML,
+            )
+            _adb = SessionLocal()
+            try:
+                _art_keys = _get_scraperapi_keys(_adb)
+                _art_proxies = _get_proxies(_adb)
+            finally:
+                _adb.close()
+            _resolved_urls = []
+            for _code in _art_codes:
+                if "_" in _code:
+                    _resolved_urls.append(f"https://www.ajio.com/p/{_code.lower()}")
+                    continue
+                _base9 = _code[:9]
+                _found_u = ""
+                try:
+                    _sr = await asyncio.wait_for(
+                        search_ajio_products(
+                            query=_base9,
+                            page_size=15,
+                            scraperapi_keys=_art_keys,
+                            proxies=_art_proxies,
+                            max_pages=1,
+                        ),
+                        timeout=20.0,
+                    )
+                    _items = (_sr.get("items") or []) if isinstance(_sr, dict) else []
+                    for _it in _items:
+                        _iu = str(_it.get("url") or "")
+                        if _base9 in _iu and "/p/" in _iu:
+                            _found_u = _iu
+                            break
+                    if not _found_u and _items and str(_items[0].get("url") or "").startswith("http"):
+                        _found_u = str(_items[0]["url"])
+                except Exception as _ae:
+                    logger.info("ART search fallback for %s: %s", _code, _ae)
+                _resolved_urls.append(_found_u or f"https://www.ajio.com/p/{_base9}")
+            urls = _resolved_urls
+            try:
+                await _art_msg.delete()
+            except Exception:
+                pass
     if not urls:
         await update.message.reply_text(
-            "<b>Paste any Ajio, Amazon, Flipkart, or Myntra link to track (or /start).</b>",
+            "<b>Paste any Ajio, Amazon, Flipkart, or Myntra link — or an Ajio ART No. (e.g. <code>443118128009</code>) — to track (or /start).</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=main_menu_keyboard(chat_id),
         )
