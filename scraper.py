@@ -1,4 +1,4 @@
-# DMRX ALERT | scraper.py | v47 · 18 Dec 2026 · 07:29 PM IST
+# DMRX ALERT | scraper.py | v48 · 18 Dec 2026 · 07:38 PM IST
 import logging
 logger = logging.getLogger("scraper")
 import asyncio
@@ -1975,6 +1975,28 @@ def _matches_strict_query(query: str, brand: str, title: str, color: str, brick:
     return True
 
 
+def _extract_ajio_search_redirect(data: Any) -> str:
+    """Extracts direct Ajio PDP redirectUrl returned by /api/search for exact 12-digit ART/EAN queries."""
+    if not isinstance(data, dict):
+        return ""
+    for k in ("redirectUrl", "redirectURL", "redirect_url", "pdpUrl", "url"):
+        val = str(data.get(k) or "").strip()
+        if "/p/" in val:
+            if val.startswith("http"):
+                return val
+            return "https://www.ajio.com" + (val if val.startswith("/") else "/" + val)
+    # Fallback regex scan inside small JSON response if nested under another key
+    try:
+        raw_s = json.dumps(data, ensure_ascii=False)
+        m = re.search(r'"((?:https?://www\.ajio\.com)?/[^"\s]*?/p/\d+(?:_[a-zA-Z0-9]+)?)"', raw_s)
+        if m:
+            u = m.group(1)
+            return u if u.startswith("http") else ("https://www.ajio.com" + u)
+    except Exception:
+        pass
+    return ""
+
+
 def _parse_ajio_search_json(
     data: Dict[str, Any],
     min_price: int = 0,
@@ -1983,7 +2005,20 @@ def _parse_ajio_search_json(
 ) -> Dict[str, Any]:
     """Parses Ajio /api/search JSON response into clean normalized product items with strict price-range filtering."""
     raw_products = data.get("products") if isinstance(data, dict) else None
-    if not isinstance(raw_products, list):
+    if not isinstance(raw_products, list) or not raw_products:
+        _redir = _extract_ajio_search_redirect(data)
+        if _redir:
+            _m_sku = re.search(r"/p/([^/?#]+)", _redir)
+            _r_sku = _m_sku.group(1) if _m_sku else (query or "")
+            return {
+                "items": [{"sku": _r_sku, "url": _redir, "title": query or _r_sku, "brand": "Ajio", "price": 0, "mrp": 0, "discount_pct": 0, "image_url": ""}],
+                "redirect_url": _redir,
+                "brands": [],
+                "total_scanned": 1,
+                "total_on_ajio": 1,
+                "scanned_min_price": 0,
+                "scanned_max_price": 0,
+            }
         return {"items": [], "brands": [], "total_scanned": 0, "total_on_ajio": 0, "scanned_min_price": 0, "scanned_max_price": 0}
 
     pagination = data.get("pagination") if isinstance(data.get("pagination"), dict) else {}
@@ -2363,7 +2398,7 @@ async def search_ajio_products(
                 if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                     cr = _estimate_sapi_credits(params, r.headers)
                     js = r.json()
-                    if isinstance(js, dict) and isinstance(js.get("products"), list):
+                    if isinstance(js, dict) and (isinstance(js.get("products"), list) or bool(_extract_ajio_search_redirect(js))):
                         return _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean), cr
             except Exception:
                 pass
@@ -2393,7 +2428,7 @@ async def search_ajio_products(
                     errors.append(f"{label}: Akamai")
                     continue
                 js = r.json()
-                if isinstance(js, dict) and isinstance(js.get("products"), list):
+                if isinstance(js, dict) and (isinstance(js.get("products"), list) or bool(_extract_ajio_search_redirect(js))):
                     first_parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
                     win_backend = {"kind": "sapi", "label": label, "key": key, "extra": extra, "t_out": t_out}
                     globals()["_AJIO_SEARCH_FAST_TIER"] = (time.time(), label)
@@ -2409,7 +2444,7 @@ async def search_ajio_products(
             r = await client.get(first_url, headers=headers, timeout=6.0)
             if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                 js = r.json()
-                if isinstance(js, dict) and isinstance(js.get("products"), list):
+                if isinstance(js, dict) and (isinstance(js.get("products"), list) or bool(_extract_ajio_search_redirect(js))):
                     first_parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
                     win_backend = {"kind": "direct", "label": "ajio_direct_search"}
             else:
@@ -2425,7 +2460,7 @@ async def search_ajio_products(
                     r = await pclient.get(first_url, headers=headers)
                 if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                     js = r.json()
-                    if isinstance(js, dict) and isinstance(js.get("products"), list):
+                    if isinstance(js, dict) and (isinstance(js.get("products"), list) or bool(_extract_ajio_search_redirect(js))):
                         first_parsed = _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean)
                         win_backend = {"kind": "proxy", "label": "proxy_ajio_search", "proxy": px}
                         break
@@ -2460,20 +2495,20 @@ async def search_ajio_products(
                         if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                             cr = _estimate_sapi_credits(params, r.headers)
                             js = r.json()
-                            if isinstance(js, dict) and isinstance(js.get("products"), list):
+                            if isinstance(js, dict) and (isinstance(js.get("products"), list) or bool(_extract_ajio_search_redirect(js))):
                                 return _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean), cr
                     elif win_backend["kind"] == "direct":
                         r = await client.get(u, headers=headers, timeout=6.0)
                         if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                             js = r.json()
-                            if isinstance(js, dict) and isinstance(js.get("products"), list):
+                            if isinstance(js, dict) and (isinstance(js.get("products"), list) or bool(_extract_ajio_search_redirect(js))):
                                 return _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean), 0
                     elif win_backend["kind"] == "proxy":
                         async with httpx.AsyncClient(proxy=win_backend["proxy"], timeout=6.0, follow_redirects=True) as pclient:
                             r = await pclient.get(u, headers=headers)
                         if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                             js = r.json()
-                            if isinstance(js, dict) and isinstance(js.get("products"), list):
+                            if isinstance(js, dict) and (isinstance(js.get("products"), list) or bool(_extract_ajio_search_redirect(js))):
                                 return _parse_ajio_search_json(js, min_price=min_price, max_price=max_price, query=q_clean), 0
                 except Exception:
                     pass

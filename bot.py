@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v47 · 18 Dec 2026 · 07:29 PM IST
+# DMRX ALERT | bot.py | v48 · 18 Dec 2026 · 07:38 PM IST
 import asyncio
 import time
 import csv
@@ -10148,6 +10148,9 @@ def _fmt_pbar(pct: int, stage: str) -> str:
     return f"<code>[{bar}] {pct}%</code>\n<b>{stage}</b>"
 
 
+_GEMINI_VISION_SEM = asyncio.Semaphore(1)
+
+
 async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str, mime_type: str = "image/jpeg") -> dict:
     import base64
     b64 = base64.b64encode(image_bytes).decode("ascii")
@@ -10265,7 +10268,8 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 mime_t = "image/jpeg"
         img_bytes = bytes(await tg_file.download_as_bytearray())
         await _step(35, "🤖 Number scan ho raha hai…")
-        res = await _extract_tag_art_with_gemini(img_bytes, g_key, mime_type=mime_t)
+        async with _GEMINI_VISION_SEM:
+            res = await _extract_tag_art_with_gemini(img_bytes, g_key, mime_type=mime_t)
     except Exception as exc:
         logger.warning("Photo tag scan failed: %s", exc)
         await _step(100, "❌ Photo read failed — clear close-up photo bhejo.")
