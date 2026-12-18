@@ -491,6 +491,55 @@ def _extract_hd_image_url(data: Dict[str, Any]) -> str:
     return _upgrade_ajio_image_hd(best_url)
 
 
+def _extract_all_hd_images(data: Dict[str, Any]) -> List[str]:
+    """Extracts ALL distinct product angle photos in highest HD resolution from Ajio PDP JSON."""
+    images = data.get("images") or []
+    if not isinstance(images, list) or not images:
+        return []
+    format_priority = {
+        "superzoompdp": 1,
+        "zoom": 2,
+        "product": 3,
+        "large": 4,
+        "mobileproductlistingpage": 5,
+        "carticon": 8,
+        "thumbnail": 9,
+    }
+    by_angle: Dict[str, Tuple[Tuple[int, int, int], str]] = {}
+    for idx_i, img in enumerate(images):
+        if not isinstance(img, dict):
+            continue
+        raw_url = str(img.get("url") or "").strip()
+        if not raw_url:
+            continue
+        fmt = str(img.get("format") or "").strip().lower()
+        img_type = str(img.get("imageType") or "").strip().upper()
+        type_rank = 0 if img_type == "PRIMARY" else 1
+        fmt_rank = format_priority.get(fmt, 6)
+        dim_m = re.search(r"-(\d+)Wx(\d+)H-", raw_url, re.I)
+        width = int(dim_m.group(1)) if dim_m else 0
+        # Group by galleryIndex if present, else by filename angle suffix (e.g. MODEL, MODEL2, MODEL3)
+        g_idx = img.get("galleryIndex")
+        if g_idx is not None:
+            key = f"g_{g_idx}"
+        else:
+            ang_m = re.search(r"-(MODEL\d*|SWATCH\d*|PACK\d*|DETAIL\d*)\.", raw_url, re.I)
+            key = f"a_{ang_m.group(1).upper()}" if ang_m else f"u_{idx_i}"
+        rank = (type_rank, fmt_rank, -width)
+        if key not in by_angle or rank < by_angle[key][0]:
+            by_angle[key] = (rank, raw_url)
+
+    ordered = sorted(by_angle.values(), key=lambda x: x[0])
+    out: List[str] = []
+    seen = set()
+    for _, u in ordered:
+        hd = _upgrade_ajio_image_hd(u)
+        if hd and hd not in seen:
+            seen.add(hd)
+            out.append(hd)
+    return out[:12]
+
+
 def _is_free_delivery_coupon(code: str, desc: str) -> bool:
     c = (code or "").upper()
     d = (desc or "").lower()
@@ -525,7 +574,7 @@ def _extract_min_qty(code: str, desc: str) -> int:
 
 # Verified real Ajio Cart minimum-order & cap rules (guards against Ajio PDP omitting hidden cart thresholds)
 _KNOWN_AJIO_COUPON_RULES: Dict[str, Dict[str, int]] = {
-    "NEW30": {"min_purchase": 499, "pct": 30, "cap": 400},
+    "NEW30": {"min_purchase": 0, "pct": 30, "cap": 400},
     "20NEW": {"min_purchase": 0, "pct": 20, "cap": 300},
     "NEW20": {"min_purchase": 0, "pct": 20, "cap": 300},
     "FREEDEL": {"min_purchase": 499},
@@ -552,7 +601,7 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
 
     desc_min = _extract_min_purchase(desc)
     struct_min = _parse_int(coupon.get("min_purchase") or coupon.get("min_order_value"))
-    known_min = int(known.get("min_purchase") or 0)
+    known_min = int(known.get("min_purchase") or 0) if not desc else 0
     min_req = max(desc_min, struct_min, known_min)
 
     desc_qty = _extract_min_qty(code, desc)
@@ -1166,6 +1215,7 @@ def _parse_ajio_pdp_dict(data: Dict[str, Any], sku: str, source: str) -> Optiona
         "brand": str(brand),
         "title": str(data.get("name") or f"Ajio Product {sku}"),
         "image_url": img_url,
+        "images": _extract_all_hd_images(data) or ([img_url] if img_url else []),
         "color": curr_color,
         "colors": color_variants,
         "current_price": selling_price,
@@ -1975,18 +2025,33 @@ def _parse_ajio_search_json(
             or (off_obj.get("couponCode") if isinstance(off_obj, dict) else "")
             or ""
         ).strip()
+        if not coupon_code:
+            for promo_key in ("promotions", "potentialPromotions"):
+                plist = prod.get(promo_key)
+                if isinstance(plist, list):
+                    for pm in plist:
+                        if isinstance(pm, dict) and pm.get("code"):
+                            coupon_code = str(pm["code"]).strip()
+                            break
+                if coupon_code:
+                    break
         prod_sizes = []
+        oos_sizes = []
         for sz_key in ("sizes", "availableSizes", "variantOptions"):
             sv = prod.get(sz_key)
             if isinstance(sv, list):
                 for entry in sv:
                     if isinstance(entry, dict):
                         sn = str(entry.get("size") or entry.get("name") or entry.get("scDisplaySize") or "").strip()
-                        if sn and entry.get("stock", {}).get("stockLevelStatus", "inStock") != "outOfStock":
-                            prod_sizes.append(sn)
+                        if sn:
+                            st = str((entry.get("stock") or {}).get("stockLevelStatus") or "inStock").lower()
+                            if "out" in st:
+                                oos_sizes.append(sn)
+                            else:
+                                prod_sizes.append(sn)
                     elif isinstance(entry, str) and entry.strip():
                         prod_sizes.append(entry.strip())
-                if prod_sizes:
+                if prod_sizes or oos_sizes:
                     break
 
         img_url = ""
@@ -2038,6 +2103,7 @@ def _parse_ajio_search_json(
             "coupon_savings": coupon_savings,
             "coupon_status": coupon_status,
             "sizes": list(dict.fromkeys(prod_sizes))[:12],
+            "oos_sizes": list(dict.fromkeys(oos_sizes))[:12],
             "color": color,
             "image_url": img_url,
             "url": full_url,

@@ -1332,6 +1332,8 @@ async def upsert_and_scrape_product(db, url: str, chat_id: Optional[int] = None,
         prod.color = str(scraped["color"])[:120]
     if scraped.get("colors"):
         prod.colors_json = json.dumps(scraped["colors"])
+    if scraped.get("images"):
+        prod.images_json = json.dumps(list(scraped["images"])[:12])
     prod.delivery_fee = bill["delivery_fee"]
     prod.platform_fee = bill["platform_fee"]
     prod.final_payable = bill["final_payable"]
@@ -9697,6 +9699,7 @@ async def _preview_product_live(url: str, chat_id: Optional[int] = None) -> dict
         "coupons_raw": eval_cpns[:15],
         "colors": colors,
         "img": str(scraped.get("image_url") or ""),
+        "images": list(scraped.get("images") or ([scraped.get("image_url")] if scraped.get("image_url") else []))[:12],
         "url": str(scraped.get("resolved_url") or scraped.get("url") or url),
         "buy": _wrap_affiliate_url(str(scraped.get("resolved_url") or scraped.get("url") or url), str(scraped.get("platform") or "ajio")),
     }

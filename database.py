@@ -52,6 +52,7 @@ class Product(Base):
     brand = Column(String(200), default="Ajio")
     title = Column(String(500), nullable=False)
     image_url = Column(Text, default="")
+    images_json = Column(Text, default="[]")
     mrp = Column(Integer, default=0)
     current_price = Column(Integer, default=0)
     all_time_low = Column(Integer, default=0)
@@ -215,6 +216,7 @@ def _auto_migrate_columns():
             product_migrations = [
                 ("color", "VARCHAR(120) DEFAULT ''"),
                 ("colors_json", "TEXT DEFAULT '[]'"),
+                ("images_json", "TEXT DEFAULT '[]'"),
                 ("platform", "VARCHAR(32) DEFAULT 'ajio'"),
                 ("consecutive_errors", "INTEGER DEFAULT 0"),
                 ("last_error", "VARCHAR(240) DEFAULT ''"),

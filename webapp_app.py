@@ -328,6 +328,7 @@ def _product(p, db, hist_url, buy_url):
         "color": (p.color or "")[:32],
         "colors": colors,
         "img": p.image_url if (p.image_url or "").startswith("http") else "",
+        "images": (lambda raw_j, fb: [u for u in (json.loads(raw_j or "[]") if raw_j else []) if isinstance(u, str) and u.startswith("http")][:12] or ([fb] if (fb or "").startswith("http") else []))(getattr(p, "images_json", "[]"), p.image_url),
         "price": price,
         "mrp": mrp_i,
         "off": int(p.discount_pct or 0),
@@ -1232,6 +1233,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 cpn_only = bool(body.get("coupon_only", False))
                 keys_now = _CTX["get_keys"](db)
                 px_now = _CTX["get_proxies"](db)
+                d_cfg, free_min, p_cfg = _CTX["plat_fees"](db, "ajio", "") if "plat_fees" in _CTX else (0, 499, 23)
                 db.close()
 
                 t0_s = time.monotonic()
@@ -1284,7 +1286,14 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 for it in matched[:60]:
                     sz_list = [str(x).upper() for x in (it.get("sizes") or []) if str(x).strip()]
                     p_val = int(it.get("price") or 0)
-                    pay_val = int(it.get("offer_price") or it.get("final_payable") or p_val)
+                    sav_val = int(it.get("coupon_savings") or 0)
+                    if sav_val <= 0:
+                        _off_p = int(it.get("offer_price") or 0)
+                        if 0 < _off_p < p_val:
+                            sav_val = p_val - _off_p
+                    sub_val = max(0, p_val - sav_val)
+                    deliv_val = 0 if (sav_val > 0 or p_val >= free_min or d_cfg <= 0) else d_cfg
+                    pay_val = sub_val + deliv_val + max(0, int(p_cfg or 0))
                     out_items.append({
                         "sku": str(it.get("sku") or ""),
                         "brand": str(it.get("brand") or ""),
@@ -1295,10 +1304,11 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                         "pay": pay_val,
                         "coupon": (
                             str(it.get("coupon_code") or "").strip()
-                            or (f"Save ₹{int(it.get('coupon_savings') or max(0, p_val - pay_val)):,}" if int(it.get("coupon_savings") or max(0, p_val - pay_val)) > 0 else str(it.get("coupon_status") or "").strip())
+                            or (f"Coupon -₹{sav_val:,}" if sav_val > 0 else str(it.get("coupon_status") or "").strip())
                         ),
-                        "sav": int(it.get("coupon_savings") or max(0, p_val - pay_val)),
+                        "sav": sav_val,
                         "sizes": sz_list[:10],
+                        "oos_sizes": [str(x).upper() for x in (it.get("oos_sizes") or []) if str(x).strip()][:10],
                         "img": str(it.get("image_url") or it.get("img") or ""),
                         "url": (lambda u, sk: ("https://www.ajio.com" + u) if u.startswith("/") else (u if u.startswith("http") else (f"https://www.ajio.com/p/{sk}" if sk else "")))(str(it.get("url") or it.get("pdp_url") or "").strip(), str(it.get("sku") or "").strip()),
                     })
@@ -1544,6 +1554,18 @@ html,body{height:100%;background:var(--bg);color:var(--text);font-family:var(--f
 .hide{display:none!important}
 .lbl{font-size:10.5px;font-weight:800;color:var(--muted);text-transform:uppercase;margin-bottom:3px;display:block}
 .chkrow{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;background:var(--surface2);border:1px solid var(--border);border-radius:var(--rs);font-size:12px;font-weight:800}
+
+.gal-ov{position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.95);display:flex;flex-direction:column;justify-content:space-between;padding:14px 12px 18px;touch-action:pan-y}
+.gal-ov.hide{display:none}
+.gal-top{display:flex;justify-content:space-between;align-items:center;color:#fff;font-size:13px;font-weight:800}
+.gal-cls{background:rgba(255,255,255,.16);color:#fff;border:none;border-radius:999px;width:34px;height:34px;font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.gal-stage{position:relative;flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;margin:8px 0}
+.gal-stage img{max-width:100%;max-height:74vh;border-radius:10px;object-fit:contain;user-select:none;-webkit-user-drag:none}
+.gal-nav{position:absolute;top:50%;transform:translateY(-50%);background:rgba(0,0,0,.55);color:#fff;border:1px solid rgba(255,255,255,.22);border-radius:999px;width:36px;height:36px;font-size:20px;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.gal-nav.prev{left:6px}.gal-nav.next{right:6px}
+.gal-thumbs{display:flex;gap:6px;overflow-x:auto;justify-content:center;padding:4px 2px}
+.gal-thumbs img{width:46px;height:58px;object-fit:cover;border-radius:6px;opacity:.5;border:2px solid transparent;cursor:pointer;flex-shrink:0}
+.gal-thumbs img.on{opacity:1;border-color:var(--acc)}
 </style>
 </head>
 <body data-theme="quant">
@@ -1579,7 +1601,16 @@ html,body{height:100%;background:var(--bg);color:var(--text);font-family:var(--f
     </div>
   </div>
 
-  <div class="toast" id="toast"></div>
+  <div id="galOv" class="gal-ov hide">
+  <div class="gal-top"><span id="galCnt">1 / 1</span><button class="gal-cls" data-act="closeGallery">✕</button></div>
+  <div class="gal-stage" id="galStage">
+    <button class="gal-nav prev" id="galPrev" data-act="galPrev">‹</button>
+    <img id="galImg" src="" alt="">
+    <button class="gal-nav next" id="galNext" data-act="galNext">›</button>
+  </div>
+  <div class="gal-thumbs" id="galThumbs"></div>
+</div>
+<div class="toast" id="toast"></div>
 </div>
 
 <script>
@@ -1640,6 +1671,54 @@ const S = {
 };
 
 let _toastT = null;
+function openGallery(imgs, startIdx = 0) {
+  S.galImgs = (imgs || []).filter(Boolean);
+  if (!S.galImgs.length) return;
+  S.galIdx = Math.max(0, Math.min(startIdx, S.galImgs.length - 1));
+  document.getElementById('galOv').classList.remove('hide');
+  renderGallery();
+}
+function closeGallery() {
+  const ov = document.getElementById('galOv');
+  if (ov) ov.classList.add('hide');
+}
+function stepGallery(delta) {
+  const n = (S.galImgs || []).length;
+  if (n <= 1) return;
+  S.galIdx = (S.galIdx + delta + n) % n;
+  renderGallery();
+}
+function renderGallery() {
+  const imgs = S.galImgs || [];
+  if (!imgs.length) return;
+  const idx = S.galIdx || 0;
+  document.getElementById('galCnt').textContent = `${idx + 1} / ${imgs.length} · Swipe ↔`;
+  document.getElementById('galImg').src = imgs[idx];
+  document.getElementById('galPrev').style.display = imgs.length > 1 ? 'flex' : 'none';
+  document.getElementById('galNext').style.display = imgs.length > 1 ? 'flex' : 'none';
+  document.getElementById('galThumbs').innerHTML = imgs.length > 1
+    ? imgs.map((u, i) => `<img src="${esc(u)}" class="${i === idx ? 'on' : ''}" data-act="galPick" data-gidx="${i}" alt="">`).join('')
+    : '';
+}
+(function initGallerySwipe() {
+  let sx = 0, sy = 0;
+  document.addEventListener('touchstart', (e) => {
+    const ov = document.getElementById('galOv');
+    if (!ov || ov.classList.contains('hide') || !e.touches || !e.touches.length) return;
+    sx = e.touches[0].clientX;
+    sy = e.touches[0].clientY;
+  }, { passive: true });
+  document.addEventListener('touchend', (e) => {
+    const ov = document.getElementById('galOv');
+    if (!ov || ov.classList.contains('hide') || !e.changedTouches || !e.changedTouches.length) return;
+    const dx = e.changedTouches[0].clientX - sx;
+    const dy = e.changedTouches[0].clientY - sy;
+    if (Math.abs(dx) > 35 && Math.abs(dx) > Math.abs(dy)) {
+      stepGallery(dx < 0 ? 1 : -1);
+    }
+  }, { passive: true });
+})();
+
 function toast(msg) {
   const el = document.getElementById('toast');
   if (!el) return;
@@ -2064,8 +2143,9 @@ function renderDetailSheet(resetScroll = false) {
     <div class="sbody">
       <div class="card">
         <div style="display:flex;gap:10px;align-items:flex-start">
-          <div class="dthumb" style="width:70px;height:86px">
+          <div class="dthumb" style="width:70px;height:86px;cursor:pointer" data-act="openGallery" data-gsrc="detail">
             ${p.img ? `<img src="${esc(p.img)}" alt="">` : '<span style="font-size:24px">🛍️</span>'}
+            ${(p.images && p.images.length > 1) ? `<span style="position:absolute;top:3px;right:3px;background:rgba(0,0,0,.72);color:#fff;font-size:9px;font-weight:800;padding:1px 5px;border-radius:6px">🖼️ ${p.images.length}</span>` : ''}
             <span class="dplat">${esc(p.store)}</span>
           </div>
           <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px">
@@ -2181,8 +2261,7 @@ function getSmartSizes(q) {
 function renderSearchSizeChips(q) {
   const cfg = getSmartSizes(q);
   const cur = String(S.ssz || '').trim().toUpperCase();
-  return `<span class="chip" style="pointer-events:none;opacity:.75;border-style:dashed">${cfg.tag}</span>` +
-    cfg.list.map(([lbl, val]) => `<button class="chip ${cur === val.toUpperCase() ? 'on' : ''}" data-act="setSearchSize" data-szval="${esc(val)}">${esc(lbl)}</button>`).join('');
+  return cfg.list.map(([lbl, val]) => `<button class="chip ${cur === val.toUpperCase() ? 'on' : ''}" data-act="setSearchSize" data-szval="${esc(val)}">${esc(lbl)}</button>`).join('');
 }
 
 function viewSearch() {
@@ -2237,6 +2316,8 @@ function viewSearch() {
               ${it.coupon ? `<span class="fresh">🎟️ ${esc(it.coupon)}</span>` : ''}
             </div>
             <div class="dtitle" style="cursor:pointer" data-act="openSearchFull" data-sidx="${idx}">${esc(it.title)}</div>
+            ${(it.sizes || []).length ? `<div class="dsz" style="color:var(--ok)">🟢 In Stock: ${esc(it.sizes.slice(0, 8).join(', '))}</div>` : ''}
+            ${(it.oos_sizes || []).length ? `<div class="dsz" style="color:var(--err)">⛔ OOS: ${esc(it.oos_sizes.slice(0, 8).join(', '))}</div>` : ''}
             <div class="dprow">
               <div class="dprices">
                 <span class="pnow">${inr(it.price)}</span>
@@ -2245,7 +2326,6 @@ function viewSearch() {
               </div>
               <span class="netpill">Net ${inr(it.pay)}</span>
             </div>
-            ${(it.sizes || []).length ? `<div class="dsz" style="color:var(--ok)">Sizes: ${esc(it.sizes.slice(0, 7).join(', '))}${it.sizes.length > 7 ? ' +' + (it.sizes.length - 7) : ''}</div>` : ''}
             <div class="brow c2" style="margin-top:4px">
               <button class="btn sm pri" data-act="trackUrl" data-url="${esc(it.url)}">+ Track</button>
               <button class="btn sm" data-act="previewSearchItem" data-sidx="${idx}">👁️ Preview</button>
@@ -2744,6 +2824,21 @@ document.addEventListener('click', async (e) => {
 
   try {
     if (act === 'closeDeal') { closeDeal(); return; }
+    if (act === 'openGallery') {
+      const src = actEl.dataset.gsrc || 'detail';
+      let imgs = [];
+      if (src === 'preview') imgs = S.pvImages || [];
+      else {
+        const dp = (S.data && S.data.products || []).find(x => x.id === S.detailPid);
+        imgs = (dp && dp.images && dp.images.length) ? dp.images : (dp && dp.img ? [dp.img] : []);
+      }
+      if (imgs.length) openGallery(imgs, 0);
+      return;
+    }
+    if (act === 'closeGallery') { closeGallery(); return; }
+    if (act === 'galPrev') { stepGallery(-1); return; }
+    if (act === 'galNext') { stepGallery(1); return; }
+    if (act === 'galPick') { S.galIdx = Number(actEl.dataset.gidx || 0); renderGallery(); return; }
     if (act === 'buyProd') { if (actEl._holdCopied) { actEl._holdCopied = false; return; } openExt(actEl.dataset.url); return; }
 
     if (act === 'openPvCoupons') {
@@ -2810,10 +2905,12 @@ document.addEventListener('click', async (e) => {
         const pv = await api('POST', 'search/preview', { url: it.url });
         const cList = pv.coupons || [];
         S.pvCoupons = cList;
+        S.pvImages = (pv.images && pv.images.length) ? pv.images : (pv.img ? [pv.img] : []);
         openModal(pv.brand ? `${pv.brand} · ${pv.platform.toUpperCase()}` : mTitle, `
           <div style="display:flex;gap:12px;align-items:flex-start">
-            <div class="dthumb" style="width:88px;height:110px">
+            <div class="dthumb" style="width:88px;height:110px;cursor:pointer" data-act="openGallery" data-gsrc="preview">
               ${pv.img ? `<img src="${esc(pv.img)}" alt="">` : '<span style="font-size:28px">🛍️</span>'}
+              ${S.pvImages.length > 1 ? `<span style="position:absolute;top:3px;right:3px;background:rgba(0,0,0,.72);color:#fff;font-size:9px;font-weight:800;padding:1px 5px;border-radius:6px">🖼️ ${S.pvImages.length}</span>` : ''}
               <span class="dplat">${esc((pv.platform || 'ajio').toUpperCase())}</span>
             </div>
             <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px">
