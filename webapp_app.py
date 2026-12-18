@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v42 · 18 Dec 2026 · 06:34 PM IST
+# DMRX ALERT | webapp_app.py | v43 · 18 Dec 2026 · 06:38 PM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -954,7 +954,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 _day = datetime.now(IST).strftime("%Y-%m-%d")
                 _calls = get_setting_int(db, f"gemini_calls:{_day}", 0)
                 _toks = get_setting_int(db, f"gemini_tokens:{_day}", 0)
-                _lm = get_setting_str(db, "gemini_last_model", "") or "gemini-2.5-flash-lite"
+                _lm = get_setting_str(db, "gemini_last_model", "") or "gemini-3.5-flash-lite"
                 _le = get_setting_str(db, "gemini_last_err", "")
                 _evs = get_diag_snapshot(80)
                 return 200, {
@@ -1005,7 +1005,14 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                         "1. Health 2. Bugs/Button errors 3. Slow bottlenecks 4. Exact fixes.\n\n"
                         + json.dumps(_diag_obj, ensure_ascii=False)
                     )
-                    for _mdl in ("gemini-2.5-flash-lite", "gemini-2.5-flash"):
+                    _tried_m = set()
+                    _queue_m = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-4-hydrogen"]
+                    _disc_m = False
+                    while _queue_m:
+                        _mdl = _queue_m.pop(0)
+                        if _mdl in _tried_m:
+                            continue
+                        _tried_m.add(_mdl)
                         try:
                             _r = _hx.post(
                                 f"https://generativelanguage.googleapis.com/v1beta/models/{_mdl}:generateContent",
@@ -1026,6 +1033,28 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                                     break
                             else:
                                 set_setting(db, "gemini_last_err", f"HTTP {_r.status_code}")
+                                if _r.status_code == 404 and not _queue_m and not _disc_m:
+                                    _disc_m = True
+                                    try:
+                                        _mr = _hx.get("https://generativelanguage.googleapis.com/v1beta/models", headers={"x-goog-api-key": _gk}, timeout=10.0)
+                                        if _mr.status_code == 200:
+                                            _sk = ("embedding", "imagen", "veo", "tts", "aqa", "robotics", "gemma", "learnlm", "audio")
+                                            _cs = []
+                                            for _mm in ((_mr.json() or {}).get("models") or []):
+                                                if "generateContent" not in (_mm.get("supportedGenerationMethods") or []):
+                                                    continue
+                                                _mn = str(_mm.get("name") or "").replace("models/", "").strip()
+                                                _ml = _mn.lower()
+                                                if not _ml.startswith("gemini-") or any(k in _ml for k in _sk):
+                                                    continue
+                                                _pr = 0 if "flash-lite" in _ml else (1 if "flash" in _ml else (2 if "hydrogen" in _ml else 3))
+                                                _cs.append((_pr, _mn))
+                                            _cs.sort(key=lambda x: (x[0], x[1]))
+                                            for _, _mn in _cs[:3]:
+                                                if _mn not in _tried_m:
+                                                    _queue_m.append(_mn)
+                                    except Exception:
+                                        pass
                         except Exception as _ge:
                             set_setting(db, "gemini_last_err", str(_ge)[:100])
                 _raw_lines = [
@@ -3086,7 +3115,7 @@ function viewAdmin() {
           <div class="sbox"><div class="slbl">JS Bugs</div><div class="sval" style="color:${(ai.js_errors||0)?'var(--err)':'var(--ok)'}">${ai.js_errors || 0}</div></div>
           <div class="sbox"><div class="slbl">Slow ≥3s</div><div class="sval" style="color:${(ai.slow_apis||0)?'var(--warn)':'var(--ok)'}">${ai.slow_apis || 0}</div></div>
         </div>
-        <div style="font-size:11px;color:var(--muted)">Model: <b style="color:var(--text)">${esc(ai.last_model || 'gemini-2.5-flash-lite')}</b> · Last Error: <b style="color:${ai.last_err?'var(--err)':'var(--ok)'}">${esc(ai.last_err || 'None')}</b></div>
+        <div style="font-size:11px;color:var(--muted)">Model: <b style="color:var(--text)">${esc(ai.last_model || 'gemini-3.5-flash-lite')}</b> · Last Error: <b style="color:${ai.last_err?'var(--err)':'var(--ok)'}">${esc(ai.last_err || 'None')}</b></div>
         <div class="irow">
           <input class="inp" id="aiKeyInp" type="password" placeholder="Paste Gemini key (AQ.... or AIza...)">
           <button class="btn pri" style="width:72px;flex-shrink:0" data-act="saveAiKey">Save</button>

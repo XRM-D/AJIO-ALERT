@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v42 · 18 Dec 2026 · 06:34 PM IST
+# DMRX ALERT | bot.py | v43 · 18 Dec 2026 · 06:38 PM IST
 import asyncio
 import time
 import csv
@@ -9922,7 +9922,7 @@ def _get_gemini_stats(db) -> dict:
     day = _ist_today_str()
     calls = get_setting_int(db, f"gemini_calls:{day}", 0)
     tokens = get_setting_int(db, f"gemini_tokens:{day}", 0)
-    last_m = get_setting_str(db, "gemini_last_model", "") or "gemini-2.5-flash-lite"
+    last_m = get_setting_str(db, "gemini_last_model", "") or "gemini-3.5-flash-lite"
     last_e = get_setting_str(db, "gemini_last_err", "")
     masked = (key[:4] + "•••" + key[-4:]) if len(key) >= 10 else ("Set" if key else "Not set")
     return {
@@ -10037,6 +10037,42 @@ async def cmd_geminikey(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+_GEMINI_DEFAULT_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-4-hydrogen",
+)
+
+
+async def _discover_gemini_models_async(cli: httpx.AsyncClient, api_key: str) -> list:
+    try:
+        r = await cli.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={"x-goog-api-key": api_key},
+            timeout=10.0,
+        )
+        if r.status_code != 200:
+            return []
+        raw = (r.json() or {}).get("models") or []
+        cands = []
+        skip_kw = ("embedding", "imagen", "veo", "tts", "aqa", "robotics", "gemma", "learnlm", "audio")
+        for m in raw:
+            methods = m.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            name = str(m.get("name") or "").replace("models/", "").strip()
+            nl = name.lower()
+            if not nl.startswith("gemini-") or any(k in nl for k in skip_kw):
+                continue
+            prio = 0 if "flash-lite" in nl else (1 if "flash" in nl else (2 if "hydrogen" in nl else 3))
+            cands.append((prio, name))
+        cands.sort(key=lambda x: (x[0], x[1]))
+        return [n for _, n in cands[:3]]
+    except Exception:
+        return []
+
+
 async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str) -> dict:
     import base64
     b64 = base64.b64encode(image_bytes).decode("ascii")
@@ -10057,16 +10093,27 @@ async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str) -> dict
         }],
         "generationConfig": {"temperature": 0.0, "maxOutputTokens": 120},
     }
-    models = ("gemini-2.5-flash-lite", "gemini-2.5-flash")
+    tried = set()
+    queue = list(_GEMINI_DEFAULT_MODELS)
+    discovered = False
     last_err = ""
     async with httpx.AsyncClient(timeout=20.0) as cli:
-        for mdl in models:
+        while queue:
+            mdl = queue.pop(0)
+            if mdl in tried:
+                continue
+            tried.add(mdl)
             try:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
                 r = await cli.post(url, json=payload, headers={"x-goog-api-key": api_key})
                 if r.status_code != 200:
                     last_err = f"HTTP {r.status_code}: {r.text[:90]}"
                     _record_gemini_usage(0, mdl, last_err)
+                    if r.status_code == 404 and not queue and not discovered:
+                        discovered = True
+                        for dm in await _discover_gemini_models_async(cli, api_key):
+                            if dm not in tried:
+                                queue.append(dm)
                     continue
                 data = r.json()
                 _tok = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
@@ -10160,12 +10207,25 @@ async def _run_ai_diag_summary(report_json: str, api_key: str) -> str:
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.1, "maxOutputTokens": 380},
     }
+    tried = set()
+    queue = list(_GEMINI_DEFAULT_MODELS)
+    discovered = False
     async with httpx.AsyncClient(timeout=22.0) as cli:
-        for mdl in ("gemini-2.5-flash-lite", "gemini-2.5-flash"):
+        while queue:
+            mdl = queue.pop(0)
+            if mdl in tried:
+                continue
+            tried.add(mdl)
             try:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
                 r = await cli.post(url, json=payload, headers={"x-goog-api-key": api_key})
                 if r.status_code != 200:
+                    _record_gemini_usage(0, mdl, f"HTTP {r.status_code}")
+                    if r.status_code == 404 and not queue and not discovered:
+                        discovered = True
+                        for dm in await _discover_gemini_models_async(cli, api_key):
+                            if dm not in tried:
+                                queue.append(dm)
                     continue
                 data = r.json()
                 _tok = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
