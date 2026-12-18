@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v27 · 18 Dec 2026 · 01:33 PM IST
+# DMRX ALERT | bot.py | v36 · 18 Dec 2026 · 05:44 PM IST
 import asyncio
 import time
 import csv

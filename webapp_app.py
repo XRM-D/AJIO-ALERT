@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v27 · 18 Dec 2026 · 01:33 PM IST
+# DMRX ALERT | webapp_app.py | v36 · 18 Dec 2026 · 05:44 PM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -905,8 +905,12 @@ def _build_product_analytics_json(db, pid: int, alert_id: int = 0, scope: str = 
 
 def handle_api(method: str, name: str, body: dict, init_data: str):
     """Returns (status, dict)."""
+    _t_api = time.monotonic()
+    _api_uid = 0
+    _api_st = 200
     try:
         chat_id = verify_init_data(init_data)
+        _api_uid = chat_id
         db = SessionLocal()
         try:
             is_adm = _require_allowed(db, chat_id)
@@ -1256,7 +1260,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                             for _co in (json.loads(_cj or "[]") or []):
                                 if isinstance(_co, dict) and _co.get("code") and _co["code"].upper() not in _seen_c:
                                     _seen_c.add(_co["code"].upper())
-                                    _clean_co = {k: v for k, v in _co.items() if k not in ("savings", "estimated_savings", "final_price")}
+                                    _clean_co = {k: v for k, v in _co.items() if k not in ("savings", "estimated_savings", "final_price", "best_price", "cart_verified", "cart_savings", "cart_eligible", "cart_shortfall")}
                                     _db_ajio_cpns.append(_clean_co)
                         if _pu and _sj:
                             _m_sk = re.search(r"/p/([A-Za-z0-9_-]+)", str(_pu))
@@ -1450,10 +1454,16 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
             except Exception:
                 pass
     except ApiError as exc:
+        _api_st = exc.status
         return exc.status, {"error": str(exc)}
     except Exception:
+        _api_st = 500
         logger.exception("Mini App API error: %s", name)
         return 500, {"error": "Kuch gadbad ho gayi."}
+    finally:
+        _ms_api = int((time.monotonic() - _t_api) * 1000)
+        if name != "logs" or _ms_api >= 250:
+            logger.info("[PERF] API %s status=%d ms=%d uid=%s", name, _api_st, _ms_api, _api_uid)
 
 
 # ---------- FULL-FEATURE TELEGRAM MINI-APP UI ----------
@@ -1643,6 +1653,7 @@ html,body{height:100%;background:var(--bg);color:var(--text);font-family:var(--f
 .gal-thumbs{display:flex;gap:6px;overflow-x:auto;justify-content:center;padding:4px 2px}
 .gal-thumbs img{width:46px;height:58px;object-fit:cover;border-radius:6px;opacity:.5;border:2px solid transparent;cursor:pointer;flex-shrink:0}
 .gal-thumbs img.on{opacity:1;border-color:var(--acc)}
+.btn,button,.chip,.mpill,.tab,.navb{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
 </style>
 </head>
 <body data-theme="quant">
@@ -1846,17 +1857,63 @@ function openExt(url) {
   window.open(url, '_blank', 'noopener');
 }
 
+function _apiLabel(path) {
+  const p = String(path || '').split('?')[0].split('/')[0].toLowerCase();
+  const map = {
+    data: 'Deals',
+    search: 'Search',
+    refresh: 'Refresh',
+    add: 'Track',
+    detail: 'Product',
+    product: 'Product',
+    product_detail: 'Product',
+    preview: 'Preview',
+    history: 'Graph',
+    price_history: 'Graph',
+    logs: 'Logs',
+    admin: 'Admin',
+    coupons: 'Coupons',
+    alert: 'Alert',
+    alerts: 'Alerts',
+    delete: 'Remove',
+    untrack: 'Untrack',
+    keys: 'Keys',
+  };
+  return map[p] || (p ? p.charAt(0).toUpperCase() + p.slice(1) : 'Load');
+}
 async function api(method, path, body = null) {
+  const _t0 = performance.now();
+  const _key = String(path || '').split('?')[0].split('/')[0].toLowerCase();
+  const _lbl = _apiLabel(path);
+  const _silent = (_key === 'ping' || _key === 'perf' || _key === 'telemetry' || _key === 'poll');
   const initData = (tg && tg.initData) ? tg.initData : '';
   const opts = { method, headers: { 'X-Init-Data': initData } };
   if (method === 'POST') {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body || {});
   }
-  const resp = await fetch('/api/' + path, opts);
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(data.error || ('Error ' + resp.status));
-  return data;
+  try {
+    const resp = await fetch('/api/' + path, opts);
+    const data = await resp.json().catch(() => ({}));
+    const _secNum = (performance.now() - _t0) / 1000;
+    const _sec = _secNum < 10 ? _secNum.toFixed(2) : _secNum.toFixed(1);
+    if (!resp.ok) {
+      if (!_silent) toast(`❌ ${_lbl} failed · ${_sec}s`);
+      throw new Error(data.error || ('Error ' + resp.status));
+    }
+    if (!_silent) {
+      const _ico = _secNum >= 5 ? '🐢' : '⚡';
+      toast(`${_ico} ${_lbl} · ${_sec}s`);
+    }
+    return data;
+  } catch (err) {
+    const _secNum = (performance.now() - _t0) / 1000;
+    const _sec = _secNum < 10 ? _secNum.toFixed(2) : _secNum.toFixed(1);
+    if (!_silent && err && !String(err.message || '').startsWith('Error ')) {
+      toast(`❌ ${_lbl} · ${_sec}s`);
+    }
+    throw err;
+  }
 }
 
 function openModal(title, html) {
@@ -2745,7 +2802,7 @@ function viewLogs() {
                 <span style="font-size:10px;color:var(--muted)">${esc(lg.t || '')}</span>
               </div>
               <div class="tli-sub"><b style="color:var(--text)">${esc(lg.title || 'Event')}</b> · ${lg.cr || 0} cr</div>
-              ${lg.det ? `<div class="tli-sub">${esc(lg.det.slice(0, 100))}</div>` : ''}
+              ${lg.det ? `<div class="tli-sub">${esc(String(lg.det).replace(/\s*·\s*Key\s+[^|\n]+/gi, "").slice(0, 110))}</div>` : ''}
             </div>
           `;
         }).join('')}
@@ -3520,7 +3577,7 @@ document.addEventListener('click', async (e) => {
       toast(`📋 ${rows.length} logs copied!`);
       return;
     }
-    if (act === 'clearLogUid') { S.luid = 0; S.luidName = ''; S.lpage = 1; loadLogs(); return; }
+    if (act === 'clearLogUid') { S.luid = 0; S.luidName = ''; S.lrange = 'today'; S.lpage = 1; loadLogs(); return; }
     if (act === 'logPage') { S.lpage = Math.max(1, Number(actEl.dataset.p || 1)); loadLogs(); return; }
     if (act === 'clearAllLogs') { await api('POST', 'admin/logs/clear', {}); toast('Logs cleared'); loadLogs(); return; }
     if (act === 'checkRender') { await loadRenderHealth(); toast('Render health updated'); return; }
@@ -3635,9 +3692,13 @@ document.addEventListener('click', async (e) => {
       return;
     }
     if (act === 'userLogs') {
-      S.luid = Number(actEl.dataset.cid);
-      S.luidName = actEl.dataset.name;
+      S.luid = Number(actEl.dataset.cid || 0);
+      S.luidName = actEl.dataset.name || '';
       S.tab = 'logs';
+      S.lrange = 'all';
+      S.ldate = '';
+      S.lflt = 'all';
+      S.lq = '';
       S.lpage = 1;
       renderDock();
       loadLogs();
@@ -3753,7 +3814,7 @@ document.addEventListener('pointerdown', (e) => {
   _buyHoldY = e.clientY || 0;
   _buyHoldT = setTimeout(() => {
     if (_buyHoldBtn !== btn) return;
-    btn._holdCopied = true;
+    btn._holdCopied = true; try { const s = window.getSelection && window.getSelection(); if (s) s.removeAllRanges(); } catch (_) {}
     _buyHoldT = null;
     try { if (tg && tg.HapticFeedback && tg.HapticFeedback.notificationOccurred) tg.HapticFeedback.notificationOccurred('success'); } catch(_){}
     copyText(btn.dataset.url, '📋 Product link copied!');

@@ -1,4 +1,4 @@
-# DMRX ALERT | scraper.py | v27 · 18 Dec 2026 · 01:33 PM IST
+# DMRX ALERT | scraper.py | v36 · 18 Dec 2026 · 05:44 PM IST
 import asyncio
 import json
 import os
@@ -680,7 +680,7 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
         savings = selling_price - bp
 
     # 2) Explicit percent_discount or description % off (respecting max_discount cap)
-    _max_cap = _parse_int(coupon.get("max_discount") or coupon.get("max_saving"))
+    _max_cap = _parse_int(coupon.get("max_discount") or coupon.get("max_saving")) or int(known.get("cap") or 0)
     if savings == 0:
         direct_pct = _parse_int(coupon.get("percent_discount"))
         if 0 < direct_pct <= 70:
@@ -699,6 +699,8 @@ def evaluate_coupon(selling_price: int, coupon: Dict[str, Any]) -> Dict[str, Any
                     cap = _parse_int(cap_match.group(1))
                     if cap > 0:
                         disc = min(disc, cap)
+                elif _max_cap > 0:
+                    disc = min(disc, _max_cap)
                 savings = min(disc, selling_price)
 
     # 3) Explicit flat Rs off in description
@@ -1296,6 +1298,7 @@ async def _fetch_via_scraperapi(
     credits_spent = 0
     client = _get_http_client()
     for label, params, send_hdrs in attempts:
+        _t_pdp = time.monotonic()
         try:
             resp = await client.get(
                 "https://api.scraperapi.com",
@@ -1303,6 +1306,7 @@ async def _fetch_via_scraperapi(
                 headers=base_headers if send_hdrs else None,
                 timeout=_tier_timeouts.get(label, 12.0),
             )
+            logger.info("[PERF] AJIO_PDP sku=%s tier=%s status=%d ms=%d", sku, label, resp.status_code, int((time.monotonic() - _t_pdp) * 1000))
             if resp.status_code == 401:
                 _KEY_LAST_REMAINING[scraperapi_key] = 0
                 _KEY_COOLDOWN[scraperapi_key] = time.time() + 600
@@ -2350,8 +2354,10 @@ async def search_ajio_products(
         async def _fetch_turbo(pg_idx: int):
             u = _build_url(pg_idx)
             params = {"api_key": _t_key, "url": u, **_t_extra}
+            _t_srch = time.monotonic()
             try:
                 r = await client.get("https://api.scraperapi.com", params=params, timeout=_t_out)
+                logger.info("[PERF] AJIO_SEARCH_TURBO pg=%d tier=%s status=%d ms=%d", pg_idx, _t_lbl, r.status_code, int((time.monotonic() - _t_srch) * 1000))
                 if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():
                     cr = _estimate_sapi_credits(params, r.headers)
                     js = r.json()

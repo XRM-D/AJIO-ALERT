@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_views.py | v27 · 18 Dec 2026 · 01:33 PM IST
+# DMRX ALERT | webapp_views.py | v36 · 18 Dec 2026 · 05:44 PM IST
 """
 DMRX ALERT — Zero-OOM Dark-Mode Telegram Mini-App Views (Pure Stdlib)
 Serves:
@@ -984,13 +984,13 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
             if t1_tag == "200" and 15_000 <= last_len <= 120_000 and len(pts_map) < 2:
                 # Direct T1 already returned BuyHatke's client-rendered SPA shell -> skip redundant T2/T3 and go straight to render!
                 tiers: List[Tuple[str, Dict[str, str], float]] = [
-                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 16.0),
+                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 20.0),
                 ]
             else:
                 tiers = [
                     ("sapi_ssr", {"follow_redirect": "true", "device_type": "desktop"}, 9.0),
                     ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "desktop"}, 12.0),
-                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 16.0),
+                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 20.0),
                 ]
                 # Adaptive fast-lane: try the last working tier first (30m TTL)
                 if _BH_BEST_TIER[0] and time.time() < _BH_BEST_TIER[1]:
@@ -1045,27 +1045,34 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
                 else:
                     t4_tag = val
 
+            _bh_deadline = time.monotonic() + 24.0
             for tname, tparams, t_out in tiers:
-                if len(pts_map) >= 2:
+                if len(pts_map) >= 2 or time.monotonic() >= _bh_deadline:
                     break
                 target_u = canon_url if "price-in-india-" in canon_url else entry_url
-                max_real_tries = 2 if tname in ("sapi_ssr", "sapi_render") else 1
+                max_real_tries = 2 if tname == "sapi_ssr" else 1
                 real_tries = 0
                 for ak in healthy_keys:
                     if len(pts_map) >= 2 or real_tries >= max_real_tries:
                         break
+                    _rem_s = _bh_deadline - time.monotonic()
+                    if _rem_s < 2.5:
+                        break
+                    _eff_out = min(t_out, _rem_s)
                     if ak in dead_keys_local:
                         continue
+                    _t_ht = time.monotonic()
                     try:
                         q_params = {"api_key": ak, "url": target_u, **tparams}
                         st_s, _, html_s, hdrs_s = _httpx_get_text(
                             "https://api.scraperapi.com",
                             params=q_params,
                             headers={"Accept": "text/html,application/xhtml+xml,*/*;q=0.8", "Accept-Encoding": "gzip, deflate"},
-                            timeout=t_out,
+                            timeout=_eff_out,
                             max_bytes=6_000_000,
                         )
                         _set_tier_tag(tname, str(st_s))
+                        logger.info("[PERF] HIST_TIER tier=%s status=%d len=%dk ms=%d", tname, st_s, len(html_s or "") // 1024, int((time.monotonic() - _t_ht) * 1000))
                         sa_fin = hdrs_s.get("sa-final-url") or hdrs_s.get("x-final-url") or ""
                         if st_s == 200 and html_s:
                             real_tries += 1
@@ -1099,9 +1106,9 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True) 
                             real_tries += 1
                     except Exception as exc:
                         real_tries += 1
-                        _HIST_KEY_COOLDOWN[ak] = time.time() + 600.0
+                        _HIST_KEY_COOLDOWN[ak] = time.time() + 60.0
                         _set_tier_tag(tname, _short_err(exc))
-                        logger.info("[HIST] %s failed on key ...%s: %s", tname, ak[-4:], exc)
+                        logger.info("[HIST] %s failed: %s", tname, exc)
                         continue
 
         res = _finalize_history_result(pts_map, stats, comp)
@@ -1188,18 +1195,113 @@ def _downsample_snapshots(points: List[dict], max_points: int = 120) -> List[dic
 
 
 _BASE_CSS = """
-:root {
-  --bg: #0b0f17;
-  --card: #111827;
-  --card2: #161f30;
-  --border: #1e293b;
-  --text: #f8fafc;
-  --muted: #94a3b8;
+:root, body[data-theme="paper"], body[data-theme="paper"][data-mode="light"] {
+  --bg: #f7f5f0;
+  --header: #fdfcf9;
+  --card: #ffffff;
+  --card2: #f5f3ee;
+  --border: #dfd9ce;
+  --text: #1c1917;
+  --muted: #57534e;
+  --accent: #ea580c;
+  --accent-fg: #ffffff;
+  --green: #15803d;
+  --cyan: #ea580c;
+  --amber: #c2410c;
+  --red: #b91c1c;
+  --purple: #7c3aed;
+  --pill-bg: rgba(234,88,12,0.13);
+  --shadow: 0 2px 10px rgba(28,25,23,0.06);
+}
+body[data-theme="paper"][data-mode="dark"] {
+  --bg: #12100e;
+  --header: #191613;
+  --card: #1e1a16;
+  --card2: #29231d;
+  --border: #3b3128;
+  --text: #faf6f0;
+  --muted: #b5a898;
+  --accent: #f97316;
+  --accent-fg: #1a0c02;
   --green: #22c55e;
-  --cyan: #38bdf8;
+  --cyan: #f97316;
+  --amber: #fb923c;
+  --red: #f87171;
+  --purple: #c084fc;
+  --pill-bg: rgba(249,115,22,0.18);
+  --shadow: 0 6px 20px rgba(0,0,0,0.42);
+}
+body[data-theme="quant"], body[data-theme="quant"][data-mode="dark"] {
+  --bg: #0b0e11;
+  --header: #0f1318;
+  --card: #131722;
+  --card2: #1a1f2e;
+  --border: #262d3d;
+  --text: #f1f5f9;
+  --muted: #94a3b8;
+  --accent: #00c853;
+  --accent-fg: #031f0d;
+  --green: #00e676;
+  --cyan: #00c853;
   --amber: #f59e0b;
-  --red: #ef4444;
+  --red: #ff5252;
   --purple: #a855f7;
+  --pill-bg: rgba(0,200,83,0.15);
+  --shadow: 0 10px 24px rgba(0,0,0,0.45);
+}
+body[data-theme="quant"][data-mode="light"] {
+  --bg: #f2f7f4;
+  --header: #ffffff;
+  --card: #ffffff;
+  --card2: #eef5f0;
+  --border: #cfe2d6;
+  --text: #0b1f14;
+  --muted: #4b6356;
+  --accent: #00a846;
+  --accent-fg: #ffffff;
+  --green: #15803d;
+  --cyan: #00a846;
+  --amber: #d97706;
+  --red: #dc2626;
+  --purple: #7c3aed;
+  --pill-bg: rgba(0,168,70,0.14);
+  --shadow: 0 2px 10px rgba(11,31,20,0.06);
+}
+body[data-theme="swiss"], body[data-theme="swiss"][data-mode="light"] {
+  --bg: #f4f4f5;
+  --header: #ffffff;
+  --card: #ffffff;
+  --card2: #f8fafc;
+  --border: #d4d4d8;
+  --text: #09090b;
+  --muted: #52525b;
+  --accent: #09090b;
+  --accent-fg: #ffffff;
+  --green: #15803d;
+  --cyan: #09090b;
+  --amber: #b45309;
+  --red: #dc2626;
+  --purple: #6d28d9;
+  --pill-bg: #e4e4e7;
+  --shadow: 0 2px 10px rgba(9,9,11,0.06);
+}
+body[data-theme="swiss"][data-mode="dark"] {
+  --bg: #09090b;
+  --header: #111114;
+  --card: #16161a;
+  --card2: #202026;
+  --border: #2e2e36;
+  --text: #fafafa;
+  --muted: #a1a1aa;
+  --accent: #f4f4f5;
+  --accent-fg: #09090b;
+  --green: #22c55e;
+  --cyan: #f4f4f5;
+  --amber: #f59e0b;
+  --red: #f87171;
+  --purple: #c084fc;
+  --pill-bg: rgba(244,244,245,0.14);
+  --shadow: 0 10px 24px rgba(0,0,0,0.45);
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body {
@@ -1212,6 +1314,9 @@ html, body {
 }
 .num { font-variant-numeric: tabular-nums; }
 .wrap { max-width: 640px; margin: 0 auto; padding: 12px 12px 92px; }
+
+.ht-toast { position: fixed; left: 50%; bottom: 76px; transform: translateX(-50%) translateY(12px); background: var(--text); color: var(--bg); font-size: 12px; font-weight: 700; padding: 7px 14px; border-radius: 999px; box-shadow: 0 8px 24px rgba(0,0,0,0.28); opacity: 0; pointer-events: none; transition: opacity .18s ease, transform .18s ease; z-index: 999; white-space: nowrap; }
+.ht-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 .card {
   background: var(--card);
   border: 1px solid var(--border);
@@ -1225,10 +1330,10 @@ html, body {
   padding: 3px 9px; border-radius: 999px;
   text-transform: uppercase;
 }
-.pill-green { background: rgba(34,197,94,0.14); color: #4ade80; border: 1px solid rgba(34,197,94,0.35); }
-.pill-amber { background: rgba(245,158,11,0.14); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35); }
-.pill-cyan  { background: rgba(56,189,248,0.14); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.38); }
-.pill-red   { background: rgba(239,68,68,0.14); color: #f87171; border: 1px solid rgba(239,68,68,0.35); }
+.pill-green { background: rgba(34,197,94,0.14); color: var(--green); border: 1px solid rgba(34,197,94,0.35); }
+.pill-amber { background: rgba(245,158,11,0.14); color: var(--amber); border: 1px solid rgba(245,158,11,0.35); }
+.pill-cyan  { background: var(--pill-bg); color: var(--accent); border: 1px solid var(--border); }
+.pill-red   { background: rgba(239,68,68,0.14); color: var(--red); border: 1px solid rgba(239,68,68,0.35); }
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   min-height: 46px; padding: 0 16px; border-radius: 12px;
@@ -1317,6 +1422,7 @@ def _build_local_points(db, prod: Product) -> List[dict]:
 def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
     """Async JSON endpoint payload for /history_data so /history renders in <50ms with a live % loader."""
     t0 = time.monotonic()
+    _h_src = "local"
     prod = db.query(Product).filter(Product.id == product_id).first()
     if not prod:
         return None
@@ -1331,14 +1437,17 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
         _c_entry = _HIST_CACHE.get(_clean_u)
         if _c_entry and (_now_t - _c_entry[0]) < _c_entry[1]:
             bh_data = _c_entry[2]
+            _h_src = "ram_cache"
         if bh_data is None:
             _dbc = _db_get_hist_cache(db, _clean_u)
             if _dbc:
                 _HIST_CACHE[_clean_u] = (_now_t, _HIST_TTL_OK, _dbc)
                 bh_data = _dbc
+                _h_src = "db_cache"
         if bh_data is None:
             try:
                 bh_data = _fetch_buyhatke_history(prod.url, db=db, allow_paid=True) or {}
+                _h_src = "live"
             except Exception:
                 bh_data = {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
     else:
@@ -1371,6 +1480,7 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
         atl = int(prod.all_time_low or 0) or cur
         ath = int(prod.all_time_high or 0) or cur
         avg = int(prod.avg_price or 0) or cur
+    logger.info("[PERF] HIST_TOTAL pid=%d src=%s pts=%d ms=%d", product_id, _h_src, len(points), int((time.monotonic() - t0) * 1000))
     return {
         "points": points,
         "warming": bool(_hist_warming),
@@ -1621,16 +1731,16 @@ body {{
   background: linear-gradient(165deg, #151e31 0%, #0d1424 100%);
   border: 1px solid rgba(148,163,184,0.16);
   border-radius: 18px;
-  box-shadow: 0 12px 28px rgba(0,0,0,0.48), 0 2px 0 rgba(255,255,255,0.03), inset 0 1px 0 rgba(255,255,255,0.09);
+  box-shadow: var(--shadow);
 }}
-.thumb {{ box-shadow: 0 6px 16px rgba(0,0,0,0.45), 0 0 0 1px rgba(255,255,255,0.12); }}
+.thumb {{ box-shadow: var(--shadow); border: 1px solid var(--border); }}
 .kpi-grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 11px; margin-bottom: 13px; }}
 .kpi {{
   position: relative; overflow: hidden;
   background: linear-gradient(165deg, #162035 0%, #0d1423 100%);
   border: 1px solid rgba(148,163,184,0.17);
   border-radius: 16px; padding: 13px 14px;
-  box-shadow: 0 10px 22px rgba(0,0,0,0.44), inset 0 1px 0 rgba(255,255,255,0.10), inset 0 -2px 0 rgba(0,0,0,0.35);
+  box-shadow: var(--shadow);
   transition: transform 0.15s ease;
 }}
 .kpi::before {{
@@ -1653,14 +1763,14 @@ body {{
   color: #94a3b8; border: 1px solid rgba(148,163,184,0.18);
   border-radius: 9px; padding: 5px 8px; font-size: 11px; font-weight: 800;
   cursor: pointer; min-height: 30px;
-  box-shadow: 0 3px 0 #070b14, inset 0 1px 0 rgba(255,255,255,0.08);
+  box-shadow: var(--shadow);
   transition: all 0.12s ease;
 }}
 .r-btn:active {{ transform: translateY(2px); box-shadow: 0 1px 0 #070b14; }}
 .r-btn.act {{
   background: linear-gradient(180deg, rgba(56,189,248,0.30) 0%, rgba(14,165,233,0.16) 100%);
   color: #bae6fd; border-color: rgba(56,189,248,0.62);
-  box-shadow: 0 3px 0 #082f49, 0 0 14px rgba(56,189,248,0.25), inset 0 1px 0 rgba(255,255,255,0.22);
+  box-shadow: var(--shadow); background: var(--accent) !important; color: var(--accent-fg) !important; border-color: var(--accent) !important;
 }}
 .tip {{
   background: linear-gradient(180deg, #0c1322 0%, #090e1a 100%);
@@ -1679,7 +1789,7 @@ body {{
   border-radius: 9px; padding: 4px 10px; font-size: 12px; font-weight: 800;
   cursor: pointer; min-height: 30px; min-width: 32px;
   display: inline-flex; align-items: center; justify-content: center;
-  box-shadow: 0 3px 0 #070b14, inset 0 1px 0 rgba(255,255,255,0.1);
+  box-shadow: var(--shadow);
   transition: all 0.1s ease;
 }}
 .z-btn:active {{ transform: translateY(2px); box-shadow: 0 1px 0 #070b14; background: #1e293b; }}
@@ -1687,7 +1797,7 @@ body {{
   background: linear-gradient(180deg, #22c55e 0%, #16a34a 100%) !important;
   color: #052e16 !important; font-weight: 800 !important;
   border: 1px solid rgba(134,239,172,0.45) !important;
-  box-shadow: 0 4px 0 #14532d, 0 10px 24px rgba(34,197,94,0.34), inset 0 1px 0 rgba(255,255,255,0.35) !important;
+  box-shadow: var(--shadow) !important; background: var(--accent) !important; color: var(--accent-fg) !important;
   transition: transform 0.1s ease, box-shadow 0.1s ease !important;
 }}
 .btn-buy:active {{
@@ -1707,7 +1817,7 @@ body {{
 .pan-rail {{ width: 100%; height: 5px; border-radius: 99px; background: #1e293b; position: relative; overflow: hidden; }}
 .pan-thumb {{
   position: absolute; top: 0; bottom: 0; left: 0%; width: 100%;
-  border-radius: 99px; background: linear-gradient(90deg, #38bdf8, #22c55e);
+  border-radius: 99px; background: var(--accent);
   transition: opacity 0.15s ease;
 }}
 .chart-hint {{ font-size: 10.5px; color: #64748b; text-align: center; margin-top: 2px; }}
@@ -1727,7 +1837,7 @@ body {{
 .cp-btn {{ background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.4); border-radius: 8px; padding: 6px 12px; font-weight: 700; font-size: 12px; cursor: pointer; min-height: 36px; }}
 .sticky-bar {{
   position: fixed; left: 0; right: 0; bottom: 0;
-  background: rgba(11,15,23,0.92); backdrop-filter: blur(12px);
+  background: var(--header); backdrop-filter: blur(12px);
   border-top: 1px solid var(--border);
   padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
   z-index: 50;
@@ -1737,6 +1847,7 @@ body {{
 </style>
 </head>
 <body>
+<script>(function(){{try{{var t=localStorage.getItem("dmrx_theme")||"paper";var m=localStorage.getItem("dmrx_mode")||"light";document.body.setAttribute("data-theme",t);document.body.setAttribute("data-mode",m);}}catch(e){{}}}})();</script>
 <div class="wrap">
   <div class="card">
     <div class="hdr">
@@ -1781,7 +1892,7 @@ body {{
         <span id="histLoadPct" class="num" style="color:var(--green)">14%</span>
       </div>
       <div style="height:6px;border-radius:99px;background:#1e293b;overflow:hidden">
-        <div id="histLoadBar" style="height:100%;width:14%;background:linear-gradient(90deg,#38bdf8,#22c55e);border-radius:99px;transition:width .25s ease"></div>
+        <div id="histLoadBar" style="height:100%;width:14%;background:var(--accent);border-radius:99px;transition:width .25s ease"></div>
       </div>
     </div>
     <div class="tip" id="tip"><span style="color:var(--muted)">Touch or pinch chart to inspect &amp; zoom</span></div>
@@ -1801,7 +1912,7 @@ body {{
     </div>
     <div class="chart-hint" id="chartHint">Pinch or tap ＋ / － to zoom · Drag bar to scroll</div>
     <div class="legend" style="align-items:center;flex-wrap:wrap">
-      <span class="lg-i"><span class="lg-dot" style="background:#38bdf8"></span>Selling Price</span>
+      <span class="lg-i"><span class="lg-dot" style="background:var(--accent)"></span>Selling Price</span>
       <span class="lg-i"><span class="lg-dot" style="background:#22c55e;border-top:2px dashed #22c55e;height:0"></span>Final Payable</span>
       <span class="lg-i"><span class="lg-dot" style="background:#64748b"></span>Avg</span>
       <span id="srcBadgeWrap" style="margin-left:auto">{src_badge}</span>
@@ -1830,7 +1941,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
 document.addEventListener("DOMContentLoaded", () => {{
   if (tg) {{
     tg.ready(); tg.expand();
-    try {{ tg.setHeaderColor("#0b0f17"); tg.setBackgroundColor("#0b0f17"); }} catch(e) {{}}
+    try {{ const _hbg = (getComputedStyle(document.body).getPropertyValue("--bg") || "#f7f5f0").trim(); tg.setHeaderColor(_hbg); tg.setBackgroundColor(_hbg); }} catch(e) {{}}
     if (["dash", "app"].includes(new URLSearchParams(location.search).get("from"))) {{
       tg.BackButton.show();
       tg.BackButton.onClick(() => history.back());
@@ -2002,6 +2113,15 @@ document.getElementById("zReset").addEventListener("click", () => {{
 }});
 
 
+let _htToastT = null;
+function hToast(msg) {{
+  let el = document.getElementById("histToast");
+  if (!el) {{ el = document.createElement("div"); el.id = "histToast"; el.className = "ht-toast"; document.body.appendChild(el); }}
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(_htToastT);
+  _htToastT = setTimeout(() => el.classList.remove("show"), 2800);
+}}
 async function loadAsyncHistory() {{
   const box = document.getElementById("histLoader");
   const txt = document.getElementById("histLoadTxt");
@@ -2025,7 +2145,14 @@ async function loadAsyncHistory() {{
     bar.style.width = `${{Math.round(p)}}%`;
   }}, 260);
   try {{
-    const r = await fetch("/history_data" + location.search, {{cache: "no-store"}});
+    const _ac = new AbortController();
+    const _acT = setTimeout(() => _ac.abort(), 26000);
+    let r;
+    try {{
+      r = await fetch("/history_data" + location.search, {{cache: "no-store", signal: _ac.signal}});
+    }} finally {{
+      clearTimeout(_acT);
+    }}
     if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
     clearInterval(iv);
@@ -2043,11 +2170,13 @@ async function loadAsyncHistory() {{
       if (eAvg && d.avg > 0) eAvg.textContent = "₹" + Number(d.avg).toLocaleString("en-IN");
       if (d.has_bh) {{
         txt.textContent = `✅ Full history synced in ${{totalS}}s (${{d.bh_pts || d.points.length}} pts)`;
+        hToast(`${{Number(totalS) >= 5 ? "🐢" : "⚡"}} Graph · ${{totalS}}s (${{d.bh_pts || d.points.length}} pts)`);
         const bw = document.getElementById("srcBadgeWrap");
         if (bw) bw.innerHTML = '<span class="badge pill-green">⚡ Full History</span>';
         setTimeout(() => {{ box.style.display = "none"; }}, 1200);
       }} else {{
         txt.textContent = `⚠️ Archive empty (${{totalS}}s) — tap to retry`;
+        hToast(`⚠️ Graph empty · ${{totalS}}s`);
         bar.style.background = "#f59e0b";
         box.style.cursor = "pointer";
         box.onclick = () => {{ box.onclick = null; bar.style.background = ""; loadAsyncHistory(); }};
@@ -2149,11 +2278,15 @@ function drawChart() {{
   const atlCx = xAt(visPts[atlIdx].t).toFixed(1);
   const atlCy = yAt(visPts[atlIdx].sp).toFixed(1);
 
+  const _cs = getComputedStyle(document.body);
+  const _chartAccent = (_cs.getPropertyValue("--accent") || "#ea580c").trim();
+  const _chartOk = (_cs.getPropertyValue("--green") || "#15803d").trim();
+  const _chartBg = (_cs.getPropertyValue("--card") || "#ffffff").trim();
   svg.innerHTML = `
     <defs>
       <linearGradient id="spGrad" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
-        <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+        <stop offset="0%" stop-color="${{_chartAccent}}" stop-opacity="0.26"/>
+        <stop offset="100%" stop-color="${{_chartAccent}}" stop-opacity="0"/>
       </linearGradient>
       <clipPath id="plotClip">
         <rect x="${{PL}}" y="${{PT-4}}" width="${{W-PL-PR}}" height="${{H-PT-PB+8}}"/>
@@ -2162,11 +2295,11 @@ function drawChart() {{
     ${{grid}}${{avgLine}}
     <g clip-path="url(#plotClip)">
       <path d="${{areaPath}}" fill="url(#spGrad)"/>
-      <path d="${{spPath}}" fill="none" stroke="#38bdf8" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="${{spPath}}" fill="none" stroke="${{_chartAccent}}" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round"/>
       <path d="${{fpPath}}" fill="none" stroke="#22c55e" stroke-width="1.6" stroke-dasharray="4,3" stroke-linejoin="round"/>
-      <circle cx="${{atlCx}}" cy="${{atlCy}}" r="4" fill="#22c55e" stroke="#0b0f17" stroke-width="1.6"/>
+      <circle cx="${{atlCx}}" cy="${{atlCy}}" r="4" fill="${{_chartOk}}" stroke="${{_chartBg}}" stroke-width="1.6"/>
       <line id="scrubLine" x1="0" y1="${{PT}}" x2="0" y2="${{H-PB}}" stroke="#94a3b8" stroke-dasharray="2,2" stroke-width="1" visibility="hidden"/>
-      <circle id="scrubDot" cx="0" cy="0" r="4.8" fill="#38bdf8" stroke="#fff" stroke-width="1.8" visibility="hidden"/>
+      <circle id="scrubDot" cx="0" cy="0" r="4.8" fill="${{_chartAccent}}" stroke="${{_chartBg}}" stroke-width="1.8" visibility="hidden"/>
     </g>
     <text x="${{PL}}" y="${{H-5}}" fill="#64748b" font-size="9.5">${{firstLbl}}</text>
     ${{midLbl ? `<text x="${{(PL+W-PR)/2}}" y="${{H-5}}" text-anchor="middle" fill="#475569" font-size="9">${{midLbl}}</text>` : ""}}
@@ -2433,7 +2566,7 @@ def render_dashboard_page(
 .st {{ background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 10px; text-align: center; }}
 .st-v {{ font-size: 20px; font-weight: 800; }}
 .st-l {{ font-size: 11px; color: var(--muted); }}
-.sticky-flt {{ position: sticky; top: 0; z-index: 20; background: rgba(11,15,23,0.94); backdrop-filter: blur(8px); padding: 8px 0 10px; margin: 0 -12px 10px; padding-left: 12px; padding-right: 12px; border-bottom: 1px solid var(--border); }}
+.sticky-flt {{ position: sticky; top: 0; z-index: 20; background: var(--header); backdrop-filter: blur(8px); padding: 8px 0 10px; margin: 0 -12px 10px; padding-left: 12px; padding-right: 12px; border-bottom: 1px solid var(--border); }}
 .search {{ width: 100%; background: var(--card); border: 1px solid var(--border); color: var(--text); border-radius: 10px; padding: 10px 12px; font-size: 14px; outline: none; margin-bottom: 8px; }}
 .search:focus {{ border-color: var(--cyan); }}
 .tabs {{ display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: none; }}
@@ -2459,6 +2592,7 @@ def render_dashboard_page(
 </style>
 </head>
 <body>
+<script>(function(){{try{{var t=localStorage.getItem("dmrx_theme")||"paper";var m=localStorage.getItem("dmrx_mode")||"light";document.body.setAttribute("data-theme",t);document.body.setAttribute("data-mode",m);}}catch(e){{}}}})();</script>
 <div class="wrap">
   <div class="top-bar">
     <div class="logo">🚀 DMRX ALERT · DEALS</div>
@@ -2487,7 +2621,7 @@ let curStore = "all", onlyDrops = false, onlyStock = false, qText = "";
 document.addEventListener("DOMContentLoaded", () => {{
   if (tg) {{
     tg.ready(); tg.expand();
-    try {{ tg.setHeaderColor("#0b0f17"); tg.setBackgroundColor("#0b0f17"); tg.BackButton.hide(); }} catch(e) {{}}
+    try {{ const _hbg = (getComputedStyle(document.body).getPropertyValue("--bg") || "#f7f5f0").trim(); tg.setHeaderColor(_hbg); tg.setBackgroundColor(_hbg); tg.BackButton.hide(); }} catch(e) {{}}
   }}
   buildTabs(); renderList();
 }});
