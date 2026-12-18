@@ -2177,6 +2177,7 @@ function viewSearch() {
       ` : ''}
     </div>
     ${S.sloading ? '<div class="empty">Searching Ajio live catalog...</div>' : !sr ? '<div class="empty">Keyword daalke <b>Search</b> dabao.</div>' : !sr.items.length ? '<div class="empty">Koi item match nahi hua. Filter loose karke try karo.</div>' : `
+      ${sr.relaxed ? `<div class="card" style="padding:7px 10px;border-color:var(--warn);font-size:11px;color:var(--warn)">⚡ Exact filter range me 0 mila — closest ${sr.items.length} Ajio results dikha rahe hain.</div>` : ''}
       ${sr.items.map((it, idx) => `
         <div class="dcard" style="cursor:default">
           <div class="dthumb" style="cursor:pointer" data-act="openSearchFull" data-sidx="${idx}">
@@ -3155,10 +3156,12 @@ function applySearchFilters(doRender = true) {
   if (!S.sres) return;
   const minP = Number(S.smin || 0);
   const maxP = Number(S.smax || 0);
-  const wantSz = (S.ssz || '').trim().toUpperCase().split(/[\s,]+/).filter(x => x && x !== 'ANY' && x !== 'ALL');
+  const szEq = { '38':['38','S'], '39':['39','M'], '40':['40','M','L'], '42':['42','L'], '44':['44','XL'], '46':['46','XXL'], 'S':['S','38'], 'M':['M','39','40'], 'L':['L','40','42'], 'XL':['XL','44'], 'XXL':['XXL','46'] };
+  const rawSz = (S.ssz || '').trim().toUpperCase().split(/[\s,]+/).filter(x => x && x !== 'ANY' && x !== 'ALL');
+  const wantSz = rawSz.flatMap(t => szEq[t] || [t]);
   const brandF = (S.sbrand || '').trim().toLowerCase();
-  let list = [...(S.sresAll || S.sres.items || [])];
-  list = list.filter(it => {
+  const baseList = [...(S.sresAll || S.sres.items || [])];
+  let list = baseList.filter(it => {
     const pr = Number(it.price || 0);
     const py = Number(it.pay || pr);
     if (minP > 0 && pr < minP && py < minP) return false;
@@ -3171,11 +3174,22 @@ function applySearchFilters(doRender = true) {
     }
     return true;
   });
+  let relaxed = false;
+  // Never wipe out backend fallback results to 0 when user only filtered by price/size!
+  if (!list.length && baseList.length) {
+    list = baseList.filter(it => {
+      if (brandF && String(it.brand || '').trim().toLowerCase() !== brandF) return false;
+      if (S.scpn && !(Number(it.sav || 0) > 0 || (it.coupon && String(it.coupon).trim()))) return false;
+      return true;
+    });
+    if (!list.length) list = [...baseList];
+    relaxed = true;
+  }
   if (S.ssort === 'prce-asc') list.sort((a, b) => Number(a.price || 0) - Number(b.price || 0));
   else if (S.ssort === 'prce-desc') list.sort((a, b) => Number(b.price || 0) - Number(a.price || 0));
   else if (S.ssort === 'discount-desc') list.sort((a, b) => (Number(b.off || 0) - Number(a.off || 0)) || (Number(a.price || 0) - Number(b.price || 0)));
   else if (S.ssort === 'deal') list.sort((a, b) => (Number(a.pay || a.price || 0) - Number(b.pay || b.price || 0)) || (Number(b.off || 0) - Number(a.off || 0)));
-  S.sres = { ...S.sres, items: list };
+  S.sres = { ...S.sres, items: list, relaxed };
   if (doRender && S.tab === 'search') renderMain();
 }
 
