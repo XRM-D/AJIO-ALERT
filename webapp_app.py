@@ -1,3 +1,4 @@
+# DMRX ALERT | webapp_app.py | v27 · 18 Dec 2026 · 01:33 PM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -1364,7 +1365,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                                 _ev_1 = _CTX["calc_bill"](p_val, [_co], d_cfg, free_min, p_cfg)
                                 _s1 = int(_ev_1.get("best_coupon_savings") or 0)
                                 _d1 = abs(_s1 - sav_val)
-                                if _s1 > 0 and _d1 <= 3 and _d1 < _best_diff:
+                                if _s1 > 0 and _d1 <= 5 and _d1 < _best_diff:
                                     _best_diff = _d1
                                     _cpn_code = str(_ev_1.get("best_coupon_code") or _co.get("code") or "").strip()
                         except Exception:
@@ -1999,12 +2000,23 @@ async function openDeal(pid, scrollToAnalytics = false) {
   const aid = al ? al.id : 0;
 
   if (S.detailHistLoading) {
-    api('POST', 'product/history', { pid }).then(r => {
-      S.histCache[pid] = { t: Date.now(), d: r };
-      if (S.detailPid === pid) S.detailHist = r;
-    }).catch(() => {}).finally(() => {
-      if (S.detailPid === pid) { S.detailHistLoading = false; renderDetailSheet(false); }
-    });
+    const _pollHist = (attempt) => {
+      api('POST', 'product/history', { pid }).then(r => {
+        if (S.detailPid !== pid) return;
+        S.detailHist = r;
+        S.detailHistLoading = false;
+        if (r && r.warming && attempt < 8) {
+          renderDetailSheet(false);
+          setTimeout(() => { if (S.detailPid === pid) _pollHist(attempt + 1); }, 3000);
+        } else {
+          S.histCache[pid] = { t: Date.now(), d: r };
+          renderDetailSheet(false);
+        }
+      }).catch(() => {
+        if (S.detailPid === pid) { S.detailHistLoading = false; renderDetailSheet(false); }
+      });
+    };
+    _pollHist(0);
   }
   if (S.detailAnLoading) {
     api('POST', 'product/analytics', { pid, aid, scope: S.detailAnScope }).then(r => {
@@ -2428,7 +2440,7 @@ function renderDetailSheet(resetScroll = false) {
       <div class="card">
         <div class="chead">
           <span class="ctitle">📈 Price History (Inline)</span>
-          <span class="mpill">${ptsAll.length} pts</span>
+          <span class="mpill">${h.warming ? "⏳ Syncing... · " : ""}${ptsAll.length} pts</span>
         </div>
         <div class="brow c5">
           ${['24H','7D','30D','90D','All'].map(r => `<button class="btn sm ${S.detailHistRange === r ? 'pri' : ''}" data-hrange="${r}">${r}</button>`).join('')}

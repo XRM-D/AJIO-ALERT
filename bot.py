@@ -1,3 +1,4 @@
+# DMRX ALERT | bot.py | v27 · 18 Dec 2026 · 01:33 PM IST
 import asyncio
 import time
 import csv
@@ -9576,11 +9577,28 @@ async def _notify_new_deploy(bot) -> None:
         logger.warning("Deploy notify skipped: %s", exc)
 
 
+
+async def cmd_web(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Direct shortcut to launch DMRX ALERT Telegram Mini-App WebView."""
+    msg = update.effective_message
+    if not msg:
+        return
+    app_u = _build_app_url()
+    if not app_u:
+        await msg.reply_text("⚠️ WebView URL abhi configure nahi hai (HTTPS WEBAPP_BASE_URL chahiye).")
+        return
+    kb = InlineKeyboardMarkup([
+        [styled_btn("🚀 Open DMRX ALERT WebView", web_app_url=app_u, style="success")],
+        [styled_btn("🏠 Home Menu", callback_data="menu:home")],
+    ])
+    await msg.reply_text("👇 Niche tap karke seedha WebView kholo:", reply_markup=kb)
+
 async def post_init(app: Application) -> None:
     """Registers clean slash commands in Telegram's / menu button and sends new-deploy alert."""
     await app.bot.set_my_commands(
         [
             BotCommand("start", "Open DMRX ALERT Dashboard"),
+            BotCommand("web", "Open DMRX ALERT WebView Directly"),
             BotCommand("list", "My Tracked Watchlist"),
             BotCommand("alerts", "Manage Alerts (Price, Size, Time)"),
             BotCommand("status", "Live Monitor Health"),
@@ -9789,6 +9807,7 @@ def main():
     )
     app.add_error_handler(_on_error)
     app.add_handler(CommandHandler("start", cmd_start, block=False))
+    app.add_handler(CommandHandler("web", cmd_web, block=False))
     app.add_handler(CommandHandler("help", cmd_help, block=False))
     app.add_handler(CommandHandler("status", cmd_status, block=False))
     app.add_handler(CommandHandler("logs", cmd_logs, block=False))

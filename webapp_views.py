@@ -1,3 +1,4 @@
+# DMRX ALERT | webapp_views.py | v27 · 18 Dec 2026 · 01:33 PM IST
 """
 DMRX ALERT — Zero-OOM Dark-Mode Telegram Mini-App Views (Pure Stdlib)
 Serves:
@@ -1325,6 +1326,7 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
     _clean_u = _clean_product_url_for_history((prod.url or "").strip())
     _now_t = time.time()
     bh_data = None
+    _hist_warming = False
     if _clean_u:
         _c_entry = _HIST_CACHE.get(_clean_u)
         if _c_entry and (_now_t - _c_entry[0]) < _c_entry[1]:
@@ -1335,27 +1337,10 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
                 _HIST_CACHE[_clean_u] = (_now_t, _HIST_TTL_OK, _dbc)
                 bh_data = _dbc
         if bh_data is None:
-            bh_data = {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
-            _do_spawn = False
-            with _HIST_CACHE_LOCK:
-                if _clean_u not in _HIST_BG_INFLIGHT:
-                    _HIST_BG_INFLIGHT.add(_clean_u)
-                    _do_spawn = True
-            if _do_spawn:
-                def _bg_warm_hist(_u=prod.url, _ck=_clean_u):
-                    try:
-                        from database import SessionLocal as _SL
-                        _sdb = _SL()
-                        try:
-                            _fetch_buyhatke_history(_u, db=_sdb, allow_paid=True)
-                        finally:
-                            _sdb.close()
-                    except Exception:
-                        pass
-                    finally:
-                        with _HIST_CACHE_LOCK:
-                            _HIST_BG_INFLIGHT.discard(_ck)
-                threading.Thread(target=_bg_warm_hist, daemon=True).start()
+            try:
+                bh_data = _fetch_buyhatke_history(prod.url, db=db, allow_paid=True) or {}
+            except Exception:
+                bh_data = {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
     else:
         bh_data = {"points": [], "atl": 0, "ath": 0, "avg": 0, "compare": []}
     bh_pts = list(bh_data.get("points") or [])
@@ -1388,6 +1373,7 @@ def get_history_data_json(db, product_id: int) -> Optional[Dict[str, object]]:
         avg = int(prod.avg_price or 0) or cur
     return {
         "points": points,
+        "warming": bool(_hist_warming),
         "atl": atl,
         "ath": ath,
         "avg": avg,
