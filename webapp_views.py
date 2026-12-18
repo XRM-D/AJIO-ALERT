@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_views.py | v41 · 18 Dec 2026 · 06:23 PM IST
+# DMRX ALERT | webapp_views.py | v42 · 18 Dec 2026 · 06:34 PM IST
 """
 DMRX ALERT — Zero-OOM Dark-Mode Telegram Mini-App Views (Pure Stdlib)
 Serves:

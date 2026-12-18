@@ -1,8 +1,9 @@
-# DMRX ALERT | bot.py | v41 · 18 Dec 2026 · 06:23 PM IST
+# DMRX ALERT | bot.py | v42 · 18 Dec 2026 · 06:34 PM IST
 import asyncio
 import time
 import csv
 import html
+import httpx
 import inspect
 import io
 import json
@@ -2753,6 +2754,7 @@ def settings_menu_rich_bundle(chat_id: int = 0) -> Tuple[str, str, InlineKeyboar
         loot_ch = get_setting_str(db, "loot_channel_id", "")
         loot_md = get_setting_int(db, "loot_min_discount", 60)
         wv_on = webapp_app.is_webview_on(db, chat_id or ADMIN_TELEGRAM_ID or 0)
+        ai_on = bool(_get_gemini_api_key(db))
     finally:
         db.close()
 
@@ -2779,6 +2781,7 @@ def settings_menu_rich_bundle(chat_id: int = 0) -> Tuple[str, str, InlineKeyboar
         f"<tr><td><b>Quiet Hours</b></td><td><b>{html.escape(qh_val)}</b></td></tr>"
         f"<tr><td><b>Affiliate Links</b></td><td><b>{html.escape(aff_val)}</b></td></tr>"
         f"<tr><td><b>Loot Channel</b></td><td><b>{html.escape(loot_val)}</b></td></tr>"
+        f"<tr><td><b>AI &amp; Auto-QA</b></td><td><b>{html.escape('🟢 Active' if ai_on else '⚪ Tap AI & Auto-QA')}</b></td></tr>"
         "</table>"
     )
     fb = (
@@ -2814,7 +2817,8 @@ def settings_menu_keyboard(qh_on: bool = False, aff_on: bool = False, loot_on: b
              styled_btn("🎨 Store Logos", callback_data="cfg:logos", style="primary")],
             [styled_btn("🌙 Quiet 1–7 AM: ON" if qh_on else "☀️ Quiet 1–7 AM: OFF", callback_data="cfg:quiet_toggle", style="success" if qh_on else "primary"),
              styled_btn("📱 Mini-App: ON" if wv_on else "📱 Mini-App: OFF", callback_data="cfg:wv_toggle", style="success" if wv_on else "primary")],
-            [styled_btn("💰 Affiliate Links: ON" if aff_on else "💰 Affiliate Links · Setup", callback_data="cfg:aff_menu", style="success" if aff_on else "primary")],
+            [styled_btn("🤖 AI & Auto-QA", callback_data="cfg:ai_menu", style="success"),
+             styled_btn("💰 Affiliate Links: ON" if aff_on else "💰 Affiliate", callback_data="cfg:aff_menu", style="success" if aff_on else "primary")],
             [styled_btn("🏠 Home", callback_data="menu:home", style="primary")],
         ]
     )
@@ -7446,6 +7450,27 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 await _send_home_screen(context.bot, chat_id, clean_prev=False)
             return
+        if action == "cfg" and len(parts) > 1 and parts[1].startswith("ai_"):
+            if not _is_admin(chat_id):
+                await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
+                return
+            sub_ai = parts[1]
+            if sub_ai == "ai_menu":
+                r_h, f_h, kb = _render_ai_menu_bundle(db)
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
+            elif sub_ai == "ai_setkey":
+                PENDING_INPUT[chat_id] = {"mode": "gemini_key"}
+                await q.message.reply_text(
+                    "<b>🔑 PASTE GEMINI API KEY</b>\n<blockquote><b>Next message me apni Google AI Studio key (<code>AQ....</code> ya <code>AIza...</code>) paste kar do. Message auto-delete ho jayega.</b></blockquote>",
+                    parse_mode=ParseMode.HTML,
+                )
+            elif sub_ai == "ai_clearkey":
+                set_setting(db, "gemini_api_key", "")
+                r_h, f_h, kb = _render_ai_menu_bundle(db)
+                await _navigate_rich(context.bot, chat_id, q.message, r_h, f_h, kb)
+            elif sub_ai == "ai_diag":
+                await cmd_diag(update, context)
+            return
         if action == "adm":
             if not _is_admin(chat_id):
                 await q.message.reply_text("<b>⛔ Admin only.</b>", parse_mode=ParseMode.HTML)
@@ -9685,6 +9710,8 @@ async def post_init(app: Application) -> None:
         [
             BotCommand("start", "Open DMRX ALERT Dashboard"),
             BotCommand("web", "Open DMRX ALERT WebView Directly"),
+            BotCommand("diag", "Run Full Auto-QA & AI Diagnostics"),
+            BotCommand("geminikey", "Set / Manage Gemini AI Key"),
             BotCommand("list", "My Tracked Watchlist"),
             BotCommand("alerts", "Manage Alerts (Price, Size, Time)"),
             BotCommand("status", "Live Monitor Health"),
@@ -9871,6 +9898,85 @@ async def cmd_render(update: Update, context: ContextTypes.DEFAULT_TYPE):
         db.close()
     await update.message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
 
+def _record_gemini_usage(tokens: int = 0, model: str = "", err: str = "") -> None:
+    _udb = SessionLocal()
+    try:
+        day = _ist_today_str()
+        ckey = f"gemini_calls:{day}"
+        tkey = f"gemini_tokens:{day}"
+        c_now = get_setting_int(_udb, ckey, 0) + 1
+        t_now = get_setting_int(_udb, tkey, 0) + max(0, int(tokens or 0))
+        set_setting(_udb, ckey, str(c_now))
+        set_setting(_udb, tkey, str(t_now))
+        if model:
+            set_setting(_udb, "gemini_last_model", str(model)[:48])
+        set_setting(_udb, "gemini_last_err", str(err or "")[:140])
+    except Exception:
+        pass
+    finally:
+        _udb.close()
+
+
+def _get_gemini_stats(db) -> dict:
+    key = _get_gemini_api_key(db)
+    day = _ist_today_str()
+    calls = get_setting_int(db, f"gemini_calls:{day}", 0)
+    tokens = get_setting_int(db, f"gemini_tokens:{day}", 0)
+    last_m = get_setting_str(db, "gemini_last_model", "") or "gemini-2.5-flash-lite"
+    last_e = get_setting_str(db, "gemini_last_err", "")
+    masked = (key[:4] + "•••" + key[-4:]) if len(key) >= 10 else ("Set" if key else "Not set")
+    return {
+        "configured": bool(key),
+        "masked": masked,
+        "calls_today": calls,
+        "tokens_today": tokens,
+        "last_model": last_m,
+        "last_err": last_e,
+    }
+
+
+def _render_ai_menu_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
+    st = _get_gemini_stats(db)
+    qa_cnt = {"js": 0, "api": 0, "slow": 0}
+    try:
+        evs = webapp_app.get_diag_snapshot(80)
+        qa_cnt["js"] = sum(1 for e in evs if str(e.get("kind", "")).startswith("JS_"))
+        qa_cnt["api"] = sum(1 for e in evs if e.get("kind") == "API_ERR")
+        qa_cnt["slow"] = sum(1 for e in evs if e.get("kind") == "SLOW_API")
+    except Exception:
+        pass
+    st_lbl = f"🟢 Active ({st['masked']})" if st["configured"] else "🔴 Not Set"
+    rich_h = (
+        "<p><b>🤖 AI &amp; AUTO-QA CONTROL CENTER</b></p>"
+        "<table>"
+        "<tr><th><b>Item</b></th><th><b>Status</b></th></tr>"
+        f"<tr><td>Gemini API Key</td><td><b>{html.escape(st_lbl)}</b></td></tr>"
+        f"<tr><td>AI Usage Today</td><td><b>{st['calls_today']} calls · {st['tokens_today']:,} tokens</b></td></tr>"
+        f"<tr><td>Model</td><td><b>{html.escape(st['last_model'])}</b></td></tr>"
+        f"<tr><td>Captured Bugs</td><td><b>JS: {qa_cnt['js']} · API: {qa_cnt['api']} · Slow: {qa_cnt['slow']}</b></td></tr>"
+        f"<tr><td>Last AI Error</td><td><b>{html.escape(st['last_err'] or 'None ✅')}</b></td></tr>"
+        "</table>"
+    )
+    fb_h = (
+        "<b>🤖 AI &amp; AUTO-QA CONTROL CENTER</b>\n"
+        f"<blockquote><b>"
+        f"Key: {html.escape(st_lbl)}\n"
+        f"Usage Today: {st['calls_today']} calls · {st['tokens_today']:,} tokens\n"
+        f"Model: {html.escape(st['last_model'])}\n"
+        f"Captured Bugs: JS {qa_cnt['js']} · API {qa_cnt['api']} · Slow {qa_cnt['slow']}\n"
+        f"Last AI Error: {html.escape(st['last_err'] or 'None ✅')}"
+        f"</b></blockquote>"
+    )
+    kb = InlineKeyboardMarkup([
+        [styled_btn("🧪 Run Full Auto-QA + AI Report", callback_data="cfg:ai_diag", style="success")],
+        [styled_btn("🔑 Set / Change AI Key", callback_data="cfg:ai_setkey", style="primary"),
+         styled_btn("🔄 Refresh", callback_data="cfg:ai_menu", style="primary")],
+        [styled_btn("🗑️ Clear AI Key", callback_data="cfg:ai_clearkey", style="danger"),
+         styled_btn("⬅️ Settings", callback_data="menu:settings", style="primary")],
+    ])
+    return rich_h, fb_h, kb
+
+
 def _get_gemini_api_key(db=None) -> str:
     val = ""
     if db is not None:
@@ -9959,9 +10065,12 @@ async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str) -> dict
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
                 r = await cli.post(url, json=payload, headers={"x-goog-api-key": api_key})
                 if r.status_code != 200:
-                    last_err = f"HTTP {r.status_code}"
+                    last_err = f"HTTP {r.status_code}: {r.text[:90]}"
+                    _record_gemini_usage(0, mdl, last_err)
                     continue
                 data = r.json()
+                _tok = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
+                _record_gemini_usage(_tok, mdl, "")
                 txt = (
                     data.get("candidates", [{}])[0]
                     .get("content", {})
@@ -10059,6 +10168,8 @@ async def _run_ai_diag_summary(report_json: str, api_key: str) -> str:
                 if r.status_code != 200:
                     continue
                 data = r.json()
+                _tok = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
+                _record_gemini_usage(_tok, mdl, "")
                 txt = (
                     data.get("candidates", [{}])[0]
                     .get("content", {})
@@ -10074,10 +10185,12 @@ async def _run_ai_diag_summary(report_json: str, api_key: str) -> str:
 
 async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    _msg_obj = update.effective_message
     if not _is_admin(chat_id):
-        await update.message.reply_text("<b>🔒 Admin only command.</b>", parse_mode=ParseMode.HTML)
+        if _msg_obj:
+            await _msg_obj.reply_text("<b>🔒 Admin only command.</b>", parse_mode=ParseMode.HTML)
         return
-    st_msg = await update.message.reply_text("<b>🧪 Auto-QA Diagnostics chal raha hai (DB · Search · Errors · Timings)…</b>", parse_mode=ParseMode.HTML)
+    st_msg = await _msg_obj.reply_text("<b>🧪 Auto-QA Diagnostics chal raha hai (DB · Search · Errors · Timings)…</b>", parse_mode=ParseMode.HTML)
 
     checks = {}
     g_key = ""
