@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v50 · 18 Dec 2026 · 07:55 PM IST
+# DMRX ALERT | bot.py | v51 · 18 Dec 2026 · 08:00 PM IST
 import asyncio
 import time
 import csv
@@ -10151,14 +10151,36 @@ def _fmt_pbar(pct: int, stage: str) -> str:
 _GEMINI_VISION_SEM = asyncio.Semaphore(4)
 
 
+def _prep_tag_image_fast(image_bytes: bytes, mime_type: str = "image/jpeg"):
+    """Lightly compresses/resizes tag image to max 800px JPEG for faster Gemini Vision OCR without blurring ART digits."""
+    try:
+        import io as _io
+        from PIL import Image as _PILImage, ImageOps as _PILOps
+        im = _PILImage.open(_io.BytesIO(image_bytes))
+        im = _PILOps.exif_transpose(im).convert("RGB")
+        w, h = im.size
+        max_side = 800
+        if max(w, h) > max_side:
+            im.thumbnail((max_side, max_side))
+        buf = _io.BytesIO()
+        im.save(buf, format="JPEG", quality=82, optimize=True)
+        return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return image_bytes, (mime_type or "image/jpeg")
+
+
 async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str, mime_type: str = "image/jpeg") -> dict:
     import base64
-    b64 = base64.b64encode(image_bytes).decode("ascii")
-    prompt = 'Extract ONLY the 9-12 digit ART/Article number from this tag. Reply JSON: {"art_no":"<digits>"}'
+    opt_bytes, opt_mime = _prep_tag_image_fast(image_bytes, mime_type)
+    b64 = base64.b64encode(opt_bytes).decode("ascii")
+    prompt = (
+        "Look ONLY next to the label 'ART:' (above the barcode on the right side of this tag). "
+        "Do NOT read the address, barcode, MRP, size, or other text. "
+        "Reply ONLY with the 9-to-12 digits printed right after 'ART:' (example: 443118128009)."
+    )
     base_gen = {
         "temperature": 0.0,
-        "maxOutputTokens": 120,
-        "responseMimeType": "application/json",
+        "maxOutputTokens": 40,
     }
     def _make_payload(with_no_think: bool) -> dict:
         gc = dict(base_gen)
@@ -10168,7 +10190,7 @@ async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str, mime_ty
             "contents": [{
                 "parts": [
                     {"text": prompt},
-                    {"inline_data": {"mime_type": mime_type or "image/jpeg", "data": b64}},
+                    {"inline_data": {"mime_type": opt_mime, "data": b64}},
                 ]
             }],
             "generationConfig": gc,
@@ -10178,7 +10200,7 @@ async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str, mime_ty
     queue = list(_GEMINI_DEFAULT_MODELS[:2])
     discovered = False
     last_err = ""
-    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0)) as cli:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=6.0)) as cli:
         while queue:
             mdl = queue.pop(0)
             if mdl in tried:
@@ -10203,19 +10225,13 @@ async def _extract_tag_art_with_gemini(image_bytes: bytes, api_key: str, mime_ty
                     _tok = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
                     _record_gemini_usage(_tok, mdl, "")
                     txt = _extract_gemini_text(data)
-                    m = re.search(r"\{[\s\S]*?\}", txt)
+                    m = re.search(r"\b([4-7]\d{8,11})\b", txt)
                     if m:
-                        try:
-                            parsed = json.loads(m.group(0))
-                            raw_art = re.sub(r"\D", "", str(parsed.get("art_no") or ""))
-                            if re.match(r"^[4-7]\d{8,11}$", raw_art):
-                                return {"art_no": raw_art}
-                        except Exception:
-                            pass
-                    m2 = re.search(r"\b([4-7]\d{8,11})\b", txt)
-                    if m2:
-                        return {"art_no": m2.group(1)}
-                    return {"art_no": "", "error": "Tag par number clear nahi dikha."}
+                        return {"art_no": m.group(1)}
+                    raw_d = re.sub(r"\D", "", txt)
+                    if re.match(r"^[4-7]\d{8,11}$", raw_d):
+                        return {"art_no": raw_d}
+                    return {"art_no": "", "error": "Tag par ART number clear nahi dikha."}
                 except Exception as exc:
                     last_err = (str(exc) or type(exc).__name__)[:80]
                     break
