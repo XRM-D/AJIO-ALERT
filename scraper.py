@@ -1273,11 +1273,11 @@ async def _fetch_via_scraperapi(
     # LIVE SUB-4s FAST-LANE: Ajio blocks standard tier (Akamai) 99% of the time;
     # start with scraperapi_in_premium_json (or last winning tier) FIRST with generous 25s ceiling (returns in 2-4s normally, never false-timeouts!).
     _fast_pdp = globals().get("_AJIO_PDP_FAST_TIER")
-    _pref_lbl = _fast_pdp[1] if (_fast_pdp and (time.time() - _fast_pdp[0]) < 1800) else "scraperapi_in_premium_json"
+    _pref_lbl = _fast_pdp[1] if (_fast_pdp and (time.time() - _fast_pdp[0]) < 1800) else "scraperapi_in_premium_html"
     _prio_map = {
         _pref_lbl: 0,
-        "scraperapi_in_premium_json": 1,
-        "scraperapi_in_premium_html": 2,
+        "scraperapi_in_premium_html": 1,
+        "scraperapi_in_premium_json": 2,
         "scraperapi_in_json": 3,
         "scraperapi_in_account_json": 4,
     }
@@ -1615,7 +1615,7 @@ async def fetch_ajio_product(
             res["visited_url"] = f"https://www.ajio.com/api/p/{sku}"
             res["api_key_masked"] = f"Proxy {mask_proxy_label(px)}"
             res["fetch_method"] = "proxy_pool"
-            if verify_cart and res.get("first_in_stock_variant_sku"):
+            if verify_cart and proxy_pool and res.get("first_in_stock_variant_sku"):
                 try:
                     cv = await asyncio.wait_for(
                         verify_ajio_cart_coupons(res["first_in_stock_variant_sku"], int(res["current_price"]), proxies=proxy_pool, cookies=cookies),
@@ -1655,7 +1655,7 @@ async def fetch_ajio_product(
                     asyncio.create_task(_bg_reconcile_ajio())
                 except Exception:
                     pass
-            if verify_cart and res.get("first_in_stock_variant_sku"):
+            if verify_cart and proxy_pool and res.get("first_in_stock_variant_sku"):
                 try:
                     cv = await asyncio.wait_for(
                         verify_ajio_cart_coupons(res["first_in_stock_variant_sku"], int(res["current_price"]), proxies=proxy_pool, cookies=cookies),
@@ -1676,7 +1676,7 @@ async def fetch_ajio_product(
         res["visited_url"] = f"https://www.ajio.com/api/p/{sku}"
         res["api_key_masked"] = "Direct"
         res["fetch_method"] = "ajio_direct_json"
-        if verify_cart and res.get("first_in_stock_variant_sku"):
+        if verify_cart and proxy_pool and res.get("first_in_stock_variant_sku"):
             try:
                 cv = await asyncio.wait_for(
                     verify_ajio_cart_coupons(res["first_in_stock_variant_sku"], int(res["current_price"]), proxies=proxy_pool, cookies=cookies),
