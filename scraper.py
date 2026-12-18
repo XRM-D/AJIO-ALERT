@@ -1865,6 +1865,7 @@ def _matches_strict_query(query: str, brand: str, title: str, color: str, brick:
     if not core_tokens:
         return True
 
+    hay_words = set(re.findall(r"[a-z0-9]+", hay))
     for tok in core_tokens:
         stem = tok[:-1] if (len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss")) else tok
         if tok == "beanies":
@@ -1881,6 +1882,11 @@ def _matches_strict_query(query: str, brand: str, title: str, color: str, brick:
             continue
         if re.search(rf"(?<![a-z0-9]){re.escape(stem)}[a-z0-9]*", hay):
             continue
+        # 1-char typo tolerance for brand/non-category words >= 5 chars (e.g. "netplat" -> "netplay")
+        if len(stem) >= 5 and syn_key not in _SEARCH_SYNONYMS and stem not in ("shirt", "tshirt", "kurta", "kurti", "saree", "dress", "skirt", "jeans"):
+            from difflib import SequenceMatcher
+            if any(len(w) >= 4 and abs(len(w) - len(stem)) <= 2 and SequenceMatcher(None, stem, w).ratio() >= 0.80 for w in hay_words):
+                continue
         return False
 
     return True
@@ -1933,11 +1939,10 @@ def _parse_ajio_search_json(
 
         if price <= 0:
             continue
-        eff_p = offer_price if (0 < offer_price < price) else price
         in_price_range = True
-        if min_price > 0 and price < min_price and eff_p < min_price:
+        if min_price > 0 and price < min_price:
             in_price_range = False
-        if max_price > 0 and price > max_price and eff_p > max_price:
+        if max_price > 0 and price > max_price:
             in_price_range = False
 
         disc_pct = _parse_int(prod.get("discountPercent"))
@@ -2041,16 +2046,6 @@ def _parse_ajio_search_json(
         }
         if strict_ok and in_price_range:
             items.append(item_obj)
-        elif gender_ok and in_price_range:
-            relaxed_items.append(item_obj)
-        elif gender_ok:
-            fallback_items.append(item_obj)
-
-    if not items:
-        if relaxed_items:
-            items = relaxed_items
-        elif fallback_items:
-            items = fallback_items
 
     all_scanned_prices = []
     for prod in raw_products:
@@ -2200,14 +2195,18 @@ async def search_ajio_products(
         if bs:
             facet_parts.append(f"brand:{bs}")
 
+    # Ajio's prce-asc returns ₹80 briefs/socks/polo t-shirts before actual shirts/jackets.
+    # Query Ajio with 'relevance' so pages 0-2 contain actual matching products, then sort locally by eff_sort.
+    api_sort = "relevance" if eff_sort == "prce-asc" else eff_sort
+
     def _build_url(pg_num: int) -> str:
         qp: Dict[str, Any] = {
             "fields": "SITE",
             "currentPage": pg_num,
             "pageSize": eff_ps,
             "format": "json",
-            "query": f"{q_clean}:{eff_sort}",
-            "sortBy": eff_sort,
+            "query": f"{q_clean}:{api_sort}",
+            "sortBy": api_sort,
             "gridColumns": 3,
             "advfilter": "true",
             "platform": "Desktop",
@@ -2346,6 +2345,14 @@ async def search_ajio_products(
                     pages_fetched += 1
 
     merged = _merge_ajio_search_pages(pages_collected) if len(pages_collected) > 1 else first_parsed
+    for _it in (merged.get("items") or []):
+        _it.pop("_in_range", None)
+    if eff_sort == "prce-asc":
+        merged["items"].sort(key=lambda x: x.get("price", 0))
+    elif eff_sort == "prce-desc":
+        merged["items"].sort(key=lambda x: -x.get("price", 0))
+    elif eff_sort == "discount-desc":
+        merged["items"].sort(key=lambda x: (-x.get("discount_pct", 0), x.get("price", 0)))
     next_page = eff_start + pages_fetched
     merged["source"] = win_backend["label"]
     merged["credits_used"] = total_credits

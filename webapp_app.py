@@ -2146,8 +2146,49 @@ function renderDetailSheet(resetScroll = false) {
 }
 
 /* ==================== 2. AJIO SEARCH TAB ==================== */
+const SEARCH_PRICE_PRESETS = [
+  { l: 'Any ₹', lo: '', hi: '' },
+  { l: 'Under ₹400', lo: '', hi: '400' },
+  { l: 'Under ₹500', lo: '', hi: '500' },
+  { l: 'Under ₹600', lo: '', hi: '600' },
+  { l: 'Under ₹700', lo: '', hi: '700' },
+  { l: 'Under ₹800', lo: '', hi: '800' },
+  { l: 'Under ₹900', lo: '', hi: '900' },
+  { l: 'Under ₹1200', lo: '', hi: '1200' },
+  { l: '₹1000+', lo: '1000', hi: '' },
+];
+
+function getSmartSizes(q) {
+  const ql = String(q || '').toLowerCase();
+  if (/\b(shoes?|sneakers?|sandals?|slippers?|sliders?|boots?|loafers?|clogs?|chappals?|footwear|trainers?|runners?|crocs|heels?|flats?)\b/.test(ql)) {
+    return { tag: '👟 Shoes', list: [['Any',''],['UK 6','6'],['UK 7','7'],['UK 8','8'],['UK 9','9'],['UK 10','10'],['UK 11','11']] };
+  }
+  if (/\b(jeans?|denims?|trousers?|pants?|chinos?|cargos?|joggers?|shorts?|pyjamas?|pajamas?|track\s*pants?|bottoms?)\b/.test(ql)) {
+    return { tag: '👖 Waist', list: [['Any',''],['28','28'],['30','30'],['32','32'],['34','34'],['36','36'],['38','38'],['40','40']] };
+  }
+  if (/\bshirts?\b/.test(ql) && !/\b(t[\s-]?shirts?|polos?|sweatshirts?)\b/.test(ql)) {
+    return { tag: '👔 Shirt', list: [['Any',''],['S (38)','38'],['M (39)','39'],['M/L (40)','40'],['L (42)','42'],['XL (44)','44'],['XXL (46)','46']] };
+  }
+  if (/\b(kids?|boys?|girls?|baby|toddler|junior)\b/.test(ql)) {
+    return { tag: '🧒 Kids', list: [['Any',''],['2-3Y','2-3Y'],['4-5Y','4-5Y'],['6-7Y','6-7Y'],['8-9Y','8-9Y'],['10-11Y','10-11Y'],['12-13Y','12-13Y']] };
+  }
+  if (/\b(caps?|beanies?|hats?|bags?|backpacks?|wallets?|belts?|watches?|sunglass\w*|perfumes?|socks?|towels?|bedsheets?)\b/.test(ql)) {
+    return { tag: '🎒 Size', list: [['Any',''],['Free Size','FS']] };
+  }
+  return { tag: '👕 Size', list: [['Any',''],['XS','XS'],['S','S'],['M','M'],['L','L'],['XL','XL'],['XXL','XXL'],['3XL','3XL']] };
+}
+
+function renderSearchSizeChips(q) {
+  const cfg = getSmartSizes(q);
+  const cur = String(S.ssz || '').trim().toUpperCase();
+  return `<span class="chip" style="pointer-events:none;opacity:.75;border-style:dashed">${cfg.tag}</span>` +
+    cfg.list.map(([lbl, val]) => `<button class="chip ${cur === val.toUpperCase() ? 'on' : ''}" data-act="setSearchSize" data-szval="${esc(val)}">${esc(lbl)}</button>`).join('');
+}
+
 function viewSearch() {
   const sr = S.sres;
+  const curMin = String(S.smin || '').trim();
+  const curMax = String(S.smax || '').trim();
   return `
     <div class="card">
       <div class="chead">
@@ -2155,13 +2196,19 @@ function viewSearch() {
         ${sr ? `<span class="mpill">${sr.items.length}/${sr.total_scanned} · ${sr.elapsed_s}s</span>` : '<span class="mpill">Live API</span>'}
       </div>
       <div class="irow">
-        <input class="inp" id="sqInp" placeholder="e.g. PERFORMAX jacket, Nike shoes..." value="${esc(S.sq)}">
+        <input class="inp" id="sqInp" placeholder="e.g. Netplay shirt, Levis jeans, Nike shoes..." value="${esc(S.sq)}">
         <button class="btn pri" style="width:78px;flex-shrink:0" data-act="runAjioSearch" ${S.sloading ? 'disabled' : ''}>${S.sloading ? '...' : 'Search'}</button>
       </div>
       <div class="brow c3">
         <input class="inp" id="sminInp" type="number" placeholder="Min ₹" value="${esc(S.smin)}">
         <input class="inp" id="smaxInp" type="number" placeholder="Max ₹" value="${esc(S.smax)}">
-        <input class="inp" id="sszInp" placeholder="Size (M, 9)" value="${esc(S.ssz)}">
+        <input class="inp" id="sszInp" placeholder="Size (M, 39, 9)" value="${esc(S.ssz)}">
+      </div>
+      <div class="chips" style="margin-top:6px">
+        ${SEARCH_PRICE_PRESETS.map(pr => `<button class="chip ${curMin === pr.lo && curMax === pr.hi ? 'on' : ''}" data-act="setSearchPrice" data-pmin="${pr.lo}" data-pmax="${pr.hi}">${pr.l}</button>`).join('')}
+      </div>
+      <div class="chips" id="szChipsRow" style="margin-top:5px">
+        ${renderSearchSizeChips(S.sq)}
       </div>
       <div class="brow c2">
         <select class="sel" id="ssortSel">
@@ -2176,7 +2223,7 @@ function viewSearch() {
         </div>
       ` : ''}
     </div>
-    ${S.sloading ? '<div class="empty">Searching Ajio live catalog...</div>' : !sr ? '<div class="empty">Keyword daalke <b>Search</b> dabao.</div>' : !sr.items.length ? '<div class="empty">Koi item match nahi hua. Filter loose karke try karo.</div>' : `
+    ${S.sloading ? '<div class="empty">Searching Ajio live catalog...</div>' : !sr ? '<div class="empty">Keyword daalke <b>Search</b> dabao.</div>' : !sr.items.length ? '<div class="empty">Is exact filter (Word + Price + Size) me koi item nahi mila. Price ya Size change karke try karo.</div>' : `
       ${sr.relaxed ? `<div class="card" style="padding:7px 10px;border-color:var(--warn);font-size:11px;color:var(--warn)">⚡ Exact filter range me 0 mila — closest ${sr.items.length} Ajio results dikha rahe hain.</div>` : ''}
       ${sr.items.map((it, idx) => `
         <div class="dcard" style="cursor:default">
@@ -2591,6 +2638,21 @@ document.addEventListener('input', (e) => {
   if (e.target.id === 'ssortSel') { S.ssort = e.target.value; if (S.sres) applySearchFilters(true); }
 });
 
+document.addEventListener('input', (e) => {
+  if (e.target && e.target.id === 'sqInp') {
+    S.sq = e.target.value;
+    const row = document.getElementById('szChipsRow');
+    if (row) row.innerHTML = renderSearchSizeChips(S.sq);
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target && e.target.id === 'sqInp') {
+    S.sbrand = '';
+    runAjioSearch(0);
+  }
+});
+
 document.addEventListener('click', async (e) => {
   const nav = e.target.closest('[data-nav]');
   if (nav) {
@@ -2998,6 +3060,17 @@ document.addEventListener('click', async (e) => {
     }
 
     if (act === 'toggleSearchCpn') { S.scpn = !S.scpn; if (S.sres) applySearchFilters(true); else renderMain(); return; }
+    if (act === 'setSearchPrice') {
+      S.smin = actEl.dataset.pmin || '';
+      S.smax = actEl.dataset.pmax || '';
+      if (S.sres) applySearchFilters(true); else renderMain();
+      return;
+    }
+    if (act === 'setSearchSize') {
+      S.ssz = actEl.dataset.szval || '';
+      if (S.sres) applySearchFilters(true); else renderMain();
+      return;
+    }
     if (act === 'runAjioSearch') { S.sbrand = ''; await runAjioSearch(0); return; }
     if (act === 'loadMoreAjio') { await runAjioSearch((S.sres && S.sres.next_page) || 1); return; }
     if (act === 'trackUrl') {
@@ -3163,28 +3236,17 @@ function applySearchFilters(doRender = true) {
   const baseList = [...(S.sresAll || S.sres.items || [])];
   let list = baseList.filter(it => {
     const pr = Number(it.price || 0);
-    const py = Number(it.pay || pr);
-    if (minP > 0 && pr < minP && py < minP) return false;
-    if (maxP > 0 && pr > maxP && py > maxP) return false;
+    if (minP > 0 && pr < minP) return false;
+    if (maxP > 0 && pr > maxP) return false;
     if (brandF && String(it.brand || '').trim().toLowerCase() !== brandF) return false;
     if (S.scpn && !(Number(it.sav || 0) > 0 || (it.coupon && String(it.coupon).trim()))) return false;
     if (wantSz.length && (it.sizes || []).length) {
-      const szU = it.sizes.map(s => String(s).toUpperCase());
-      if (!wantSz.some(ws => szU.includes(ws))) return false;
+      const szU = it.sizes.map(s => String(s).toUpperCase().replace(/^(?:UK|IND|US)\s*/, '').trim());
+      if (!wantSz.some(ws => szU.includes(ws.replace(/^(?:UK|IND|US)\s*/, '').trim()))) return false;
     }
     return true;
   });
-  let relaxed = false;
-  // Never wipe out backend fallback results to 0 when user only filtered by price/size!
-  if (!list.length && baseList.length) {
-    list = baseList.filter(it => {
-      if (brandF && String(it.brand || '').trim().toLowerCase() !== brandF) return false;
-      if (S.scpn && !(Number(it.sav || 0) > 0 || (it.coupon && String(it.coupon).trim()))) return false;
-      return true;
-    });
-    if (!list.length) list = [...baseList];
-    relaxed = true;
-  }
+  const relaxed = false;
   if (S.ssort === 'prce-asc') list.sort((a, b) => Number(a.price || 0) - Number(b.price || 0));
   else if (S.ssort === 'prce-desc') list.sort((a, b) => Number(b.price || 0) - Number(a.price || 0));
   else if (S.ssort === 'discount-desc') list.sort((a, b) => (Number(b.off || 0) - Number(a.off || 0)) || (Number(a.price || 0) - Number(b.price || 0)));
