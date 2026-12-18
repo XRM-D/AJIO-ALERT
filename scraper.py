@@ -71,7 +71,7 @@ def _get_http_client() -> httpx.AsyncClient:
     global _SHARED_CLIENT
     if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed:
         _SHARED_CLIENT = httpx.AsyncClient(
-            timeout=httpx.Timeout(18.0, connect=5.0),
+            timeout=httpx.Timeout(30.0, connect=6.0),
             follow_redirects=True,
             limits=httpx.Limits(max_connections=50, max_keepalive_connections=25),
         )
@@ -1270,17 +1270,24 @@ async def _fetch_via_scraperapi(
         ("scraperapi_in_premium_html", {"api_key": scraperapi_key, "url": resolved_url, "country_code": "in", "device_type": "desktop", "premium": "true"}, False),
     ])
 
-    # LIVE TURBO FAST-LANE: hit last winning tier FIRST (remembered 20m) so we never waste 10-45s on Akamai-blocked standard tier!
+    # LIVE SUB-4s FAST-LANE: Ajio blocks standard tier (Akamai) 99% of the time;
+    # start with scraperapi_in_premium_json (or last winning tier) FIRST with generous 25s ceiling (returns in 2-4s normally, never false-timeouts!).
     _fast_pdp = globals().get("_AJIO_PDP_FAST_TIER")
-    if _fast_pdp and (time.time() - _fast_pdp[0]) < 1200:
-        _win_lbl = _fast_pdp[1]
-        attempts.sort(key=lambda x: 0 if x[0] == _win_lbl else 1)
+    _pref_lbl = _fast_pdp[1] if (_fast_pdp and (time.time() - _fast_pdp[0]) < 1800) else "scraperapi_in_premium_json"
+    _prio_map = {
+        _pref_lbl: 0,
+        "scraperapi_in_premium_json": 1,
+        "scraperapi_in_premium_html": 2,
+        "scraperapi_in_json": 3,
+        "scraperapi_in_account_json": 4,
+    }
+    attempts.sort(key=lambda x: _prio_map.get(x[0], 5))
 
     _tier_timeouts = {
-        "scraperapi_in_json": 9.0,
-        "scraperapi_in_account_json": 9.0,
-        "scraperapi_in_premium_json": 13.0,
-        "scraperapi_in_premium_html": 15.0,
+        "scraperapi_in_premium_json": 25.0,
+        "scraperapi_in_premium_html": 25.0,
+        "scraperapi_in_json": 12.0,
+        "scraperapi_in_account_json": 12.0,
     }
     last_err = ""
     credits_spent = 0
@@ -1368,7 +1375,7 @@ async def _fetch_via_ajio_api(
     if cookie_header:
         headers["Cookie"] = cookie_header
 
-    client_kwargs: Dict[str, Any] = {"timeout": 9.0 if proxy_url else 15.0, "follow_redirects": True}
+    client_kwargs: Dict[str, Any] = {"timeout": 4.0 if proxy_url else 8.0, "follow_redirects": True}
     if proxy_url:
         client_kwargs["proxy"] = proxy_url
 
@@ -1583,7 +1590,7 @@ async def fetch_ajio_product(
     proxy_url: str = "",
     scraperapi_keys: Optional[List[str]] = None,
     proxies: Optional[List[str]] = None,
-    verify_cart: bool = True,
+    verify_cart: bool = False,
 ) -> Dict[str, Any]:
     t0 = time.time()
     key_list = _rotate_keys(list(scraperapi_keys or []) + ([scraperapi_key] if scraperapi_key else []))
@@ -2314,8 +2321,8 @@ async def search_ajio_products(
 
     # 1. Fetch first page (or ALL pages in parallel when fast tier is warm!) for minimum live latency
     _tiers = [
-        ("sapi_ajio_search", {"country_code": "in", "device_type": "desktop"}, 8.5),
-        ("sapi_ajio_search_prem", {"country_code": "in", "device_type": "desktop", "premium": "true"}, 12.0),
+        ("sapi_ajio_search", {"country_code": "in", "device_type": "desktop"}, 12.0),
+        ("sapi_ajio_search_prem", {"country_code": "in", "device_type": "desktop", "premium": "true"}, 22.0),
     ]
     _last_m = globals().get("_AJIO_SEARCH_FAST_TIER")
     if _last_m and (time.time() - _last_m[0]) < 900 and _last_m[1] == "sapi_ajio_search_prem":
