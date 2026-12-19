@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_views.py | v62 · 19 Dec 2026 · 06:55 AM IST
+# DMRX ALERT | webapp_views.py | v63 · 19 Dec 2026 · 07:35 AM IST
 """
 DMRX ALERT — Zero-OOM Dark-Mode Telegram Mini-App Views (Pure Stdlib)
 Serves:
@@ -55,6 +55,92 @@ _BH_DESKTOP_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-IN,en;q=0.9",
 }
+
+_BH_MOBILE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-IN,en;q=0.9",
+    "Referer": "https://buyhatke.com/",
+}
+_BH_API_BLOCKED_UNTIL = 0.0
+
+
+def _extract_bh_pos_pid(clean_u: str) -> List[Tuple[int, str, str]]:
+    """Extracts (site_pos, store_pid, url_slug) candidates for fast direct productData lookup."""
+    u = (clean_u or "").strip()
+    if not u:
+        return []
+    low = u.lower()
+    out: List[Tuple[int, str, str]] = []
+    if "ajio.com" in low:
+        m = re.search(r"/p/([A-Za-z0-9_-]+)", u)
+        if m:
+            sku = m.group(1)
+            out.append((2191, sku, "ajio"))
+            out.append((8975, sku, "ajio"))
+    elif "amazon." in low:
+        m = re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})", u, re.I)
+        if m:
+            out.append((63, m.group(1).upper(), "amazon"))
+    elif "flipkart.com" in low:
+        qs = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(u).query))
+        pid = (qs.get("pid") or "").strip()
+        if pid:
+            out.append((2, pid, "flipkart"))
+    elif "myntra.com" in low:
+        m = re.search(r"/(\d{5,12})(?:/buy)?(?:[/?#]|$)", u)
+        if m:
+            out.append((111, m.group(1), "myntra"))
+    return out
+
+
+def _parse_bh_productdata_json(payload: dict, slug: str, fallback_pos: int) -> Tuple[str, Dict[str, object], Dict[int, int]]:
+    """Parses productData JSON into (canon_url, stats_dict, quarterly_backup_pts)."""
+    if not isinstance(payload, dict) or int(payload.get("status") or 0) != 1:
+        return "", {}, {}
+    d = payload.get("data")
+    if not isinstance(d, dict) or not d:
+        return "", {}, {}
+
+    def _int_pos(v) -> int:
+        try:
+            iv = int(round(float(v)))
+            return iv if 1 <= iv <= 5_000_000 else 0
+        except Exception:
+            return 0
+
+    site_pos = _int_pos(d.get("site_pos")) or fallback_pos
+    internal_pid = str(d.get("internalPid") or "").strip()
+    canon_url = ""
+    if internal_pid and internal_pid.isdigit() and site_pos:
+        canon_url = f"https://buyhatke.com/{slug}-price-in-india-{site_pos}-{internal_pid}"
+
+    atl = _int_pos(d.get("min")) or _int_pos(d.get("min6"))
+    ath = _int_pos(d.get("maxall"))
+    avg = _int_pos(d.get("avg")) or _int_pos(d.get("yearavg")) or _int_pos(d.get("avg1mon"))
+    stats_out = {"atl": atl, "ath": ath, "avg": avg, "points": [], "compare": []}
+
+    q_pts: Dict[int, int] = {}
+    q_month_map = {1: 2, 2: 5, 3: 8, 4: 11}
+    for k, v in d.items():
+        m = re.fullmatch(r"(20\d{2})_([1-4])", str(k))
+        if m:
+            yr, qtr = int(m.group(1)), int(m.group(2))
+            pv = _int_pos(v)
+            if pv > 0:
+                try:
+                    ts_ms = int(datetime(yr, q_month_map[qtr], 15, tzinfo=timezone.utc).timestamp() * 1000)
+                    q_pts[ts_ms] = pv
+                except Exception:
+                    pass
+    cur_p = _int_pos(d.get("cur_price"))
+    if cur_p > 0 and q_pts:
+        q_pts[int(time.time() * 1000)] = cur_p
+
+    return canon_url, stats_out, q_pts
 
 _STRIP_QS_KEYS = {
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
@@ -890,7 +976,7 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
       - T4: ScraperAPI JS Render (5 cr, 22s, render=true, Highcharts SVG fallback)
       Adaptive fast-lane remembers the working tier for 30m so subsequent opens load in ~3-8s.
     """
-    global _BH_DIRECT_BLOCKED_UNTIL, _BH_BEST_TIER
+    global _BH_DIRECT_BLOCKED_UNTIL, _BH_API_BLOCKED_UNTIL, _BH_BEST_TIER
 
     raw_u = (product_url or "").strip()
     clean_u = _clean_product_url_for_history(raw_u)
@@ -941,6 +1027,7 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
         seen_c: set = set()
 
         entry_url = _safe_bh_entry_url(clean_u)
+        t0_tag = "skip"
         t1_tag = "skip"
         t2_tag = "-"
         t3_tag = "-"
@@ -948,6 +1035,7 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
         last_len = 0
         has_pd = False
         canon_url = ""
+        q_backup_pts: Dict[int, int] = {}
 
         def _merge(parsed: Dict[str, object]) -> None:
             for p in (parsed.get("points") or []):
@@ -987,45 +1075,82 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
             _extract_canon(body, final_u)
             _merge(_parse_buyhatke_html(body))
 
-        # --- T1: Direct httpx GET (0 credits, 6s; auto-skipped for 30m if blocked) ---
-        if time.time() >= _BH_DIRECT_BLOCKED_UNTIL:
+        # --- T0: Ultra-fast 0-credit Direct productData JSON + Canonical Mobile SSR (~1-4s) ---
+        _t0_cands = _extract_bh_pos_pid(clean_u)
+        if _t0_cands and time.time() >= _BH_API_BLOCKED_UNTIL:
+            _api_hdrs = {**_BH_MOBILE_HEADERS, "Accept": "application/json,text/plain,*/*;q=0.8"}
+            for _pos_id, _spid, _slug in _t0_cands:
+                try:
+                    _api_u = f"https://buyhatke.com/api/productData?pos={_pos_id}&pid={urllib.parse.quote(_spid, safe='')}"
+                    _st0, _, _b0, _ = _httpx_get_text(_api_u, headers=_api_hdrs, timeout=4.0, max_bytes=1_500_000)
+                    t0_tag = str(_st0)
+                    if _st0 == 200 and _b0 and _b0.lstrip().startswith("{"):
+                        _j0 = json.loads(_b0)
+                        _c0, _st_d0, _qp0 = _parse_bh_productdata_json(_j0, _slug, _pos_id)
+                        if _st_d0:
+                            _merge(_st_d0)
+                        if _qp0 and not q_backup_pts:
+                            q_backup_pts = _qp0
+                        if _c0:
+                            canon_url = _c0
+                            break
+                    elif _st0 in (403, 429, 503):
+                        _BH_API_BLOCKED_UNTIL = time.time() + 600.0
+                        break
+                except Exception as _e0:
+                    t0_tag = _short_err(_e0)
+                    break
+
+            # T0b: Fetch canonical price-in-india-<pos>-<internalPid> HTML directly (0 credits, ~3-4s)
+            if canon_url and len(pts_map) < 2 and time.time() >= _BH_DIRECT_BLOCKED_UNTIL:
+                try:
+                    _st0b, _fu0b, _b0b, _ = _httpx_get_text(canon_url, headers=_BH_MOBILE_HEADERS, timeout=7.5, max_bytes=6_000_000)
+                    t0_tag = f"{t0_tag}/{_st0b}"
+                    if _st0b == 200 and _b0b:
+                        _ingest_html(_b0b, _fu0b or canon_url)
+                    elif _st0b in (403, 429, 503, 520, 521, 522, 525):
+                        _BH_DIRECT_BLOCKED_UNTIL = time.time() + 900.0
+                except Exception as _e0b:
+                    t0_tag = f"{t0_tag}/{_short_err(_e0b)}"
+
+        # --- T1: Direct httpx GET fallback (0 credits; skipped if T0 already got full points) ---
+        if len(pts_map) < 2 and time.time() >= _BH_DIRECT_BLOCKED_UNTIL:
             try:
-                st, fu, body, _ = _httpx_get_text(entry_url, headers=_BH_DESKTOP_HEADERS, timeout=2.5, max_bytes=6_000_000)
+                _t1_target = canon_url if "price-in-india-" in canon_url else entry_url
+                st, fu, body, _ = _httpx_get_text(_t1_target, headers=_BH_MOBILE_HEADERS, timeout=4.0, max_bytes=6_000_000)
                 t1_tag = str(st)
                 if st == 200 and body:
                     _ingest_html(body, fu)
-                    if len(pts_map) < 2 and "price-in-india-" in canon_url:
-                        base_u = canon_url.split("?", 1)[0].rstrip("/")
-                        try:
-                            dj_st, _, dj_text, _ = _httpx_get_text(f"{base_u}/__data.json", headers={**_BH_DESKTOP_HEADERS, "Accept": "application/json,*/*;q=0.8"}, timeout=5.0)
-                            if dj_st == 200 and dj_text.lstrip().startswith("{"):
-                                _merge(_parse_buyhatke_html(dj_text))
-                        except Exception:
-                            pass
                 elif st in (403, 429, 503, 520, 521, 522, 525):
                     if fu:
                         _extract_canon(body or "", fu)
-                    _BH_DIRECT_BLOCKED_UNTIL = time.time() + 1800.0
+                    _BH_DIRECT_BLOCKED_UNTIL = time.time() + 900.0
             except Exception as exc:
                 t1_tag = _short_err(exc)
-                _BH_DIRECT_BLOCKED_UNTIL = time.time() + 1800.0
+                _BH_DIRECT_BLOCKED_UNTIL = time.time() + 900.0
                 logger.info("[HIST] T1 direct failed: %s", exc)
 
         # --- Paid ScraperAPI Cascade (T2: SSR 1cr, T3: Premium SSR 10cr, T4: Render 5cr) ---
         api_keys = _get_active_scraperapi_keys(db) if (allow_paid and len(pts_map) < 2 and db is not None) else []
         if len(pts_map) < 2 and api_keys:
-            if t1_tag == "200" and 15_000 <= last_len <= 120_000 and len(pts_map) < 2:
-                # Direct T1 returned BuyHatke's client-rendered SPA shell -> try render first, keep prem/ssr as fallbacks!
+            if "price-in-india-" in canon_url:
+                # T0a resolved canonical price-in-india URL -> 1-credit Mobile SSR returns full ~187KB HTML in ~2-4s!
                 tiers: List[Tuple[str, Dict[str, str], float]] = [
-                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 28.0),
-                    ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "desktop"}, 10.0),
-                    ("sapi_ssr", {"follow_redirect": "true", "device_type": "desktop"}, 8.0),
+                    ("sapi_ssr", {"follow_redirect": "true", "device_type": "mobile"}, 9.0),
+                    ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "mobile"}, 11.0),
+                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 24.0),
+                ]
+            elif t1_tag == "200" and 15_000 <= last_len <= 120_000 and len(pts_map) < 2:
+                tiers = [
+                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 24.0),
+                    ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "mobile"}, 10.0),
+                    ("sapi_ssr", {"follow_redirect": "true", "device_type": "mobile"}, 8.0),
                 ]
             else:
                 tiers = [
-                    ("sapi_ssr", {"follow_redirect": "true", "device_type": "desktop"}, 9.0),
-                    ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "desktop"}, 12.0),
-                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 28.0),
+                    ("sapi_ssr", {"follow_redirect": "true", "device_type": "mobile"}, 9.0),
+                    ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "mobile"}, 11.0),
+                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 24.0),
                 ]
                 # Adaptive fast-lane: try the last working tier first (30m TTL)
                 if _BH_BEST_TIER[0] and time.time() < _BH_BEST_TIER[1]:
@@ -1092,21 +1217,7 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
                 if len(pts_map) >= 2 or time.monotonic() >= _bh_deadline:
                     break
                 target_u = canon_url if "price-in-india-" in canon_url else entry_url
-                if tname == "sapi_ssr" and "price-in-india-" in canon_url and len(pts_map) < 2 and healthy_keys:
-                    try:
-                        _dj_u0 = canon_url.split("?", 1)[0].rstrip("/") + "/__data.json"
-                        _dj_st0, _, _dj_tx0, _ = _httpx_get_text(
-                            "https://api.scraperapi.com",
-                            params={"api_key": healthy_keys[0], "url": _dj_u0, "follow_redirect": "true"},
-                            timeout=8.0,
-                        )
-                        if _dj_st0 == 200 and _dj_tx0.lstrip().startswith("{"):
-                            _merge(_parse_buyhatke_html(_dj_tx0))
-                            if len(pts_map) >= 2:
-                                _BH_BEST_TIER = ("sapi_ssr", time.time() + 1800.0)
-                                break
-                    except Exception:
-                        pass
+
                 max_real_tries = 2 if tname in ("sapi_ssr", "sapi_render") else 1
                 real_tries = 0
                 for ak in healthy_keys:
@@ -1134,16 +1245,7 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
                         if st_s == 200 and html_s:
                             real_tries += 1
                             _ingest_html(html_s, sa_fin)
-                            # If HTML gave us the canonical URL but no inline predictedData, grab tiny __data.json via ScraperAPI!
-                            if len(pts_map) < 2 and "price-in-india-" in canon_url and tname != "sapi_render":
-                                base_u = canon_url.split("?", 1)[0].rstrip("/")
-                                try:
-                                    dj_params = {"api_key": ak, "url": f"{base_u}/__data.json", "follow_redirect": "true"}
-                                    dj_st, _, dj_txt, _ = _httpx_get_text("https://api.scraperapi.com", params=dj_params, timeout=8.0)
-                                    if dj_st == 200 and dj_txt.lstrip().startswith("{"):
-                                        _merge(_parse_buyhatke_html(dj_txt))
-                                except Exception:
-                                    pass
+
                             if len(pts_map) >= 2 or stats["atl"] > 0:
                                 _BH_BEST_TIER = (tname, time.time() + 1800.0)
                                 break
@@ -1168,8 +1270,12 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
                         logger.info("[HIST] %s failed: %s", tname, exc)
                         continue
 
+        if len(pts_map) < 2 and q_backup_pts:
+            for _qt, _qp in q_backup_pts.items():
+                if _qt not in pts_map:
+                    pts_map[_qt] = _qp
         res = _finalize_history_result(pts_map, stats, comp)
-        diag_str = f"T1:{t1_tag} T2:{t2_tag} T3:{t3_tag} T4:{t4_tag} len:{last_len//1024}k pd:{int(has_pd)} k:{len(api_keys)}"
+        diag_str = f"T0:{t0_tag} T1:{t1_tag} T2:{t2_tag} T3:{t3_tag} T4:{t4_tag} len:{last_len//1024}k pd:{int(has_pd)} k:{len(api_keys)}"
         res["diag"] = diag_str
         logger.info(
             "[HIST] %s pts=%d atl=%d ath=%d avg=%d cmp=%d url=%s",

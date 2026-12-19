@@ -1,4 +1,4 @@
-# DMRX ALERT | scraper.py | v62 · 19 Dec 2026 · 06:55 AM IST
+# DMRX ALERT | scraper.py | v63 · 19 Dec 2026 · 07:35 AM IST
 import logging
 logger = logging.getLogger("scraper")
 import asyncio
@@ -88,6 +88,11 @@ DESKTOP_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36"
 )
+MOBILE_UA = (
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+)
+_AJIO_DIRECT_BLOCKED_UNTIL = 0.0
 
 
 def mask_api_key(key: str) -> str:
@@ -236,14 +241,14 @@ async def resolve_short_url(
     key_list = _rotate_keys(list(scraperapi_keys or []) + ([scraperapi_key] if scraperapi_key else []))
     for eff_sapi in key_list:
         try:
-            async with httpx.AsyncClient(timeout=40.0, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
                 resp = await client.get(
                     "https://api.scraperapi.com",
                     params={
                         "api_key": eff_sapi,
                         "url": url,
                         "country_code": "in",
-                        "device_type": "desktop",
+                        "device_type": "mobile",
                     },
                 )
                 hit = _extract_ajio_pdp_from_blob(str(resp.url)) or _extract_ajio_pdp_from_blob(resp.text or "")
@@ -1254,12 +1259,12 @@ def _extract_preloaded_state(html_text: str) -> Optional[Dict[str, Any]]:
 
 
 async def _fetch_via_scraperapi(
-    sku: str, resolved_url: str, scraperapi_key: str, cookies: List[Dict[str, Any]]
+    sku: str, resolved_url: str, scraperapi_key: str, cookies: List[Dict[str, Any]], deadline_mono: float = 0.0
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     api_url = f"https://www.ajio.com/api/p/{sku}"
     cookie_header = _cookies_to_header(cookies)
     base_headers = {
-        "User-Agent": DESKTOP_UA,
+        "User-Agent": MOBILE_UA,
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "en-IN,en;q=0.9",
         "Referer": resolved_url or "https://www.ajio.com/",
@@ -1267,46 +1272,51 @@ async def _fetch_via_scraperapi(
     if cookie_header:
         base_headers["Cookie"] = cookie_header
 
+    # Mobile UA/device_type passes Ajio Akamai cleanly (~1.6-3s vs 403 on desktop)
     attempts = [
-        ("scraperapi_in_json", {"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "desktop"}, False),
+        ("scraperapi_in_json", {"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "mobile"}, False),
     ]
     if cookie_header:
-        attempts.append(("scraperapi_in_account_json", {"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "desktop", "keep_headers": "true"}, True))
+        attempts.append(("scraperapi_in_account_json", {"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "mobile", "keep_headers": "true"}, True))
     attempts.extend([
-        ("scraperapi_in_premium_json", ({"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "desktop", "premium": "true", "keep_headers": "true"} if cookie_header else {"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "desktop", "premium": "true"}), bool(cookie_header)),
-        ("scraperapi_in_premium_html", {"api_key": scraperapi_key, "url": resolved_url, "country_code": "in", "device_type": "desktop", "premium": "true"}, False),
+        ("scraperapi_in_premium_json", ({"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "mobile", "premium": "true", "keep_headers": "true"} if cookie_header else {"api_key": scraperapi_key, "url": api_url, "country_code": "in", "device_type": "mobile", "premium": "true"}), bool(cookie_header)),
+        ("scraperapi_in_premium_html", {"api_key": scraperapi_key, "url": resolved_url, "country_code": "in", "device_type": "mobile", "premium": "true"}, False),
     ])
 
-    # LIVE SUB-4s FAST-LANE: Ajio blocks standard tier (Akamai) 99% of the time;
-    # start with scraperapi_in_premium_json (or last winning tier) FIRST with generous 25s ceiling (returns in 2-4s normally, never false-timeouts!).
     _fast_pdp = globals().get("_AJIO_PDP_FAST_TIER")
-    _pref_lbl = _fast_pdp[1] if (_fast_pdp and (time.time() - _fast_pdp[0]) < 1800) else "scraperapi_in_premium_html"
+    _pref_lbl = _fast_pdp[1] if (_fast_pdp and (time.time() - _fast_pdp[0]) < 1800) else "scraperapi_in_json"
     _prio_map = {
         _pref_lbl: 0,
-        "scraperapi_in_premium_html": 1,
+        "scraperapi_in_json": 1,
         "scraperapi_in_premium_json": 2,
-        "scraperapi_in_json": 3,
+        "scraperapi_in_premium_html": 3,
         "scraperapi_in_account_json": 4,
     }
     attempts.sort(key=lambda x: _prio_map.get(x[0], 5))
 
     _tier_timeouts = {
-        "scraperapi_in_premium_json": 12.0,
-        "scraperapi_in_premium_html": 15.0,
-        "scraperapi_in_json": 8.0,
-        "scraperapi_in_account_json": 8.0,
+        "scraperapi_in_json": 6.0,
+        "scraperapi_in_account_json": 6.0,
+        "scraperapi_in_premium_json": 9.0,
+        "scraperapi_in_premium_html": 10.0,
     }
+    _key_deadline = time.monotonic() + 16.0
+    if deadline_mono > 0:
+        _key_deadline = min(_key_deadline, deadline_mono)
     last_err = ""
     credits_spent = 0
     client = _get_http_client()
     for label, params, send_hdrs in attempts:
+        _rem = _key_deadline - time.monotonic()
+        if _rem < 2.0:
+            break
         _t_pdp = time.monotonic()
         try:
             resp = await client.get(
                 "https://api.scraperapi.com",
                 params=params,
                 headers=base_headers if send_hdrs else None,
-                timeout=_tier_timeouts.get(label, 12.0),
+                timeout=min(_tier_timeouts.get(label, 8.0), _rem),
             )
             logger.info("[PERF] AJIO_PDP sku=%s tier=%s status=%d ms=%d", sku, label, resp.status_code, int((time.monotonic() - _t_pdp) * 1000))
             if resp.status_code == 401:
@@ -1373,11 +1383,11 @@ async def _fetch_via_scraperapi(
 
 
 async def _fetch_via_ajio_api(
-    sku: str, cookies: List[Dict[str, Any]], proxy_url: str = ""
+    sku: str, cookies: List[Dict[str, Any]], proxy_url: str = "", timeout: float = 0.0
 ) -> Optional[Dict[str, Any]]:
     api_url = f"https://www.ajio.com/api/p/{sku}"
     headers = {
-        "User-Agent": DESKTOP_UA,
+        "User-Agent": MOBILE_UA,
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "en-IN,en;q=0.9",
         "Referer": "https://www.ajio.com/",
@@ -1386,7 +1396,8 @@ async def _fetch_via_ajio_api(
     if cookie_header:
         headers["Cookie"] = cookie_header
 
-    client_kwargs: Dict[str, Any] = {"timeout": 4.0 if proxy_url else 8.0, "follow_redirects": True}
+    _eff_to = timeout if timeout > 0 else (4.0 if proxy_url else 5.0)
+    client_kwargs: Dict[str, Any] = {"timeout": _eff_to, "follow_redirects": True}
     if proxy_url:
         client_kwargs["proxy"] = proxy_url
 
@@ -1640,12 +1651,30 @@ async def fetch_ajio_product(
             res["duration_sec"] = round(time.time() - t0, 1)
             return res
 
+    # 1.5) Fast 0-credit Direct Mobile API probe (2.8s timeout; auto-skipped 30m if Render IP is blocked)
+    global _AJIO_DIRECT_BLOCKED_UNTIL
+    if time.time() >= _AJIO_DIRECT_BLOCKED_UNTIL:
+        res_dir = await _fetch_via_ajio_api(sku, cookies, proxy_url=eff_proxy, timeout=2.8)
+        if res_dir and res_dir.get("current_price", 0) > 0:
+            res_dir["resolved_url"] = resolved_url
+            res_dir["credits_used"] = 0
+            res_dir["visited_url"] = f"https://www.ajio.com/api/p/{sku}"
+            res_dir["api_key_masked"] = "Direct Mobile"
+            res_dir["fetch_method"] = "ajio_direct_mobile_json"
+            res_dir["duration_sec"] = round(time.time() - t0, 1)
+            return res_dir
+        _AJIO_DIRECT_BLOCKED_UNTIL = time.time() + 1800.0
+
     sapi_err = ""
     _now_ts = time.time()
-    for key in ([k for k in key_list if _KEY_LAST_REMAINING.get(k, 1) > 0 and _KEY_COOLDOWN.get(k, 0) <= _now_ts] or key_list):
+    _total_deadline = time.monotonic() + 22.0
+    _healthy_keys = [k for k in key_list if _KEY_LAST_REMAINING.get(k, 1) > 0 and _KEY_COOLDOWN.get(k, 0) <= _now_ts]
+    for key in (_healthy_keys[:2] if _healthy_keys else key_list[:2]):
+        if time.monotonic() >= _total_deadline - 2.0:
+            break
         before_rem = _KEY_LAST_REMAINING.get(key)
 
-        res, err = await _fetch_via_scraperapi(sku, resolved_url, key, cookies)
+        res, err = await _fetch_via_scraperapi(sku, resolved_url, key, cookies, deadline_mono=_total_deadline)
         if res and res.get("current_price", 0) > 0:
             res["resolved_url"] = resolved_url
             res["duration_sec"] = round(time.time() - t0, 1)
@@ -2404,8 +2433,8 @@ async def search_ajio_products(
 
     # 1. Fetch first page (or ALL pages in parallel when fast tier is warm!) for minimum live latency
     _tiers = [
-        ("sapi_ajio_search_prem", {"country_code": "in", "device_type": "desktop", "premium": "true"}, 18.0),
-        ("sapi_ajio_search", {"country_code": "in", "device_type": "desktop"}, 10.0),
+        ("sapi_ajio_search", {"country_code": "in", "device_type": "mobile"}, 8.0),
+        ("sapi_ajio_search_prem", {"country_code": "in", "device_type": "mobile", "premium": "true"}, 12.0),
     ]
     _last_m = globals().get("_AJIO_SEARCH_FAST_TIER")
     if _last_m and (time.time() - _last_m[0]) < 900 and _last_m[1] == "sapi_ajio_search":
