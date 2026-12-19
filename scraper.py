@@ -1,4 +1,4 @@
-# DMRX ALERT | scraper.py | v69 · 19 Dec 2026 · 08:42 AM IST
+# DMRX ALERT | scraper.py | v71 · 19 Dec 2026 · 09:06 AM IST
 import logging
 logger = logging.getLogger("scraper")
 import asyncio
@@ -1018,7 +1018,7 @@ async def check_scraperapi_credits(api_key: str) -> Tuple[bool, str]:
 async def check_scraperapi_key_detail(api_key: str) -> Dict[str, Any]:
     key = (api_key or "").strip()
     if not key:
-        return {"key": "", "masked": "Not Set", "ok": False, "remaining": 0, "limit": 0, "used": 0, "summary": "Key set nahi hai."}
+        return {"key": "", "masked": "Not Set", "ok": False, "remaining": 0, "limit": 0, "used": 0, "summary": "Key is not set."}
     try:
         client = _get_http_client()
         resp = await client.get("https://api.scraperapi.com/account", params={"api_key": key}, timeout=12.0)
@@ -1622,7 +1622,7 @@ async def fetch_ajio_product(
     sku = extract_ajio_sku(resolved_url)
     if not sku or sku == "unknown_sku" or "onelink.me" in resolved_url.lower():
         raise RuntimeError(
-            "App short link resolve nahi ho paya. Dobara bhejein ya Settings mein ScraperAPI Keys check karein."
+            "Failed to resolve app short link. Please resend or check IP API keys in Settings."
         )
 
     cookies = load_saved_cookies()

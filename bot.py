@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v69 · 19 Dec 2026 · 08:42 AM IST
+# DMRX ALERT | bot.py | v71 · 19 Dec 2026 · 09:06 AM IST
 import asyncio
 import time
 import csv
@@ -2849,7 +2849,7 @@ def _render_affiliate_menu_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
         f"<tr><td>Flipkart AffID</td><td><b>{html.escape(fk or 'Not set')}</b></td></tr>"
         f"<tr><td>Ajio/Myntra URL</td><td><b>{html.escape(tpl_disp)}</b></td></tr>"
         f"</table>"
-        f"<p><b>Buy buttons pe automatically aapka affiliate tag lag jayega.</b></p>"
+        f"<p><b>Your affiliate tag will be applied automatically to all Buy buttons.</b></p>"
     )
     fb_h = (
         f"<b>💰 AFFILIATE LINKS · SETUP</b>\n\n"
@@ -2859,7 +2859,7 @@ def _render_affiliate_menu_bundle(db) -> Tuple[str, str, InlineKeyboardMarkup]:
         f"<b>Flipkart AffID:</b> <code>{html.escape(fk or 'Not set')}</code>\n"
         f"<b>Ajio/Myntra Template:</b> <code>{html.escape(tpl_disp)}</code>"
         f"</blockquote>\n"
-        f"<b>Buy buttons pe automatically aapka affiliate tag lag jayega.</b>"
+        f"<b>Your affiliate tag will be applied automatically to all Buy buttons.</b>"
     )
     kb = InlineKeyboardMarkup([
         [styled_btn("🟢 Affiliate: ON (Tap to Disable)" if aff_on else "⚪ Affiliate: OFF (Tap to Enable)", callback_data="cfg:aff_toggle", style="success" if aff_on else "primary")],
@@ -6867,7 +6867,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
                 await update.message.reply_text("<b>🗑️ OCR.Space key cleared.</b>", parse_mode=ParseMode.HTML)
                 return
             if len(ok_key) < 6:
-                await update.message.reply_text("<b>❌ Invalid OCR key. Dobara <code>/ocrkey</code> try karo.</b>", parse_mode=ParseMode.HTML)
+                await update.message.reply_text("<b>❌ Invalid OCR key. Please try <code>/ocrkey</code> again.</b>", parse_mode=ParseMode.HTML)
                 return
             _odb = SessionLocal()
             try:
@@ -6878,7 +6878,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
                 await update.message.delete()
             except Exception:
                 pass
-            await update.message.reply_text("<b>✅ OCR.Space Key Saved!</b> Ab tag photo bhejo.", parse_mode=ParseMode.HTML)
+            await update.message.reply_text("<b>✅ OCR.Space Key Saved!</b> Send a tag photo to scan.", parse_mode=ParseMode.HTML)
             return
 
         if mode == "exp_query":
@@ -6948,14 +6948,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
                 if mode == "aff_set_amz":
                     if not re.match(r"^[A-Za-z0-9._-]{2,64}$", val):
                         PENDING_INPUT[chat_id] = state_obj
-                        await update.message.reply_text("<b>❌ Valid Amazon tag bhejo (e.g. <code>dmrx-21</code>).</b>", parse_mode=ParseMode.HTML)
+                        await update.message.reply_text("<b>❌ Please send a valid Amazon tag (e.g. <code>dmrx-21</code>).</b>", parse_mode=ParseMode.HTML)
                         return
                     set_setting(db_a, "aff_amazon_tag", val)
                     set_setting(db_a, "aff_enabled", "1")
                 elif mode == "aff_set_fk":
                     if not re.match(r"^[A-Za-z0-9._-]{2,64}$", val):
                         PENDING_INPUT[chat_id] = state_obj
-                        await update.message.reply_text("<b>❌ Valid Flipkart Affiliate ID bhejo.</b>", parse_mode=ParseMode.HTML)
+                        await update.message.reply_text("<b>❌ Please send a valid Flipkart Affiliate ID.</b>", parse_mode=ParseMode.HTML)
                         return
                     set_setting(db_a, "aff_flipkart_id", val)
                     set_setting(db_a, "aff_enabled", "1")
@@ -6963,7 +6963,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
                     if not val.startswith("https://") or ("{url}" not in val and "{raw_url}" not in val):
                         PENDING_INPUT[chat_id] = state_obj
                         await update.message.reply_text(
-                            "<b>❌ Template <code>https://</code> se start hona chahiye aur usme <code>{url}</code> hona chahiye.</b>",
+                            "<b>❌ Template must start with <code>https://</code> and include <code>{url}</code>.</b>",
                             parse_mode=ParseMode.HTML,
                         )
                         return
@@ -7323,9 +7323,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE, _overr
             if not urls and (_not_found_arts or _retry_err_arts):
                 _msg_parts = []
                 if _retry_err_arts:
-                    _msg_parts.append(f"<b>⚠️ <code>{html.escape(', '.join(_retry_err_arts))}</code> — Ajio/API busy ya timeout hua, 5s baad dubara bhejo.</b>")
+                    _msg_parts.append(f"<b>⚠️ <code>{html.escape(', '.join(_retry_err_arts))}</code> — Ajio/API busy or timed out. Please retry in 5s.</b>")
                 if _not_found_arts:
-                    _msg_parts.append(f"<b>❌ <code>{html.escape(', '.join(_not_found_arts))}</code> Ajio par nahi mila.</b>")
+                    _msg_parts.append(f"<b>❌ <code>{html.escape(', '.join(_not_found_arts))}</code> not found on Ajio.</b>")
                 await update.message.reply_text("\n".join(_msg_parts), parse_mode=ParseMode.HTML)
                 return
     if not urls:
@@ -7584,7 +7584,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif sub_ocr == "ocr_setkey":
                 PENDING_INPUT[chat_id] = {"mode": "ocr_key"}
                 await q.message.reply_text(
-                    "<b>🔑 PASTE OCR.SPACE API KEY</b>\n<blockquote><b>Next message me apni free OCR.Space key paste kar do (auto-delete ho jayegi).\nRemove karne ke liye bhejo: <code>clear</code></b></blockquote>",
+                    "<b>🔑 PASTE OCR.SPACE API KEY</b>\n<blockquote><b>Paste your free OCR.Space key in the next message (it will be auto-deleted).\nSend <code>clear</code> to remove it.</b></blockquote>",
                     parse_mode=ParseMode.HTML,
                 )
             elif sub_ocr == "ocr_clearkey":
@@ -9822,16 +9822,9 @@ async def cmd_web(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     app_u = _build_app_url()
     if not app_u:
-        await msg.reply_text("<b>⚠️ WebView URL configure nahi hai</b>\n<i>HTTPS WEBAPP_BASE_URL set karo.</i>", parse_mode=ParseMode.HTML)
+        await msg.reply_text("<b>⚠️ WebView URL is not configured.</b>\n<i>Please set HTTPS WEBAPP_BASE_URL.</i>", parse_mode=ParseMode.HTML)
         return
-    card_txt = (
-        "<b>🖥 DMRX ALERT · WEB DASHBOARD</b>\n"
-        "<blockquote>"
-        "<b>⚡ Live Watchlist · Price Charts · Coupons</b>\n"
-        "<b>🔎 Ajio ART Search · Alerts · Activity Logs</b>"
-        "</blockquote>\n"
-        "<i>Niche <b>🖥 WEB</b> par tap karke dashboard kholo.</i>"
-    )
+    card_txt = "<b>🖥 DMRX ALERT · Web Dashboard</b>"
     kb = InlineKeyboardMarkup([
         [
             styled_btn("🖥 WEB", web_app_url=app_u, style="success"),
@@ -9921,7 +9914,7 @@ async def _preview_product_live(url: str, chat_id: Optional[int] = None) -> dict
         force_refresh=False,
     )
     if not scraped or int(scraped.get("current_price") or 0) <= 0:
-        raise ValueError("Live product details fetch nahi ho paya.")
+        raise ValueError("Failed to fetch live product details.")
 
     price = int(scraped.get("current_price") or 0)
     mrp = int(scraped.get("mrp") or 0)
@@ -9989,12 +9982,12 @@ def _format_render_health_bot(db, flt: str = "all") -> Tuple[str, InlineKeyboard
     d = _collect_render_health(db, flt=flt, q="")
     st_icon = "🟢" if d["status"] == "HEALTHY" else ("🟡" if d["status"] == "WARNING" else "🔴")
     probs = d.get("problems") or []
-    prob_lines = "\n".join(f"┃ ⚠️ {html.escape(p)}" for p in probs) if probs else "┃ ✅ Koi server problem detect nahi hui"
+    prob_lines = "\n".join(f"┃ ⚠️ {html.escape(p)}" for p in probs) if probs else "┃ ✅ No server issues detected"
     logs = (d.get("logs") or [])[:8]
     log_lines = "\n".join(
         f"┃ <code>{html.escape(str(r.get('t') or ''))}</code> [{html.escape(str(r.get('lvl') or 'INFO'))}] {html.escape(str(r.get('msg') or '')[:85])}"
         for r in logs
-    ) if logs else "┃ Koi matching log line nahi hai."
+    ) if logs else "┃ No matching log entries."
     title_tag = "ERRORS & WARNS" if flt == "errors" else "LIVE HEALTH"
     txt = (
         f"<b>🖥️ 𝗥𝗘𝗡𝗗𝗘𝗥 𝗛𝗘𝗔𝗟𝗧𝗛 ✦ {title_tag}</b>\n"
@@ -10105,7 +10098,7 @@ async def cmd_ocrkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.delete()
         except Exception:
             pass
-        await msg.reply_text("<b>✅ OCR.Space Key Saved!</b>\n<blockquote><b>Ab tag photo bhejo — 100% non-AI fast OCR se number scan hoga.</b></blockquote>", parse_mode=ParseMode.HTML)
+        await msg.reply_text("<b>✅ OCR.Space Key Saved!</b>\n<blockquote><b>Send a tag photo now for fast OCR scanning.</b></blockquote>", parse_mode=ParseMode.HTML)
         return
     PENDING_INPUT[chat_id] = {"mode": "ocr_key"}
     _odb = SessionLocal()
@@ -10116,7 +10109,7 @@ async def cmd_ocrkey(update: Update, context: ContextTypes.DEFAULT_TYPE):
     st_t = "Custom Key Active ✅" if cur else "Using free demo key (helloworld)"
     await msg.reply_text(
         f"<b>📷 OCR.SPACE API KEY ({st_t})</b>\n"
-        "<blockquote><b>Next message me apni OCR.Space key paste kar do (auto-delete ho jayegi).\nRemove karne ke liye bhejo: <code>clear</code></b></blockquote>",
+        "<blockquote><b>Paste your OCR.Space key in the next message (it will be auto-deleted).\nSend <code>clear</code> to remove it.</b></blockquote>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -10201,7 +10194,7 @@ async def _extract_tag_art_with_ocrspace(image_bytes: bytes, api_key: str = "hel
                 m_any = re.search(r"\b([4-7]\d{11}|[4-7]\d{8})\b", full_txt)
                 if m_any:
                     return {"art_no": m_any.group(1), "ms": int((time.monotonic() - t0) * 1000)}
-                last_err = "Tag par number clear nahi dikha."
+                last_err = "Could not read a clear ART number on the tag."
             except Exception as exc:
                 last_err = (str(exc) or type(exc).__name__)[:80]
     return {"art_no": "", "error": last_err or "OCR failed", "ms": int((time.monotonic() - t0) * 1000)}
@@ -10267,15 +10260,15 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 res = await _extract_tag_art_with_ocrspace(img_bytes, api_key=ocr_key, mime_type=mime_t)
     except Exception as exc:
         logger.warning("Photo OCR scan failed: %s", exc)
-        await _step(100, "❌ Photo read failed — clear close-up photo bhejo.")
+        await _step(100, "❌ Photo read failed — please send a clear close-up photo.")
         return
 
     art_no = str(res.get("art_no") or "").strip()
     if not art_no:
-        err_note = html.escape(str(res.get("error") or "Number nahi mila."))
+        err_note = html.escape(str(res.get("error") or "No ART number found."))
         try:
             await st_msg.edit_text(
-                f"{_fmt_pbar(100, '⚠️ ' + err_note)}\n<blockquote><b>Clear close-up photo bhejo ya direct number type karo.</b></blockquote>",
+                f"{_fmt_pbar(100, '⚠️ ' + err_note)}\n<blockquote><b>Send a clear close-up photo or type the ART number directly.</b></blockquote>",
                 parse_mode=ParseMode.HTML,
             )
         except Exception:
@@ -10288,7 +10281,7 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_text(update, context, _override_text=art_no)
     except Exception as exc:
         logger.warning("Photo->num track failed: %s", exc)
-        await _step(100, f"⚠️ <code>{art_no}</code> mila, par track fail hua — direct number bhejo.")
+        await _step(100, f"⚠️ Found <code>{art_no}</code>, but tracking failed — send the number directly to retry.")
 
 
 async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -10298,7 +10291,7 @@ async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if _msg_obj:
             await _msg_obj.reply_text("<b>🔒 Admin only command.</b>", parse_mode=ParseMode.HTML)
         return
-    st_msg = await _msg_obj.reply_text("<b>🧪 Auto-QA Diagnostics chal raha hai (DB · Search · Errors · Timings)…</b>", parse_mode=ParseMode.HTML)
+    st_msg = await _msg_obj.reply_text("<b>🧪 Running Auto-QA Diagnostics (DB · Search · Errors · Timings)…</b>", parse_mode=ParseMode.HTML)
 
     checks = {}
     s_keys = []

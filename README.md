@@ -1,6 +1,6 @@
-# ⚡ DMRX ALERT
+# ⚡ PRICE ALERT
 
-**DMRX ALERT** is a fast, multi-store Indian e-commerce price, stock, and coupon tracking Telegram bot with an integrated **Telegram Mini-App WebView** dashboard. Track live prices, real payable bills after coupons & fees, size restocks, colour variants, and interactive price history across **Ajio**, **Myntra**, **Flipkart**, and **Amazon India**.
+**PRICE ALERT** is a fast, multi-store Indian e-commerce price, stock, and coupon tracking Telegram bot with an integrated **Telegram Mini-App WebView** dashboard. Track live prices, real payable bills after coupons & fees, size restocks, colour variants, and interactive price history across **Ajio**, **Myntra**, **Flipkart**, and **Amazon India**.
 
 ---
 
@@ -12,9 +12,9 @@
 - **Size & Stock Monitor:** Tracks exact available and out-of-stock sizes in real time.
 - **Colour Variant Switcher:** Browse and switch between product colour variants directly inside the WebView detail sheet.
 
-### 📷 Tag Photo OCR & Ajio ART Scanner
-- Send **single or bulk clothing tag photos** directly in Telegram chat to automatically extract Reliance/Ajio **ART numbers** (powered by OCR.Space Engine 2 → 1 fallback).
-- Paste **Ajio ART numbers** directly in chat or inside the WebView **Search / + Track** bar to instantly resolve and track products.
+### 📷 Reliance Trends Tag Photo OCR & Ajio ART Scanner
+- Send **single or bulk Reliance Trends in-store price tag photos** directly in Telegram chat to automatically extract **ART numbers** for Reliance Trends in-house products that are also sold online on Ajio (powered by OCR.Space Engine 2 → 1 fallback).
+- Paste **Reliance Trends / Ajio ART numbers** directly in chat or inside the WebView **Search / + Track** bar to instantly check live Ajio pricing, coupons, and start tracking.
 
 ### 📱 Telegram Mini-App WebView (`/web`)
 - **Deals / Watchlist:** Visual product cards with live prices, discounts, stock status, final payable bills, and quick actions.
@@ -22,7 +22,7 @@
 - **Interactive Price History Charts:** View All-Time Low, All-Time High, Average Price, and zoomable historical price trends (`1D / 7D / 30D / 90D / ALL`).
 - **Alerts Manager:** Create, edit, pause, resume, snooze, or delete price drop, size restock, and coupon alerts.
 - **Activity & Render Health Logs:** Filterable activity feed, live RAM/DB health metrics, and `.txt` log export.
-- **Admin Panel:** Manage ScraperAPI key pool, proxy pool, daily user credit limits, and user watchlists.
+- **Admin Panel:** Manage IP API key pool, proxy pool, daily user credit limits, and user watchlists.
 
 ### 🔔 Smart Alerts & Background Monitor
 - **Custom Triggers:** Target price drops, Any Drop, specific size restocks (e.g., `M, L` or `ALL`), new coupon alerts, and coupon removal alerts.
@@ -35,7 +35,7 @@
 
 | Command | Description |
 | :--- | :--- |
-| `/start` | Open DMRX ALERT Home Dashboard |
+| `/start` | Open PRICE ALERT Home Dashboard |
 | `/web` | Launch the Telegram Mini-App WebView (`🖥 WEB`) |
 | `/list` | View your tracked product watchlist |
 | `/alerts` | Manage active & paused price/stock/coupon alerts |
@@ -43,7 +43,7 @@
 | `/logs` | View bot activity logs, analytics, and `.txt` export |
 | `/checknow` | Run an immediate live check across tracked products |
 | `/settings` | Configure API keys, cookies, fees, and quiet hours |
-| `/setkey` | Add ScraperAPI key(s) to the rotating pool |
+| `/setkey` | Add IP API key(s) to the rotating pool |
 | `/credits` | Check remaining credits across active API keys |
 | `/ocrkey` | Set your free OCR.Space API key for tag photo scanning |
 | `/proxies` | Manage and test proxy pool |
@@ -56,7 +56,7 @@
 ## 🚀 How to Use
 
 1. **Track by Link:** Send any Ajio, Myntra, Flipkart, or Amazon India product link directly to the bot (or tap **`+ Track`** in WebView).
-2. **Track by Tag Photo:** Send one or multiple Ajio/Reliance store tag photos — the bot extracts the ART code and fetches live pricing & coupons automatically.
+2. **Track by Reliance Trends Tag Photo:** Send one or multiple Reliance Trends in-store tag photos — the bot extracts the ART code and fetches the matching product's live Ajio online price, sizes & coupons automatically.
 3. **Track by ART Number:** Paste a 9–12 digit ART code (e.g., `443118128009`) in chat or WebView Search.
 4. **Set an Alert:** Open any product card → tap **`Set Alert`** → choose your target price, size(s), coupon triggers, and check interval.
 5. **Open Dashboard:** Use `/web` and tap **`🖥 WEB`** to manage watchlist, charts, alerts, and search in one place.
@@ -68,7 +68,7 @@
 | File | Role |
 | :--- | :--- |
 | `bot.py` | Telegram bot handlers, command menus, OCR tag scanner, background monitor, and alert engine |
-| `scraper.py` | Multi-store scraping engine (Ajio, Myntra, Flipkart, Amazon), coupon parser, and rotating ScraperAPI pool |
+| `scraper.py` | Multi-store scraping engine (Ajio, Myntra, Flipkart, Amazon), coupon parser, and rotating IP API pool |
 | `database.py` | SQLAlchemy models & connection pool (PostgreSQL primary with automatic SQLite fallback) |
 | `webapp_app.py` | Telegram Mini-App HTTP API server and single-page WebView frontend |
 | `webapp_views.py` | Interactive price history chart engine, caching, and standalone chart views |
@@ -92,7 +92,3 @@ Designed for **Render** (Python 3.11+) with **PostgreSQL** (Neon / Render Postgr
 pip install -r requirements.txt
 python bot.py
 ```
-
----
-
-**Build:** `v69 · 19 Dec 2026 · 08:42 AM IST`

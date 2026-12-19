@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_views.py | v69 · 19 Dec 2026 · 08:42 AM IST
+# DMRX ALERT | webapp_views.py | v71 · 19 Dec 2026 · 09:06 AM IST
 """
 DMRX ALERT — Zero-OOM Dark-Mode Telegram Mini-App Views (Pure Stdlib)
 Serves:
@@ -2171,7 +2171,6 @@ body {{ background: var(--bg); color: var(--text); }}
     <div class="chart-hint" id="chartHint">Pinch or tap ＋ / － to zoom · Drag bar to scroll</div>
     <div class="legend" style="align-items:center;flex-wrap:wrap">
       <span class="lg-i"><span class="lg-dot" style="background:var(--accent)"></span>Selling Price</span>
-      <span class="lg-i"><span class="lg-dot" style="background:#22c55e;border-top:2px dashed #22c55e;height:0"></span>Final Payable</span>
       <span class="lg-i"><span class="lg-dot" style="background:#64748b"></span>Avg</span>
       <span id="srcBadgeWrap" style="margin-left:auto">{src_badge}</span>
     </div>
@@ -2496,7 +2495,7 @@ function drawChart() {{
   const pts = basePts.slice(Math.max(0, i0), Math.min(basePts.length, i1 + 1));
   visPts = pts.length ? pts : basePts;
 
-  const vals = visPts.flatMap(p => [p.sp, p.fp]);
+  const vals = visPts.map(p => p.sp).filter(v => v > 0);
   if (DATA.avg > 0 && z <= 1.2) vals.push(DATA.avg);
   let minV = Math.min(...vals), maxV = Math.max(...vals);
   if (minV === maxV) {{ minV = Math.max(0, minV - 100); maxV = maxV + 100; }}
@@ -2511,7 +2510,6 @@ function drawChart() {{
 
   const spPath = visPts.map((p, i) => (i ? "L" : "M") + xAt(p.t).toFixed(1) + "," + yAt(p.sp).toFixed(1)).join(" ");
   const areaPath = spPath + " L" + xAt(visPts[visPts.length - 1].t).toFixed(1) + "," + (H - PB) + " L" + xAt(visPts[0].t).toFixed(1) + "," + (H - PB) + " Z";
-  const fpPath = visPts.map((p, i) => (i ? "L" : "M") + xAt(p.t).toFixed(1) + "," + yAt(p.fp).toFixed(1)).join(" ");
 
   let atlIdx = 0;
   for (let i = 1; i < visPts.length; i++) if (visPts[i].sp < visPts[atlIdx].sp) atlIdx = i;
@@ -2521,7 +2519,7 @@ function drawChart() {{
     const v = Math.round(minV + (maxV - minV) * (g / 3));
     const y = yAt(v).toFixed(1);
     grid += `<line x1="${{PL}}" y1="${{y}}" x2="${{W-PR}}" y2="${{y}}" stroke="var(--border)" stroke-width="1"/>`;
-    grid += `<text x="${{PL-6}}" y="${{Number(y)+3}}" text-anchor="end" fill="#64748b" font-size="9.5">₹${{v}}</text>`;
+    grid += `<text x="${{PL-6}}" y="${{Number(y)+3}}" text-anchor="end" fill="var(--muted)" font-size="9.5">₹${{v}}</text>`;
   }}
   let avgLine = "";
   if (DATA.avg > 0 && DATA.avg >= minV && DATA.avg <= maxV) {{
@@ -2561,14 +2559,13 @@ function drawChart() {{
     <g clip-path="url(#plotClip)">
       <path d="${{areaPath}}" fill="url(#spGrad)"/>
       <path d="${{spPath}}" fill="none" stroke="${{_chartAccent}}" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="${{fpPath}}" fill="none" stroke="#22c55e" stroke-width="1.6" stroke-dasharray="4,3" stroke-linejoin="round"/>
       <circle cx="${{atlCx}}" cy="${{atlCy}}" r="4" fill="${{_chartOk}}" stroke="${{_chartBg}}" stroke-width="1.6"/>
       <line id="scrubLine" x1="0" y1="${{PT}}" x2="0" y2="${{H-PB}}" stroke="#94a3b8" stroke-dasharray="2,2" stroke-width="1" visibility="hidden"/>
       <circle id="scrubDot" cx="0" cy="0" r="4.8" fill="${{_chartAccent}}" stroke="${{_chartBg}}" stroke-width="1.8" visibility="hidden"/>
     </g>
-    <text x="${{PL}}" y="${{H-5}}" fill="#64748b" font-size="9.5">${{firstLbl}}</text>
-    ${{midLbl ? `<text x="${{(PL+W-PR)/2}}" y="${{H-5}}" text-anchor="middle" fill="#475569" font-size="9">${{midLbl}}</text>` : ""}}
-    <text x="${{W-PR}}" y="${{H-5}}" text-anchor="end" fill="#64748b" font-size="9.5">${{lastLbl}}</text>
+    <text x="${{PL}}" y="${{H-5}}" fill="var(--muted)" font-size="9.5">${{firstLbl}}</text>
+    ${{midLbl ? `<text x="${{(PL+W-PR)/2}}" y="${{H-5}}" text-anchor="middle" fill="var(--muted)" font-size="9">${{midLbl}}</text>` : ""}}
+    <text x="${{W-PR}}" y="${{H-5}}" text-anchor="end" fill="var(--muted)" font-size="9.5">${{lastLbl}}</text>
   `;
 
   updateTip(visPts[visPts.length - 1]);
@@ -2602,7 +2599,7 @@ function updateTip(p) {{
   const tip = document.getElementById("tip");
   const payPart = (p.fp > 0 && p.fp !== p.sp) ? ` <span style="color:var(--green)">(Pay ₹${{Number(p.fp).toLocaleString("en-IN")}})</span>` : "";
   const ccPart = p.cc ? ` · <span style="color:#fbbf24">🎟️ ${{escHtml(p.cc)}}</span>` : "";
-  tip.innerHTML = `<span class="num"><b style="color:#fff">₹${{Number(p.sp).toLocaleString("en-IN")}}</b>${{payPart}}${{ccPart}}</span><span style="color:var(--muted);margin-left:auto">${{escHtml(p.lbl)}}</span>`;
+  tip.innerHTML = `<span class="num"><b style="color:var(--text)">₹${{Number(p.sp).toLocaleString("en-IN")}}</b>${{payPart}}${{ccPart}}</span><span style="color:var(--muted);margin-left:auto">${{escHtml(p.lbl)}}</span>`;
 }}
 
 // Touch pinch-to-zoom + smooth drag pan + double-tap zoom + mouse wheel

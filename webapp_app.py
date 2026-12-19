@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v69 · 19 Dec 2026 · 08:42 AM IST
+# DMRX ALERT | webapp_app.py | v71 · 19 Dec 2026 · 09:06 AM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -98,7 +98,7 @@ def verify_init_data(init_data: str) -> int:
             raise ValueError("expired")
         return int(json.loads(data["user"])["id"])
     except Exception:
-        raise ApiError("Session expire ho gaya. App band karke bot se dobara kholo.", 401)
+        raise ApiError("Session expired. Please close and reopen the app from the bot.", 401)
 
 
 def _require_allowed(db, chat_id: int) -> bool:
@@ -107,7 +107,7 @@ def _require_allowed(db, chat_id: int) -> bool:
         return True
     user = db.query(BotUser).filter(BotUser.chat_id == chat_id).first()
     if not user or user.status != "allowed":
-        raise ApiError("Access abhi approve nahi hua. Bot me /start bhejo.", 403)
+        raise ApiError("Access not approved yet. Send /start in the bot.", 403)
     return False
 
 
@@ -739,9 +739,9 @@ def _int(body: dict, key: str, low: int, high: int, default=None) -> int:
     try:
         value = int(value)
     except (TypeError, ValueError):
-        raise ApiError(f"{key} galat hai.")
+        raise ApiError(f"Invalid {key}.")
     if not low <= value <= high:
-        raise ApiError(f"{key} {low} se {high} ke beech hona chahiye.")
+        raise ApiError(f"{key} must be between {low} and {high}.")
     return value
 
 
@@ -754,7 +754,7 @@ async def _scrape(url: str, chat_id: int, hint: str, trigger: str = "TRACK", pro
     try:
         allowed, used, limit = check_user_credit_limit(db, chat_id, _CTX["is_admin"](chat_id), _CTX["ist_today"]())
         if not allowed:
-            raise ApiError(f"Aaj ki credit limit khatam ({used}/{limit}).", 429)
+            raise ApiError(f"Daily credit limit reached ({used}/{limit}).", 429)
         p = await _CTX["scrape"](db, url, chat_id=chat_id, trigger=trigger, title_hint=hint, product_id=product_id)
         return p.id
     finally:
@@ -764,7 +764,7 @@ async def _scrape(url: str, chat_id: int, hint: str, trigger: str = "TRACK", pro
 def _run_coro(coro, timeout: int = 90):
     loop = _CTX.get("loop")
     if loop is None:
-        raise ApiError("Bot abhi start ho raha hai, 10 sec baad try karo.", 503)
+        raise ApiError("Bot is starting up, please try again in 10 seconds.", 503)
     fut = asyncio.run_coroutine_threadsafe(coro, loop)
     try:
         return fut.result(timeout=timeout)
@@ -772,22 +772,22 @@ def _run_coro(coro, timeout: int = 90):
         raise
     except TimeoutError:
         fut.cancel()
-        raise ApiError("Server slow response de raha hai — 2 sec baad retry karo.", 504)
+        raise ApiError("Server response timed out — please retry in 2 seconds.", 504)
     except Exception as exc:
         fut.cancel()
         logger.warning("Mini App async call failed: %s", exc)
         err_msg = str(exc).strip() or type(exc).__name__
-        raise ApiError(f"Action fail ho gaya: {err_msg[:90]}", 502)
+        raise ApiError(f"Action failed: {err_msg[:90]}", 502)
 
 
 def _run_bg_scrape(chat_id: int, url: str, hint: str = "", trigger: str = "TRACK", product_id=None) -> dict:
     with _BUSY_LOCK:
         if chat_id in _BUSY:
-            raise ApiError("Pehla request abhi chal raha hai.", 429)
+            raise ApiError("Previous request is still running.", 429)
         _BUSY.add(chat_id)
     try:
         if not _ADD_SEM.acquire(timeout=5):
-            raise ApiError("Server busy hai, thodi der me try karo.", 503)
+            raise ApiError("Server is busy, please try again shortly.", 503)
         try:
             _t0_sc = time.monotonic()
             pid = _run_coro(_scrape(url, chat_id, hint, trigger=trigger, product_id=product_id), timeout=100)
@@ -884,16 +884,16 @@ def _add(chat_id: int, body: dict) -> dict:
             if resolved:
                 urls = [resolved]
             else:
-                raise ApiError(f"ART {arts[0]} Ajio par resolve nahi hua — 10s baad retry karo.")
+                raise ApiError(f"Could not resolve ART {arts[0]} on Ajio — please retry in 10s.")
     if not urls:
-        raise ApiError("Valid Ajio / Myntra / Flipkart / Amazon link ya Ajio ART No. nahi mila.")
+        raise ApiError("No valid Ajio / Myntra / Flipkart / Amazon link or ART number found.")
     return _run_bg_scrape(chat_id, urls[0], hint=extract_share_title_hint(text), trigger="TRACK")
 
 
 def _own_alert(db, chat_id: int, body: dict):
     al = db.query(Alert).filter(Alert.id == _int(body, "id", 1, 2**31), Alert.chat_id == chat_id).first()
     if not al:
-        raise ApiError("Alert nahi mila.", 404)
+        raise ApiError("Alert not found.", 404)
     return al
 
 
@@ -903,7 +903,7 @@ def _build_product_analytics_json(db, pid: int, alert_id: int = 0, scope: str = 
         raise ApiError("Analytics engine unavailable.", 503)
     d = fn(db, pid, alert_id=alert_id, scope=scope)
     if not d:
-        raise ApiError("Product nahi mila.", 404)
+        raise ApiError("Product not found.", 404)
     _dur = d["_exact_dur"]
     now_ist = d["now_ist"]
 
@@ -1151,12 +1151,12 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 pid = _int(body, "pid", 1, 2**31)
                 prod = db.query(Product).filter(Product.id == pid).first()
                 if not prod:
-                    raise ApiError("Product nahi mila.", 404)
+                    raise ApiError("Product not found.", 404)
                 if not is_adm:
                     w = db.query(UserWatch).filter(UserWatch.chat_id == chat_id, UserWatch.product_id == pid).first()
                     al = db.query(Alert).filter(Alert.chat_id == chat_id, Alert.product_id == pid).first()
                     if not w and not al:
-                        raise ApiError("Product nahi mila.", 404)
+                        raise ApiError("Product not found.", 404)
                 h_fn = _CTX.get("history_json")
                 if h_fn:
                     try:
@@ -1189,7 +1189,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 watched = db.query(UserWatch).filter(UserWatch.chat_id == chat_id, UserWatch.product_id == pid).first()
                 prod = db.query(Product).filter(Product.id == pid).first()
                 if (not watched and not is_adm) or not prod:
-                    raise ApiError("Product nahi mila.", 404)
+                    raise ApiError("Product not found.", 404)
                 p_url = prod.url
                 db.close()
                 return 200, _run_bg_scrape(chat_id, p_url, trigger="REFRESH", product_id=pid)
@@ -1198,7 +1198,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 if c_url.startswith("/"):
                     c_url = "https://www.ajio.com" + c_url
                 if not extract_all_supported_urls(c_url):
-                    raise ApiError("Valid colour URL nahi mila.")
+                    raise ApiError("Invalid colour URL.")
                 db.close()
                 return 200, _run_bg_scrape(chat_id, c_url, trigger="COLOR_SWITCH")
             if name == "product/analytics":
@@ -1209,7 +1209,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                     w = db.query(UserWatch).filter(UserWatch.chat_id == chat_id, UserWatch.product_id == pid).first()
                     al = db.query(Alert).filter(Alert.chat_id == chat_id, Alert.product_id == pid).first()
                     if not w and not al:
-                        raise ApiError("Product nahi mila.", 404)
+                        raise ApiError("Product not found.", 404)
                 return 200, _build_product_analytics_json(db, pid, alert_id=aid, scope=scope)
             if name == "product/analytics/reset":
                 pid = _int(body, "pid", 1, 2**31)
@@ -1217,7 +1217,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 if not is_adm:
                     w = db.query(UserWatch).filter(UserWatch.chat_id == chat_id, UserWatch.product_id == pid).first()
                     if not w:
-                        raise ApiError("Product nahi mila.", 404)
+                        raise ApiError("Product not found.", 404)
                 rk = f"stats_reset:a:{aid}" if aid > 0 else f"stats_reset:p:{pid}"
                 set_setting(db, rk, str(time.time()))
                 return 200, {"ok": True}
@@ -1225,7 +1225,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 pid = _int(body, "pid", 1, 2**31)
                 watched = db.query(UserWatch).filter(UserWatch.chat_id == chat_id, UserWatch.product_id == pid).first()
                 if not watched:
-                    raise ApiError("Pehle product add karo.", 404)
+                    raise ApiError("Please add the product first.", 404)
                 existing_als = db.query(Alert).filter(Alert.chat_id == chat_id, Alert.product_id == pid).order_by(Alert.id.desc()).all()
                 if existing_als:
                     al = existing_als[0]
@@ -1350,7 +1350,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 raw = str(body.get("keys") or "")[:4000]
                 parts = [x.strip() for x in re.split(r"[\s,;]+", raw) if len(x.strip()) >= 12]
                 if not parts:
-                    raise ApiError("Valid ScraperAPI key paste karo.")
+                    raise ApiError("Please paste a valid IP API key.")
                 _, added = _CTX["add_keys"](db, parts)
                 return 200, {"ok": True, "added": added}
             if name == "admin/keys/remove":
@@ -1408,7 +1408,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                     raise ApiError("Invalid status.")
                 u = db.query(BotUser).filter(BotUser.chat_id == target_cid).first()
                 if not u:
-                    raise ApiError("User nahi mila.", 404)
+                    raise ApiError("User not found.", 404)
                 u.status = st
                 db.commit()
                 return 200, {"ok": True}
@@ -1418,7 +1418,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 lim = _int(body, "limit", 0, 100000)
                 u = db.query(BotUser).filter(BotUser.chat_id == target_cid).first()
                 if not u:
-                    raise ApiError("User nahi mila.", 404)
+                    raise ApiError("User not found.", 404)
                 u.daily_credit_limit = lim
                 db.commit()
                 return 200, {"ok": True}
@@ -1461,7 +1461,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                     raise ApiError("Ajio search unavailable.", 503)
                 q_str = str(body.get("query") or "").strip()[:120]
                 if len(q_str) < 2:
-                    raise ApiError("Search keyword daalo (min 2 chars).")
+                    raise ApiError("Enter a search keyword (min 2 chars).")
                 min_p = _int(body, "min_price", 0, 500000, 0)
                 max_p = _int(body, "max_price", 0, 500000, 0)
                 start_page = _int(body, "start_page", 0, 20, 0)
@@ -1695,7 +1695,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                     raise ApiError("Live preview unavailable.", 503)
                 u_str = str(body.get("url") or "").strip()[:1500]
                 if not u_str.startswith(("http://", "https://")):
-                    raise ApiError("Valid product URL nahi mila.")
+                    raise ApiError("Invalid product URL.")
                 db.close()
                 res = _run_coro(p_fn(u_str, chat_id), timeout=28) or {}
                 res["coupons"] = _format_coupons_with_savings(res.pop("coupons_raw", []), int(res.get("price") or 0))
@@ -1726,7 +1726,7 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
     except Exception:
         _api_st = 500
         logger.exception("Mini App API error: %s", name)
-        return 500, {"error": "Kuch gadbad ho gayi."}
+        return 500, {"error": "Something went wrong."}
     finally:
         _ms_api = int((time.monotonic() - _t_api) * 1000)
         if name != "logs" or _ms_api >= 250:
@@ -2332,7 +2332,7 @@ function renderDealsCards() {
     }
     return true;
   });
-  return !prods.length ? `<div class="empty">Koi tracked product nahi mila. Upar <b>+ Track</b> dabake link add karo.</div>` : prods.map(p => {
+  return !prods.length ? `<div class="empty">No tracked products yet. Tap <b>+ Track</b> above to add a link.</div>` : prods.map(p => {
     const lsz = liveSizes(p);
     return `
       <div class="dcard" data-open-deal="${p.id}">
@@ -2479,12 +2479,12 @@ async function openSearchDetail(it, forceRefresh = false) {
       return;
     }
     S.detailSearch.loading = false;
-    S.detailSearch.err = 'Product tracked, lekin detail ID nahi mila.';
+    S.detailSearch.err = 'Product tracked, but detail ID was not returned.';
     renderSearchDetailSheet(false);
   } catch (err) {
     if (S.pvReqId !== _myPvId || !S.detailSearch || S.detailSearch.item.url !== it.url) return;
     S.detailSearch.loading = false;
-    S.detailSearch.err = err.message || 'Live product load fail ho gaya.';
+    S.detailSearch.err = err.message || 'Failed to load live product.';
     renderSearchDetailSheet(false);
   }
 }
@@ -2539,7 +2539,7 @@ function renderSearchDetailSheet(resetScroll = false) {
               ${off > 0 ? `<span class="poff">${off}% OFF</span>` : ''}
             </div>
             ${loading
-              ? `<div style="font-size:11px;color:var(--muted)">${lsz.length ? '🟢 ' + esc(lsz.join(', ')) + ' · ' : ''}⏳ Live sizes & coupons check ho rahe hain...</div>`
+              ? `<div style="font-size:11px;color:var(--muted)">${lsz.length ? '🟢 ' + esc(lsz.join(', ')) + ' · ' : ''}⏳ Checking live sizes & coupons...</div>`
               : `<div style="font-size:11.5px;color:${lsz.length ? 'var(--ok)' : 'var(--err)'}">${lsz.length ? '🟢 In Stock: ' + esc(lsz.join(', ')) : '⛔ Out of Stock'}</div>`
             }
             ${osz.length ? `<div style="font-size:10.5px;color:var(--err)">⛔ OOS: ${esc(osz.join(', '))}</div>` : ''}
@@ -2603,7 +2603,7 @@ let _chartCoords = [];
 function buildInlineChart(pts) {
   _chartCoords = [];
   if (!pts || !pts.length) {
-    return '<div class="empty" style="padding:18px 8px">Price history points abhi collect ho rahe hain.</div>';
+    return '<div class="empty" style="padding:18px 8px">Price history points are still being collected.</div>';
   }
   const w = 320, h = 124, pad = 10;
   const vals = pts.map(p => Number(p.sp || 0)).filter(v => v > 0);
@@ -2719,7 +2719,7 @@ function renderDetailSheet(resetScroll = false) {
 
     if (S.detailAnTab === 'all' || S.detailAnTab === 'sizes') {
       inner += `<div class="ctitle" style="margin-top:4px">${itemEmoji(p.title)} Size Stock Timeline (${szs.length})</div>`;
-      inner += !szs.length ? '<div class="tli-sub">Abhi size timeline record nahi hua.</div>' : szs.map(s => `
+      inner += !szs.length ? '<div class="tli-sub">No size timeline recorded yet.</div>' : szs.map(s => `
         <div class="tli ${s.live ? 'live' : 'oos'}">
           <div class="tli-top">
             <span>${s.target ? '🎯 ' : ''}Size ${esc(s.size)} · ${s.live ? '🟢 LIVE' : '⛔ OOS'}</span>
@@ -2966,8 +2966,8 @@ function viewSearch() {
         </div>
       ` : ''}
     </div>
-    ${S.sloading ? '<div class="empty">Searching Ajio live catalog...</div>' : !sr ? '<div class="empty">Keyword daalke <b>Search</b> dabao.</div>' : !sr.items.length ? '<div class="empty">Is exact filter (Word + Price + Size) me koi item nahi mila. Price ya Size change karke try karo.</div>' : `
-      ${sr.relaxed ? `<div class="card" style="padding:7px 10px;border-color:var(--warn);font-size:11px;color:var(--warn)">⚡ Exact filter range me 0 mila — closest ${sr.items.length} Ajio results dikha rahe hain.</div>` : ''}
+    ${S.sloading ? '<div class="empty">Searching Ajio live catalog...</div>' : !sr ? '<div class="empty">Enter a keyword and tap <b>Search</b>.</div>' : !sr.items.length ? '<div class="empty">No items matched this exact filter (Keyword + Price + Size). Try adjusting Price or Size.</div>' : `
+      ${sr.relaxed ? `<div class="card" style="padding:7px 10px;border-color:var(--warn);font-size:11px;color:var(--warn)">⚡ 0 exact matches — showing closest ${sr.items.length} Ajio results.</div>` : ''}
       ${sr.items.map((it, idx) => `
         <div class="dcard" style="cursor:default">
           <div class="dthumb" style="cursor:pointer" data-act="openSearchFull" data-sidx="${idx}">
@@ -3013,7 +3013,7 @@ function viewAlerts() {
       <button class="btn sm ok" data-act="bulkAlert" data-op="resume">▶ Resume All</button>
       <button class="btn sm err" data-act="bulkAlert" data-op="delete">🗑️ Delete All</button>
     </div>
-    ${!alerts.length ? '<div class="empty">Abhi koi alert set nahi hai. <b>Deals</b> me kisi product pe tap karke <b>🔔 Alert</b> set karo.</div>' : alerts.map(a => {
+    ${!alerts.length ? '<div class="empty">No alerts set yet. Open any product in <b>Deals</b> and tap <b>🔔 Alert</b>.</div>' : alerts.map(a => {
       const p = pmap[a.pid] || {};
       return `
         <div class="card">
@@ -3133,7 +3133,7 @@ function viewLogs() {
           <span class="ctitle">Activity Feed (${ld.total} events)</span>
           <span class="mpill">Page ${ld.page}/${ld.pages}</span>
         </div>
-        ${!(ld.logs || []).length ? '<div class="empty" style="padding:16px">Is date/filter me koi log nahi mila.</div>' : (ld.logs || []).map((lg, idx) => {
+        ${!(ld.logs || []).length ? '<div class="empty" style="padding:16px">No logs found for this date/filter.</div>' : (ld.logs || []).map((lg, idx) => {
           const stU = String(lg.st || 'OK').toUpperCase();
           const isErr = stU === 'ERR' || stU === 'ERROR' || stU === 'FAIL' || String(lg.ev || '').toUpperCase() === 'ERROR';
           const isAlert = stU === 'ALERT' || String(lg.ev || '').toUpperCase().includes('ALERT');
@@ -3266,7 +3266,7 @@ function viewAdmin() {
       ` : ''}
       <div class="card">
         <div class="chead"><span class="ctitle">🐞 Captured Bug & Slow Feed (${(oc.events || []).length})</span><button class="btn sm" style="width:auto;padding:0 10px" data-act="loadOcrStats">↻</button></div>
-        ${!(oc.events || []).length ? '<div class="empty" style="padding:14px">Abhi koi JS/Button/API bug capture nahi hua ✅</div>' : (oc.events || []).slice().reverse().map(ev => `
+        ${!(oc.events || []).length ? '<div class="empty" style="padding:14px">No JS/Button/API errors captured yet ✅</div>' : (oc.events || []).slice().reverse().map(ev => `
           <div class="log-row ${String(ev.kind||'').includes('ERR') ? 'err' : 'warn'}">
             <div class="tli-top"><span>${esc(ev.kind)} · ${esc(ev.name)}</span><span style="font-size:10px;color:var(--muted)">${esc(ev.ts)} · ${ev.ms || 0}ms</span></div>
             <div class="tli-sub">${esc(ev.detail || '')}</div>
@@ -3301,7 +3301,7 @@ function viewAdmin() {
               <div class="ctitle" style="color:var(--err)">⚠️ Problems Detected (${rd.problems.length})</div>
               ${rd.problems.map(pr => `<div class="tli-sub" style="color:var(--text)">• ${esc(pr)}</div>`).join('')}
             </div>
-          ` : `<div style="font-size:11.5px;color:var(--ok)">✅ Koi server problem detect nahi hui — sab smooth chal raha hai.</div>`}
+          ` : `<div style="font-size:11.5px;color:var(--ok)">✅ No server issues detected — everything is running smoothly.</div>`}
           <div class="brow c3">
             <button class="btn sm pri" data-act="checkRender">↻ Check</button>
             <button class="btn sm" data-act="copyRenderLogs">📋 Copy</button>
@@ -3323,7 +3323,7 @@ function viewAdmin() {
           <input class="inp" id="renderQInp" placeholder="Filter Render logs (error, timeout, ajio)..." value="${esc(S.rq)}">
           <button class="btn pri" style="width:52px;flex-shrink:0" data-act="searchRenderLogs">Go</button>
         </div>
-        ${!rd ? '' : !(rd.logs || []).length ? '<div class="empty" style="padding:14px">Is filter me koi Render log nahi mila.</div>' : (rd.logs || []).slice(0, 80).map((lg, i) => {
+        ${!rd ? '' : !(rd.logs || []).length ? '<div class="empty" style="padding:14px">No Render logs found for this filter.</div>' : (rd.logs || []).slice(0, 80).map((lg, i) => {
           const isE = lg.lvl === 'ERROR' || lg.lvl === 'CRITICAL';
           const isW = lg.lvl === 'WARNING';
           return `
@@ -3547,7 +3547,7 @@ document.addEventListener('click', async (e) => {
     if (act === 'openPvCoupons') {
       const list = S.pvCoupons || [];
       openModal(`🎟️ Coupons (${list.length})`, !list.length
-        ? '<div class="empty">Koi active coupon nahi mila.</div>'
+        ? '<div class="empty">No active coupons found.</div>'
         : list.map(c => `
           <div class="card" style="background:var(--surface2)">
             <div class="chead">
@@ -3597,7 +3597,7 @@ document.addEventListener('click', async (e) => {
               ${it.off > 0 ? `<span class="poff">${it.off}% OFF</span>` : ''}
             </div>
             <div style="font-size:11.5px;color:var(--ok);font-weight:700">Est. Net ${inr(it.pay)}${it.coupon ? ' · 🎟️ ' + esc(it.coupon) : ''}</div>
-            <div style="font-size:11px;color:var(--muted)">⏳ Live sizes & coupons fetch ho rahe hain...</div>
+            <div style="font-size:11px;color:var(--muted)">⏳ Fetching live sizes & coupons...</div>
           </div>
         </div>
         <div class="brow c2" style="margin-top:10px">
@@ -3658,7 +3658,7 @@ document.addEventListener('click', async (e) => {
       } catch (err) {
         if (S.pvReqId !== _myPvId) return;
         openModal(mTitle, `
-          <div class="empty" style="padding:14px">${esc(err.message || 'Live preview fetch fail ho gaya.')}</div>
+          <div class="empty" style="padding:14px">${esc(err.message || 'Failed to fetch live preview.')}</div>
           <div class="brow c2">
             <button class="btn pri" data-act="trackUrl" data-url="${esc(it.url)}">+ Track Now</button>
             <button class="btn" data-act="buyProd" data-url="${esc(it.url)}">🛒 Open Ajio</button>
@@ -3678,11 +3678,11 @@ document.addEventListener('click', async (e) => {
     }
     if (act === 'submitTrack') {
       const txt = (document.getElementById('trackUrlsTa')?.value || '').trim();
-      if (!txt) return toast('Link paste karo');
+      if (!txt) return toast('Please paste a link');
       actEl.disabled = true; actEl.textContent = 'Tracking...';
       const ex = await api('POST', 'links', { text: txt });
       const links = ex.links || [];
-      if (!links.length) { actEl.disabled = false; actEl.textContent = 'Start Tracking'; return toast('Koi valid store link nahi mila'); }
+      if (!links.length) { actEl.disabled = false; actEl.textContent = 'Start Tracking'; return toast('No valid store link found'); }
       let ok = 0;
       for (const u of links.slice(0, 8)) {
         try { await api('POST', 'add', { text: u, url: u }); ok++; } catch(_){}
@@ -3696,7 +3696,7 @@ document.addEventListener('click', async (e) => {
     if (act === 'refreshProd') {
       const pid = Number(actEl.dataset.pid);
       actEl.disabled = true; actEl.textContent = '...';
-      toast('Live scrape chal raha hai...');
+      toast('Fetching live price...');
       try {
         const r = await api('POST', 'product/refresh', { pid });
         if (r && r.product && S.data && Array.isArray(S.data.products)) {
@@ -3723,7 +3723,7 @@ document.addEventListener('click', async (e) => {
       const pid = Number(actEl.dataset.pid);
       S.detailHistLoading = true;
       renderDetailSheet(false);
-      toast('Live price graph sync ho raha hai...');
+      toast('Syncing live price graph...');
       try {
         const hr = await api('POST', 'product/history', { pid, force: true });
         if (S.detailPid === pid) {
@@ -3758,7 +3758,7 @@ document.addEventListener('click', async (e) => {
       const list = p.coupons || [];
       const curB = calcCustomBill(p);
       openModal(`🎟️ Coupons (${list.length})`, !list.length
-        ? '<div class="empty">Is product pe koi active coupon nahi mila.</div>'
+        ? '<div class="empty">No active coupons available for this product.</div>'
         : list.map(c => {
             const isApplied = curB.code && curB.code === c.code;
             const canApply = c.sav > 0 || c.note === 'Free Delivery';
@@ -4025,7 +4025,7 @@ document.addEventListener('click', async (e) => {
         await loadData(true);
         if (res && res.pid) {
           openDeal(Number(res.pid));
-          toast('Tracked! Size & Target Price set karne ke liye Alert dabao.');
+          toast('Tracked! Tap Alert to set Size & Target Price.');
         } else {
           toast('Added to Deals!');
         }
@@ -4042,7 +4042,7 @@ document.addEventListener('click', async (e) => {
     if (act === 'copyActivityLogs') {
       const ld = S.ldata || {};
       const rows = ld.logs || [];
-      if (!rows.length) { toast('Copy karne ke liye koi log nahi hai'); return; }
+      if (!rows.length) { toast('No logs available to copy'); return; }
       const hdr = `=== DMRX ALERT ACTIVITY LOGS (${rows.length}/${ld.total || rows.length}) | Range: ${ld.label || S.lrange || 'today'} | Filter: ${S.lflt || 'all'} ===`;
       const lines = rows.map(lg => {
         const det = String(lg.det || '').replace(/\s*·\s*Key\s+[^|\n]+/gi, '').trim();
@@ -4101,12 +4101,12 @@ document.addEventListener('click', async (e) => {
     }
     if (act === 'searchRenderLogs') { S.rq = (document.getElementById('renderQInp')?.value || '').trim(); await loadRenderHealth(); return; }
     if (act === 'copyRenderLogs') {
-      if (!S.rdata || !S.rdata.raw_text) return toast('Pehle Check Now dabao');
+      if (!S.rdata || !S.rdata.raw_text) return toast('Tap Check first');
       copyText(S.rdata.raw_text, 'Current deploy Render logs copied!');
       return;
     }
     if (act === 'dlRenderLogs') {
-      if (!S.rdata || !S.rdata.raw_text) return toast('Pehle Check Now dabao');
+      if (!S.rdata || !S.rdata.raw_text) return toast('Tap Check first');
       try {
         const blob = new Blob([S.rdata.raw_text], { type: 'text/plain;charset=utf-8' });
         const url = URL.createObjectURL(blob);
@@ -4268,7 +4268,7 @@ async function runAjioSearch(startPage) {
   if (szEl) S.ssz = szEl.value.trim();
   const sortEl = document.getElementById('ssortSel');
   if (sortEl) S.ssort = sortEl.value;
-  if (S.sq.length < 2) { toast('Kam se kam 2 letters daalo'); return; }
+  if (S.sq.length < 2) { toast('Enter at least 2 characters'); return; }
   S.sloading = true;
   renderMain();
   try {
