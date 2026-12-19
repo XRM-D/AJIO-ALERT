@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v61 · 18 Dec 2026 · 09:45 PM IST
+# DMRX ALERT | webapp_app.py | v62 · 19 Dec 2026 · 06:55 AM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -683,7 +683,7 @@ def _data(db, chat_id: int, is_adm: bool) -> dict:
         .limit(150)
         .all()
     )
-    alerts = db.query(Alert).filter(Alert.chat_id == chat_id).order_by(Alert.id.desc()).limit(300).all()
+    alerts = db.query(Alert).filter(Alert.chat_id == chat_id).order_by(Alert.is_active.desc(), Alert.id.desc()).limit(300).all()
     known = {p.id for p in rows}
     extra_ids = {a.product_id for a in alerts} - known
     if extra_ids:
@@ -1132,6 +1132,8 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 return 200, _run_bg_scrape(chat_id, p_url, trigger="REFRESH", product_id=pid)
             if name == "product/color":
                 c_url = str(body.get("url") or "").strip()[:1000]
+                if c_url.startswith("/"):
+                    c_url = "https://www.ajio.com" + c_url
                 if not extract_all_supported_urls(c_url):
                     raise ApiError("Valid colour URL nahi mila.")
                 db.close()
@@ -1161,18 +1163,31 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                 watched = db.query(UserWatch).filter(UserWatch.chat_id == chat_id, UserWatch.product_id == pid).first()
                 if not watched:
                     raise ApiError("Pehle product add karo.", 404)
-                al = Alert(
-                    chat_id=chat_id,
-                    product_id=pid,
-                    alert_type="combo",
-                    target_price=_int(body, "target", 0, 10_000_000, 0),
-                    target_size=_clean_size(body.get("size")),
-                    check_interval_min=_int(body, "mins", 1, 1440, 5),
-                    coupon_alert=bool(body.get("cpn_new", False)),
-                    coupon_remove_alert=bool(body.get("cpn_rem", False)),
-                    is_active=True,
-                )
-                db.add(al)
+                existing_als = db.query(Alert).filter(Alert.chat_id == chat_id, Alert.product_id == pid).order_by(Alert.id.desc()).all()
+                if existing_als:
+                    al = existing_als[0]
+                    for dup_al in existing_als[1:]:
+                        db.delete(dup_al)
+                    al.alert_type = "combo"
+                    al.target_price = _int(body, "target", 0, 10_000_000, 0)
+                    al.target_size = _clean_size(body.get("size"))
+                    al.check_interval_min = _int(body, "mins", 1, 1440, 5)
+                    al.coupon_alert = bool(body.get("cpn_new", False))
+                    al.coupon_remove_alert = bool(body.get("cpn_rem", False))
+                    al.is_active = True
+                else:
+                    al = Alert(
+                        chat_id=chat_id,
+                        product_id=pid,
+                        alert_type="combo",
+                        target_price=_int(body, "target", 0, 10_000_000, 0),
+                        target_size=_clean_size(body.get("size")),
+                        check_interval_min=_int(body, "mins", 1, 1440, 5),
+                        coupon_alert=bool(body.get("cpn_new", False)),
+                        coupon_remove_alert=bool(body.get("cpn_rem", False)),
+                        is_active=True,
+                    )
+                    db.add(al)
                 db.commit()
                 p = db.query(Product).filter(Product.id == pid).first()
                 if p:
@@ -3654,21 +3669,64 @@ document.addEventListener('click', async (e) => {
     if (act === 'openColors') {
       const p = (S.data.products || []).find(x => x.id === Number(actEl.dataset.pid));
       if (!p) return;
-      openModal(`🎨 Colours (${(p.colors || []).length})`, (p.colors || []).map(c => `
+      const _skuOf = (u) => {
+        const m = String(u || '').match(/\/p\/([a-z0-9_-]+)/i);
+        return m ? m[1].toLowerCase() : String(u || '').trim().toLowerCase().replace(/\?.*$/, '');
+      };
+      const curSku = _skuOf(p.url);
+      const allProds = S.data.products || [];
+      openModal(`🎨 Colours (${(p.colors || []).length})`, (p.colors || []).map(c => {
+        const cUrl = String(c.url || '').startsWith('/') ? ('https://www.ajio.com' + c.url) : String(c.url || '');
+        const cSku = _skuOf(cUrl);
+        const isCur = curSku && cSku === curSku;
+        const ex = !isCur ? allProds.find(x => _skuOf(x.url) === cSku) : null;
+        let btnHtml = '';
+        if (isCur) {
+          btnHtml = `<span class="chip ok" style="padding:5px 10px">✓ Current</span>`;
+        } else if (ex) {
+          btnHtml = `<button class="btn sm ok" style="width:104px" data-act="switchColor" data-pid="${ex.id}" data-url="${esc(cUrl)}" data-cname="${esc(c.name)}">Switch · ${inr(ex.price)}</button>`;
+        } else {
+          btnHtml = `<button class="btn sm pri" style="width:104px" data-act="switchColor" data-url="${esc(cUrl)}" data-cname="${esc(c.name)}">View Colour</button>`;
+        }
+        return `
         <div class="chkrow">
           <span>${esc(c.name)}</span>
-          <button class="btn sm pri" style="width:96px" data-act="switchColor" data-url="${esc(c.url)}">Track Colour</button>
-        </div>
-      `).join(''));
+          ${btnHtml}
+        </div>`;
+      }).join(''));
       return;
     }
 
     if (act === 'switchColor') {
-      actEl.disabled = true; actEl.textContent = '...';
-      await api('POST', 'product/color', { url: actEl.dataset.url });
-      closeModal();
-      toast('Colour tracked!');
-      await loadData(true);
+      const exPid = Number(actEl.dataset.pid || 0);
+      const cName = actEl.dataset.cname || 'Colour';
+      if (exPid > 0 && (S.data.products || []).some(x => x.id === exPid)) {
+        closeModal();
+        S.detailPid = exPid;
+        S.detailGalIdx = 0;
+        renderDetailSheet(true);
+        toast(`Switched to ${cName}`);
+        return;
+      }
+      const prevTxt = actEl.textContent;
+      actEl.disabled = true; actEl.textContent = 'Loading…';
+      try {
+        const res = await api('POST', 'product/color', { url: actEl.dataset.url });
+        await loadData(true);
+        const newPid = Number((res && res.pid) || 0);
+        closeModal();
+        if (newPid > 0 && (S.data.products || []).some(x => x.id === newPid)) {
+          S.detailPid = newPid;
+          S.detailGalIdx = 0;
+          renderDetailSheet(true);
+          toast(`Switched to ${cName}!`);
+        } else {
+          toast(`${cName} tracked!`);
+        }
+      } catch (err) {
+        actEl.disabled = false; actEl.textContent = prevTxt;
+        toast(err && err.message ? err.message : 'Colour load failed');
+      }
       return;
     }
 

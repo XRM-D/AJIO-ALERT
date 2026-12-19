@@ -1,4 +1,4 @@
-### Latest Release — `v61 · 18 Dec 2026 · 09:45 PM IST`
+### Latest Release — `v62 · 19 Dec 2026 · 06:55 AM IST`
 - **Ajio 200 OK Empty-Search Credit-Burn Fix (`scraper.py`)**:
   - Fixed `search_ajio_products` rejecting valid Ajio `200 OK` 0-result JSON responses (e.g. 12-digit ART `443127732015` when Ajio expects `base9` `443127732`), which previously burned 8 ScraperAPI calls (~88 credits) and crashed with `Ajio search failed (direct: HTTP 403)` before `base9` fallback could run. Now accepts valid JSON on the 1st call (1 cr, ~3s) so `base9` fallback runs immediately.
 - **BuyHatke `len:43k pd:1 pts=0` & 302 Canonical URL Fix (`webapp_views.py`)**:
@@ -100,6 +100,11 @@ After Render redeploys, Telegram automatically updates the `/` command menu on s
 - **`v47`:** Digits-only tag scan display & search (removed extra ART/size/color/MRP labels).
 - **`v45`:** Filtered `/diag` DB errors to current deploy boot time (`_BOT_BOOT_UTC`).
 - **`v44`:** Added image-document routing to tag scanner and `%` progress bar.
+
+### v62 (19 Dec 2026 · 06:55 AM IST)
+- **Fixed WebView `🎨 Colours` Switcher**: Clicking a colour in the `Colours` modal now immediately switches the detail sheet (`S.detailPid = newPid`, resets gallery index, re-renders photo, colour name, price, sizes, bill, and price history). Already-tracked colours show a green **`Switch · ₹Price`** button (0 credits, instant switch), the open colour shows **`✓ Current`**, and relative Ajio URLs (`/p/...`) are normalized on the backend.
+- **Prevented Duplicate Alerts & Sorted Active Alerts First**: `POST /api/alert` now updates an existing alert for `(chat_id, product_id)` instead of creating duplicate rows, and the Alerts tab always sorts **Active** alerts at the very top above paused alerts.
+- **Cleaned Activity Log Exports**: Deduplicated repeated `AUTO_CHECK` verdict strings and redacted legacy `KEY_HEALTH` masked key prefixes (`xxxxxx•••xxxx`) in `.txt` / Copy exports.
 
 ### v61 (18 Dec 2026 · 09:45 PM IST)
 - **Fixed `📊 Analyse` Button Crash**: Escaped raw `<1%` → `&lt;1%` in `bot.py` (`logs:analyse:*`) so Telegram HTML parser no longer throws `unsupported start tag "1%"`.

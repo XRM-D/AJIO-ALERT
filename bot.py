@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v61 · 18 Dec 2026 · 09:45 PM IST
+# DMRX ALERT | bot.py | v62 · 19 Dec 2026 · 06:55 AM IST
 import asyncio
 import time
 import csv
@@ -3296,7 +3296,7 @@ def _format_box_log_entry(r, u_map: Optional[Dict[int, str]] = None, show_user: 
     """Formats a single ActivityLog entry as a crisp bold Unicode box card."""
     et = (r.event_type or "").upper()
     st = (r.status or "INFO").upper()
-    det = re.sub(r"\s*·\s*Key\s+[^\s|·]+", "", (r.details or "").strip(), flags=re.I)
+    det = re.sub(r"\b[A-Za-z0-9]{4,8}•••[A-Za-z0-9]{3,6}\b", "[key]", re.sub(r"\s*·\s*Key\s+[^\s|·]+", "", (r.details or "").strip(), flags=re.I))
     det_lo = det.lower()
     cr_n = int(r.credits_used or 0)
     ts_s = _fmt_ist_short_hm(r.created_at)
@@ -6603,7 +6603,7 @@ async def _send_logs_txt_export(
             ev = (r.event_type or "INFO").upper()
             st = (r.status or "OK").upper()
             pt = (r.product_title or "").strip()
-            det = re.sub(r"\s*·\s*Key\s+[^\s|·]+", "", (r.details or "").strip(), flags=re.I)
+            det = re.sub(r"\b[A-Za-z0-9]{4,8}•••[A-Za-z0-9]{3,6}\b", "[key]", re.sub(r"\s*·\s*Key\s+[^\s|·]+", "", (r.details or "").strip(), flags=re.I))
             url_s = (r.site_url or "").strip()
             out_lines.append(f"[{idx:04d}] [{ts_s}] [{ev}] [{st}] [{cr_s}]")
             if pt:
@@ -9485,7 +9485,7 @@ async def _run_scheduled_checks_inner(context: ContextTypes.DEFAULT_TYPE, force_
                 lmeta = getattr(prod, "_last_log_meta", None) or {}
                 base_det = lmeta.get("details") or f"Live ₹{prod.current_price:,}"
                 if verdicts:
-                    full_det = f"{base_det} | " + " ; ".join(verdicts[:2])
+                    full_det = f"{base_det} | " + " ; ".join(list(dict.fromkeys(verdicts)))
                 elif not alerts:
                     full_det = f"{base_det} | ℹ️ No active alert"
                 else:
