@@ -1,4 +1,4 @@
-# DMRX ALERT | scraper.py | v63 · 19 Dec 2026 · 07:35 AM IST
+# DMRX ALERT | scraper.py | v66 · 19 Dec 2026 · 07:55 AM IST
 import logging
 logger = logging.getLogger("scraper")
 import asyncio
@@ -213,33 +213,8 @@ async def resolve_short_url(
     if "ajio.com" in cleaned.lower() and "/p/" in cleaned:
         return cleaned
 
-    headers = {
-        "User-Agent": DESKTOP_UA,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-IN,en;q=0.9",
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=18.0, follow_redirects=True, headers=headers) as client:
-            resp = await client.get(url)
-            candidates = [str(resp.url)]
-            for h in resp.history:
-                loc = h.headers.get("location")
-                if loc:
-                    candidates.append(loc)
-                candidates.append(str(h.url))
-            for cand in candidates:
-                hit = _clean_ajio_url(cand)
-                if "ajio.com" in hit.lower() and "/p/" in hit:
-                    return hit
-            hit = _extract_ajio_pdp_from_blob(resp.text or "")
-            if hit:
-                return hit
-    except Exception:
-        pass
-
     key_list = _rotate_keys(list(scraperapi_keys or []) + ([scraperapi_key] if scraperapi_key else []))
-    for eff_sapi in key_list:
+    for eff_sapi in key_list[:2]:
         try:
             async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
                 resp = await client.get(
@@ -256,6 +231,31 @@ async def resolve_short_url(
                     return hit
         except Exception:
             continue
+
+    if not key_list:
+        headers = {
+            "User-Agent": MOBILE_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-IN,en;q=0.9",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
+                resp = await client.get(url)
+                candidates = [str(resp.url)]
+                for h in resp.history:
+                    loc = h.headers.get("location")
+                    if loc:
+                        candidates.append(loc)
+                    candidates.append(str(h.url))
+                for cand in candidates:
+                    hit = _clean_ajio_url(cand)
+                    if "ajio.com" in hit.lower() and "/p/" in hit:
+                        return hit
+                hit = _extract_ajio_pdp_from_blob(resp.text or "")
+                if hit:
+                    return hit
+        except Exception:
+            pass
 
     return cleaned
 
@@ -1651,19 +1651,7 @@ async def fetch_ajio_product(
             res["duration_sec"] = round(time.time() - t0, 1)
             return res
 
-    # 1.5) Fast 0-credit Direct Mobile API probe (2.8s timeout; auto-skipped 30m if Render IP is blocked)
-    global _AJIO_DIRECT_BLOCKED_UNTIL
-    if time.time() >= _AJIO_DIRECT_BLOCKED_UNTIL:
-        res_dir = await _fetch_via_ajio_api(sku, cookies, proxy_url=eff_proxy, timeout=2.8)
-        if res_dir and res_dir.get("current_price", 0) > 0:
-            res_dir["resolved_url"] = resolved_url
-            res_dir["credits_used"] = 0
-            res_dir["visited_url"] = f"https://www.ajio.com/api/p/{sku}"
-            res_dir["api_key_masked"] = "Direct Mobile"
-            res_dir["fetch_method"] = "ajio_direct_mobile_json"
-            res_dir["duration_sec"] = round(time.time() - t0, 1)
-            return res_dir
-        _AJIO_DIRECT_BLOCKED_UNTIL = time.time() + 1800.0
+    # 1.5) Direct Render IP is skipped whenever ScraperAPI keys are configured (100% ScraperAPI-first!)
 
     sapi_err = ""
     _now_ts = time.time()
@@ -1710,7 +1698,7 @@ async def fetch_ajio_product(
             return res
         sapi_err = err
 
-    res = await _fetch_via_ajio_api(sku, cookies, proxy_url=eff_proxy)
+    res = (await _fetch_via_ajio_api(sku, cookies, proxy_url=eff_proxy)) if not key_list else None
     if res and res.get("current_price", 0) > 0:
         res["resolved_url"] = resolved_url
         res["credits_used"] = 0
@@ -2497,8 +2485,8 @@ async def search_ajio_products(
             if first_parsed is not None:
                 break
 
-    # Fallback 1: Direct Ajio API
-    if first_parsed is None:
+    # Fallback 1: Direct Ajio API (only if no ScraperAPI keys configured)
+    if first_parsed is None and not keys:
         try:
             r = await client.get(first_url, headers=headers, timeout=6.0)
             if r.status_code == 200 and "access denied" not in (r.text or "")[:800].lower():

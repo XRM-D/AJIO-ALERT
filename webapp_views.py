@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_views.py | v63 · 19 Dec 2026 · 07:35 AM IST
+# DMRX ALERT | webapp_views.py | v66 · 19 Dec 2026 · 07:55 AM IST
 """
 DMRX ALERT — Zero-OOM Dark-Mode Telegram Mini-App Views (Pure Stdlib)
 Serves:
@@ -68,32 +68,39 @@ _BH_MOBILE_HEADERS = {
 _BH_API_BLOCKED_UNTIL = 0.0
 
 
-def _extract_bh_pos_pid(clean_u: str) -> List[Tuple[int, str, str]]:
+def _extract_bh_pos_pid(clean_u: str, sku: str = "") -> List[Tuple[int, str, str]]:
     """Extracts (site_pos, store_pid, url_slug) candidates for fast direct productData lookup."""
     u = (clean_u or "").strip()
-    if not u:
+    sk = (sku or "").strip()
+    if sk.lower() in ("unknown", "unknown_sku", "none"):
+        sk = ""
+    if not u and not sk:
         return []
     low = u.lower()
     out: List[Tuple[int, str, str]] = []
     if "ajio.com" in low:
         m = re.search(r"/p/([A-Za-z0-9_-]+)", u)
-        if m:
-            sku = m.group(1)
-            out.append((2191, sku, "ajio"))
-            out.append((8975, sku, "ajio"))
-    elif "amazon." in low:
+        pid = m.group(1) if m else sk
+        if pid:
+            out.append((2191, pid, "ajio"))
+            out.append((8975, pid, "ajio"))
+    elif "amazon." in low or "amzn." in low:
         m = re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})", u, re.I)
-        if m:
-            out.append((63, m.group(1).upper(), "amazon"))
-    elif "flipkart.com" in low:
-        qs = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(u).query))
-        pid = (qs.get("pid") or "").strip()
+        pid = m.group(1).upper() if m else (sk.upper() if re.fullmatch(r"[A-Z0-9]{10}", sk, re.I) else "")
+        if pid:
+            out.append((63, pid, "amazon"))
+    elif "flipkart.com" in low or "fkrt." in low:
+        qs_low = {k.lower(): v.strip() for k, v in urllib.parse.parse_qsl(urllib.parse.urlsplit(u).query) if v.strip()}
+        pid = qs_low.get("pid", "")
+        if not pid and sk and not sk.lower().startswith("itm"):
+            pid = sk
         if pid:
             out.append((2, pid, "flipkart"))
     elif "myntra.com" in low:
         m = re.search(r"/(\d{5,12})(?:/buy)?(?:[/?#]|$)", u)
-        if m:
-            out.append((111, m.group(1), "myntra"))
+        pid = m.group(1) if m else (sk if re.fullmatch(r"\d{5,12}", sk) else "")
+        if pid:
+            out.append((111, pid, "myntra"))
     return out
 
 
@@ -967,7 +974,7 @@ def prewarm_history_async(product_url: str) -> None:
     threading.Thread(target=_runner, daemon=True, name="hist-prewarm").start()
 
 
-def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, force: bool = False, fallback_url: str = "") -> Dict[str, object]:
+def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, force: bool = False, fallback_url: str = "", sku: str = "") -> Dict[str, object]:
     """
     Fast, adaptive Price History engine using httpx + ScraperAPI (Free+Paid compatible):
       - T1: Direct httpx GET (0 cr, 6s; auto-skipped for 30m once Render datacenter IP is blocked)
@@ -1012,7 +1019,7 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
                 _HIST_INFLIGHT[clean_u] = own_ev
 
     if wait_ev is not None:
-        wait_ev.wait(timeout=20.0)
+        wait_ev.wait(timeout=12.0)
         cached2 = _HIST_CACHE.get(clean_u)
         if cached2 and (time.time() - cached2[0]) < cached2[1] and (cached2[2].get("points") or cached2[2].get("atl")):
             return cached2[2]
@@ -1021,6 +1028,7 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
             _HIST_INFLIGHT[clean_u] = own_ev
 
     try:
+        _global_deadline = time.monotonic() + 18.0
         pts_map: Dict[int, int] = {}
         stats = {"atl": 0, "ath": 0, "avg": 0}
         comp: List[dict] = []
@@ -1075,49 +1083,79 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
             _extract_canon(body, final_u)
             _merge(_parse_buyhatke_html(body))
 
-        # --- T0: Ultra-fast 0-credit Direct productData JSON + Canonical Mobile SSR (~1-4s) ---
-        _t0_cands = _extract_bh_pos_pid(clean_u)
-        if _t0_cands and time.time() >= _BH_API_BLOCKED_UNTIL:
-            _api_hdrs = {**_BH_MOBILE_HEADERS, "Accept": "application/json,text/plain,*/*;q=0.8"}
-            for _pos_id, _spid, _slug in _t0_cands:
-                try:
-                    _api_u = f"https://buyhatke.com/api/productData?pos={_pos_id}&pid={urllib.parse.quote(_spid, safe='')}"
-                    _st0, _, _b0, _ = _httpx_get_text(_api_u, headers=_api_hdrs, timeout=4.0, max_bytes=1_500_000)
-                    t0_tag = str(_st0)
-                    if _st0 == 200 and _b0 and _b0.lstrip().startswith("{"):
-                        _j0 = json.loads(_b0)
-                        _c0, _st_d0, _qp0 = _parse_bh_productdata_json(_j0, _slug, _pos_id)
-                        if _st_d0:
-                            _merge(_st_d0)
-                        if _qp0 and not q_backup_pts:
-                            q_backup_pts = _qp0
-                        if _c0:
-                            canon_url = _c0
-                            break
-                    elif _st0 in (403, 429, 503):
-                        _BH_API_BLOCKED_UNTIL = time.time() + 600.0
+        # --- SMART HYBRID Routing (proven on live Render Deploy #39):
+        #   1) T0a productData JSON: Render IP is NOT blocked (200 OK in ~0.3s, 0 cr) -> keep BOTH (Direct first, ScraperAPI fallback!)
+        #   2) HTML page (price-in-india): Render IP IS blocked (403) -> skip direct HTML when ScraperAPI keys exist, go straight to T2 ScraperAPI! ---
+        api_keys = _get_active_scraperapi_keys(db) if (allow_paid and db is not None) else []
+        _t0_cands = _extract_bh_pos_pid(clean_u, sku=sku)
+
+        if _t0_cands:
+            _t0_got_resp = False
+            # Step 1: Direct Render IP first (0 credits, ~0.3s)
+            if time.time() >= _BH_API_BLOCKED_UNTIL:
+                _api_hdrs = {**_BH_MOBILE_HEADERS, "Accept": "application/json,text/plain,*/*;q=0.8"}
+                for _pos_id, _spid, _slug in _t0_cands:
+                    if time.monotonic() >= _global_deadline - 3.0:
                         break
-                except Exception as _e0:
-                    t0_tag = _short_err(_e0)
-                    break
+                    try:
+                        _api_u = f"https://buyhatke.com/api/productData?pos={_pos_id}&pid={urllib.parse.quote(_spid, safe='')}"
+                        _st0, _, _b0, _ = _httpx_get_text(_api_u, headers=_api_hdrs, timeout=3.0, max_bytes=1_500_000)
+                        t0_tag = str(_st0)
+                        if _st0 == 200 and _b0 and _b0.lstrip().startswith("{"):
+                            _t0_got_resp = True
+                            _j0 = json.loads(_b0)
+                            _c0, _st_d0, _qp0 = _parse_bh_productdata_json(_j0, _slug, _pos_id)
+                            if _st_d0:
+                                _merge(_st_d0)
+                            if _qp0 and not q_backup_pts:
+                                q_backup_pts = _qp0
+                            if _c0:
+                                canon_url = _c0
+                                break
+                        elif _st0 in (403, 429, 503):
+                            _BH_API_BLOCKED_UNTIL = time.time() + 600.0
+                            break
+                    except Exception as _e0:
+                        t0_tag = _short_err(_e0)
+                        break
 
-            # T0b: Fetch canonical price-in-india-<pos>-<internalPid> HTML directly (0 credits, ~3-4s)
-            if canon_url and len(pts_map) < 2 and time.time() >= _BH_DIRECT_BLOCKED_UNTIL:
-                try:
-                    _st0b, _fu0b, _b0b, _ = _httpx_get_text(canon_url, headers=_BH_MOBILE_HEADERS, timeout=7.5, max_bytes=6_000_000)
-                    t0_tag = f"{t0_tag}/{_st0b}"
-                    if _st0b == 200 and _b0b:
-                        _ingest_html(_b0b, _fu0b or canon_url)
-                    elif _st0b in (403, 429, 503, 520, 521, 522, 525):
-                        _BH_DIRECT_BLOCKED_UNTIL = time.time() + 900.0
-                except Exception as _e0b:
-                    t0_tag = f"{t0_tag}/{_short_err(_e0b)}"
+            # Step 2: ScraperAPI fallback for T0a ONLY if Direct failed/blocked (never wastes credits when Direct succeeds!)
+            if not canon_url and not _t0_got_resp and api_keys:
+                _t0_key = api_keys[int(globals().get("_HIST_KEY_RR", 0)) % len(api_keys)]
+                for _pos_id, _spid, _slug in _t0_cands:
+                    if time.monotonic() >= _global_deadline - 3.0:
+                        break
+                    try:
+                        _api_u = f"https://buyhatke.com/api/productData?pos={_pos_id}&pid={urllib.parse.quote(_spid, safe='')}"
+                        _st0, _, _b0, _ = _httpx_get_text(
+                            "https://api.scraperapi.com",
+                            params={"api_key": _t0_key, "url": _api_u, "device_type": "mobile"},
+                            headers={"Accept": "application/json,text/plain,*/*;q=0.8"},
+                            timeout=min(4.5, max(2.0, _global_deadline - time.monotonic())),
+                            max_bytes=1_500_000,
+                        )
+                        t0_tag = f"{t0_tag}/sapi:{_st0}" if t0_tag != "skip" else f"sapi:{_st0}"
+                        if _st0 == 200 and _b0 and _b0.lstrip().startswith("{"):
+                            _j0 = json.loads(_b0)
+                            _c0, _st_d0, _qp0 = _parse_bh_productdata_json(_j0, _slug, _pos_id)
+                            if _st_d0:
+                                _merge(_st_d0)
+                            if _qp0 and not q_backup_pts:
+                                q_backup_pts = _qp0
+                            if _c0:
+                                canon_url = _c0
+                                break
+                        elif _st0 in (401, 403):
+                            break
+                    except Exception as _e0:
+                        t0_tag = f"sapi:{_short_err(_e0)}"
+                        break
 
-        # --- T1: Direct httpx GET fallback (0 credits; skipped if T0 already got full points) ---
-        if len(pts_map) < 2 and time.time() >= _BH_DIRECT_BLOCKED_UNTIL:
+        # Direct HTML (T1) ONLY when NO ScraperAPI keys exist (Render IP gets 403 on BuyHatke HTML)
+        if not api_keys and len(pts_map) < 2 and time.time() >= _BH_DIRECT_BLOCKED_UNTIL:
             try:
                 _t1_target = canon_url if "price-in-india-" in canon_url else entry_url
-                st, fu, body, _ = _httpx_get_text(_t1_target, headers=_BH_MOBILE_HEADERS, timeout=4.0, max_bytes=6_000_000)
+                st, fu, body, _ = _httpx_get_text(_t1_target, headers=_BH_MOBILE_HEADERS, timeout=min(4.0, max(1.5, _global_deadline - time.monotonic())), max_bytes=6_000_000)
                 t1_tag = str(st)
                 if st == 200 and body:
                     _ingest_html(body, fu)
@@ -1128,29 +1166,28 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
             except Exception as exc:
                 t1_tag = _short_err(exc)
                 _BH_DIRECT_BLOCKED_UNTIL = time.time() + 900.0
-                logger.info("[HIST] T1 direct failed: %s", exc)
 
         # --- Paid ScraperAPI Cascade (T2: SSR 1cr, T3: Premium SSR 10cr, T4: Render 5cr) ---
-        api_keys = _get_active_scraperapi_keys(db) if (allow_paid and len(pts_map) < 2 and db is not None) else []
         if len(pts_map) < 2 and api_keys:
             if "price-in-india-" in canon_url:
                 # T0a resolved canonical price-in-india URL -> 1-credit Mobile SSR returns full ~187KB HTML in ~2-4s!
                 tiers: List[Tuple[str, Dict[str, str], float]] = [
-                    ("sapi_ssr", {"follow_redirect": "true", "device_type": "mobile"}, 9.0),
-                    ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "mobile"}, 11.0),
-                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 24.0),
+                    ("sapi_ssr", {"follow_redirect": "true", "device_type": "mobile"}, 6.0),
+                    ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "mobile"}, 7.0),
                 ]
+                if len(q_backup_pts) < 2:
+                    tiers.append(("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 10.0))
             elif t1_tag == "200" and 15_000 <= last_len <= 120_000 and len(pts_map) < 2:
                 tiers = [
-                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 24.0),
-                    ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "mobile"}, 10.0),
-                    ("sapi_ssr", {"follow_redirect": "true", "device_type": "mobile"}, 8.0),
+                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 10.0),
+                    ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "mobile"}, 7.0),
+                    ("sapi_ssr", {"follow_redirect": "true", "device_type": "mobile"}, 6.0),
                 ]
             else:
                 tiers = [
-                    ("sapi_ssr", {"follow_redirect": "true", "device_type": "mobile"}, 9.0),
-                    ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "mobile"}, 11.0),
-                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 24.0),
+                    ("sapi_ssr", {"follow_redirect": "true", "device_type": "mobile"}, 6.0),
+                    ("sapi_prem", {"premium": "true", "follow_redirect": "true", "device_type": "mobile"}, 7.0),
+                    ("sapi_render", {"render": "true", "follow_redirect": "true", "device_type": "desktop"}, 10.0),
                 ]
                 # Adaptive fast-lane: try the last working tier first (30m TTL)
                 if _BH_BEST_TIER[0] and time.time() < _BH_BEST_TIER[1]:
@@ -1212,13 +1249,13 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
                 _hoff = _hrr % len(healthy_keys)
                 healthy_keys = healthy_keys[_hoff:] + healthy_keys[:_hoff]
 
-            _bh_deadline = time.monotonic() + 42.0
+            _bh_deadline = _global_deadline
             for tname, tparams, t_out in tiers:
-                if len(pts_map) >= 2 or time.monotonic() >= _bh_deadline:
+                if len(pts_map) >= 2 or time.monotonic() >= _bh_deadline - 1.5:
                     break
                 target_u = canon_url if "price-in-india-" in canon_url else entry_url
 
-                max_real_tries = 2 if tname in ("sapi_ssr", "sapi_render") else 1
+                max_real_tries = 1
                 real_tries = 0
                 for ak in healthy_keys:
                     if len(pts_map) >= 2 or real_tries >= max_real_tries:
@@ -1619,7 +1656,7 @@ def get_history_data_json(db, product_id: int, force: bool = False) -> Optional[
         if bh_data is None:
             try:
                 bh_data = _fetch_buyhatke_history(
-                    prod.url, db=db, allow_paid=True, force=force, fallback_url=_fb_slug_u
+                    prod.url, db=db, allow_paid=True, force=force, fallback_url=_fb_slug_u, sku=(prod.sku or "")
                 ) or {}
                 _h_src = "live_force" if force else "live"
             except Exception:
