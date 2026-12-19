@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v67 · 19 Dec 2026 · 08:05 AM IST
+# DMRX ALERT | webapp_app.py | v69 · 19 Dec 2026 · 08:42 AM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
@@ -244,7 +244,7 @@ def _format_coupons_with_savings(raw_cpns, price: int) -> list:
     return out[:12]
 
 
-def _product(p, db, hist_url, buy_url):
+def _product(p, db, hist_url, buy_url, pf_cache=None, spd_map=None):
     sizes, oos = _sizes(p)
     price = int(p.current_price or 0)
     try:
@@ -257,7 +257,13 @@ def _product(p, db, hist_url, buy_url):
     bill = {"selling_price": price, "best_coupon_code": p.best_coupon_code or "", "best_coupon_savings": int(getattr(p, "best_coupon_savings", 0) or 0), "delivery_fee": 0, "platform_fee": 0, "final_payable": int(p.final_payable or price)}
     if "plat_fees" in _CTX and "calc_bill" in _CTX:
         try:
-            d_cfg, free_min, p_cfg = _CTX["plat_fees"](db, getattr(p, "platform", ""), getattr(p, "url", ""))
+            _pk = (getattr(p, "platform", "") or "ajio").lower()
+            if pf_cache is not None and _pk in pf_cache:
+                d_cfg, free_min, p_cfg = pf_cache[_pk]
+            else:
+                d_cfg, free_min, p_cfg = _CTX["plat_fees"](db, getattr(p, "platform", ""), getattr(p, "url", ""))
+                if pf_cache is not None:
+                    pf_cache[_pk] = (d_cfg, free_min, p_cfg)
             bill = _CTX["calc_bill"](price, raw_cpns if isinstance(raw_cpns, list) else [], d_cfg, free_min, p_cfg)
             if getattr(p, "platform", "") == "myntra" and getattr(p, "best_coupon_code", "") and int(getattr(p, "best_coupon_savings", 0) or 0) > 0:
                 csav = int(p.best_coupon_savings)
@@ -314,8 +320,12 @@ def _product(p, db, hist_url, buy_url):
         else:
             checked_ago = f"{age_s // 86400}d ago"
             checked_stale = True
+    _u_norm = (p.url or "").split("?")[0].strip().lower()
+    _sm_row = (spd_map or {}).get(_u_norm) if _u_norm else None
     return {
         "id": p.id,
+        "last_spd": _sm_row[0] if _sm_row else None,
+        "last_cr": _sm_row[1] if _sm_row else None,
         "checked_at": checked_at,
         "checked_ago": checked_ago,
         "checked_stale": checked_stale,
@@ -396,7 +406,7 @@ def _compute_accurate_log_stats(db, rows=None) -> dict:
     prod_map: dict = {}
     recent_errs: list = []
 
-    CHECK_TYPES = {"AUTO_CHECK", "CHECK_ALL", "TRACK", "EXP_TRACK", "REFRESH", "COLOR_SWITCH", "EXP_SEARCH", "ERROR"}
+    CHECK_TYPES = {"AUTO_CHECK", "CHECK_ALL", "TRACK", "EXP_TRACK", "REFRESH", "COLOR_SWITCH", "EXP_SEARCH", "GRAPH", "ERROR"}
     PROD_CHECK_TYPES = {"AUTO_CHECK", "CHECK_ALL", "TRACK", "EXP_TRACK", "REFRESH", "COLOR_SWITCH"}
 
     for sl in stat_logs:
@@ -609,15 +619,17 @@ def _admin_payload(db) -> dict:
         key_rows.append({"idx": idx, "masked": mask_fn(k), "rem": rv, "exp": exp_map.get(k, "")})
 
     proxies = _CTX["get_proxies"](db) if "get_proxies" in _CTX else []
+    from sqlalchemy import func as _sa_func
     users = db.query(BotUser).order_by(BotUser.created_at.desc()).limit(50).all()
     today = _CTX["ist_today"]()
+    _u_ids = [u.chat_id for u in users]
+    _w_cnt_map = dict(db.query(UserWatch.chat_id, _sa_func.count(UserWatch.id)).filter(UserWatch.chat_id.in_(_u_ids)).group_by(UserWatch.chat_id).all()) if _u_ids else {}
+    _a_cnt_map = dict(db.query(Alert.chat_id, _sa_func.count(Alert.id)).filter(Alert.chat_id.in_(_u_ids), Alert.is_active == True).group_by(Alert.chat_id).all()) if _u_ids else {}
     u_map = {}
     user_rows = []
     for u in users:
         u_map[u.chat_id] = f"@{u.username}" if u.username else (u.full_name or str(u.chat_id))[:16]
         cr_t = int(u.credits_used_today or 0) if u.credits_reset_date == today else 0
-        links_c = db.query(UserWatch).filter(UserWatch.chat_id == u.chat_id).count()
-        alerts_c = db.query(Alert).filter(Alert.chat_id == u.chat_id, Alert.is_active == True).count()
         user_rows.append({
             "cid": u.chat_id,
             "name": (u.full_name or u.username or str(u.chat_id))[:24],
@@ -626,12 +638,12 @@ def _admin_payload(db) -> dict:
             "cr_today": cr_t,
             "cr_total": int(u.credits_used_total or 0),
             "lim": int(getattr(u, "daily_credit_limit", 0) or 0),
-            "links": links_c,
-            "alerts": alerts_c,
+            "links": int(_w_cnt_map.get(u.chat_id, 0)),
+            "alerts": int(_a_cnt_map.get(u.chat_id, 0)),
         })
 
-    logs = db.query(ActivityLog).order_by(ActivityLog.id.desc()).limit(60).all()
-    log_rows = [_serialize_log_row(lg, u_map=u_map) for lg in logs]
+    _stat_logs = db.query(ActivityLog).order_by(ActivityLog.id.desc()).limit(1000).all()
+    log_rows = [_serialize_log_row(lg, u_map=u_map) for lg in _stat_logs[:60]]
 
     return {
         "quiet": get_setting_str(db, "quiet_hours_enabled", "0") == "1",
@@ -655,7 +667,7 @@ def _admin_payload(db) -> dict:
         "proxies": [str(px) for px in proxies[:30]],
         "users": user_rows,
         "logs": log_rows,
-        "log_stats": _compute_accurate_log_stats(db),
+        "log_stats": _compute_accurate_log_stats(db, rows=_stat_logs),
         "live": {
             "total_products": db.query(Product).count(),
             "active_alerts": db.query(Alert).filter(Alert.is_active == True).count(),
@@ -689,8 +701,27 @@ def _data(db, chat_id: int, is_adm: bool) -> dict:
     if extra_ids:
         rows += db.query(Product).filter(Product.id.in_(extra_ids)).all()
     _, used_t, lim_t = check_user_credit_limit(db, chat_id, is_adm, _CTX["ist_today"]())
+    _pf_cache = {}
+    _spd_map = {}
+    try:
+        _recent_chk = (
+            db.query(ActivityLog.site_url, ActivityLog.details, ActivityLog.credits_used)
+            .filter(ActivityLog.event_type.in_(("TRACK", "REFRESH", "AUTO_CHECK", "COLOR_SWITCH", "EXP_TRACK")))
+            .order_by(ActivityLog.id.desc())
+            .limit(180)
+            .all()
+        )
+        for _su, _sd, _scr in _recent_chk:
+            _uk = (_su or "").split("?")[0].strip().lower()
+            if not _uk or _uk in _spd_map:
+                continue
+            _ms = re.search(r"\((\d+(?:\.\d+)?)s\)", _sd or "")
+            if _ms:
+                _spd_map[_uk] = (float(_ms.group(1)), int(_scr or 0))
+    except Exception:
+        pass
     out = {
-        "products": [_product(p, db, _CTX["hist_url"], lambda u, pl: _CTX["wrap_url"](u, pl, db)) for p in rows],
+        "products": [_product(p, db, _CTX["hist_url"], lambda u, pl: _CTX["wrap_url"](u, pl, db), pf_cache=_pf_cache, spd_map=_spd_map) for p in rows],
         "watched": list(known),
         "alerts": [_alert(a) for a in alerts],
         "webview": is_webview_on(db, chat_id),
@@ -758,8 +789,37 @@ def _run_bg_scrape(chat_id: int, url: str, hint: str = "", trigger: str = "TRACK
         if not _ADD_SEM.acquire(timeout=5):
             raise ApiError("Server busy hai, thodi der me try karo.", 503)
         try:
+            _t0_sc = time.monotonic()
             pid = _run_coro(_scrape(url, chat_id, hint, trigger=trigger, product_id=product_id), timeout=100)
-            return {"pid": pid}
+            elapsed_s = round(time.monotonic() - _t0_sc, 1)
+            prod_out = None
+            last_cr = None
+            try:
+                _db_s = SessionLocal()
+                try:
+                    _p_obj = _db_s.query(Product).filter(Product.id == pid).first()
+                    if _p_obj:
+                        _lg_last = (
+                            _db_s.query(ActivityLog.credits_used)
+                            .filter(ActivityLog.chat_id == chat_id)
+                            .order_by(ActivityLog.id.desc())
+                            .first()
+                        )
+                        if _lg_last:
+                            last_cr = int(_lg_last[0] or 0)
+                        _u_k = (_p_obj.url or "").split("?")[0].strip().lower()
+                        prod_out = _product(
+                            _p_obj,
+                            _db_s,
+                            _CTX["hist_url"],
+                            lambda u, pl: _CTX["wrap_url"](u, pl, _db_s),
+                            spd_map={_u_k: (elapsed_s, last_cr)} if _u_k else None,
+                        )
+                finally:
+                    _db_s.close()
+            except Exception:
+                pass
+            return {"pid": pid, "elapsed_s": elapsed_s, "credits_used": last_cr, "product": prod_out}
         finally:
             _ADD_SEM.release()
     finally:
@@ -1099,7 +1159,10 @@ def handle_api(method: str, name: str, body: dict, init_data: str):
                         raise ApiError("Product nahi mila.", 404)
                 h_fn = _CTX.get("history_json")
                 if h_fn:
-                    res = h_fn(db, pid, force=bool(body.get("force", False))) or {}
+                    try:
+                        res = h_fn(db, pid, force=bool(body.get("force", False)), chat_id=chat_id) or {}
+                    except TypeError:
+                        res = h_fn(db, pid, force=bool(body.get("force", False))) or {}
                 else:
                     snaps = db.query(PriceSnapshot).filter(PriceSnapshot.product_id == pid).order_by(PriceSnapshot.recorded_at.asc()).limit(400).all()
                     pts = []
@@ -1958,6 +2021,8 @@ const S = {
   detailPid: null,
   detailHist: null,
   detailHistLoading: false,
+  lastScrapeMeta: {},
+  logStatsOpen: false,
   detailHistRange: 'All',
   detailAn: null,
   detailAnLoading: false,
@@ -2085,6 +2150,38 @@ function copyText(txt, msg) {
     try { _copyFallback(txt); toast(msg || 'Copied!'); } catch(_) { toast('Copy failed'); }
   }
 }
+function itemEmoji(title) {
+  const t = String(title || '').toLowerCase();
+  if (/\b(jacket|hoodie|coat|blazer|sweatshirt|sweater|cardigan|pullover|windcheater|bomber|parka|shrug)\b/.test(t)) return '🧥';
+  if (/\b(jeans|trouser|pant|jogger|track\s*pant|short|chino|legging|cargo|pyjama|pajama|dhoti|salwar|palazzo|tight)\b/.test(t)) return '👖';
+  if (/\b(t-?shirt|tee|polo|jersey|vest|tank|crop\s*top|top)\b/.test(t)) return '👕';
+  if (/\b(shirt|kurta|kurti|tunic|tie|formal|oxford|linen)\b/.test(t)) return '👔';
+  if (/\b(dress|gown|frock|saree|sari|skirt|lehenga|jumpsuit|anarkali)\b/.test(t)) return '👗';
+  if (/\b(sock|stocking)\b/.test(t)) return '🧦';
+  if (/\b(boot|chelsea)\b/.test(t)) return '👢';
+  if (/\b(slide|slipper|flip[- ]?flop|sandal|chappal|clog|floaters)\b/.test(t)) return '🩴';
+  if (/\b(shoe|sneaker|running|loafer|trainer|footwear|derby|brogue|moccasin|heel|pump)\b/.test(t)) return '👟';
+  if (/\b(cap|hat|beanie|bucket\s*hat|visor)\b/.test(t)) return '🧢';
+  if (/\b(glove|mitten)\b/.test(t)) return '🧤';
+  if (/\b(scarf|muffler|stole|dupatta|shawl)\b/.test(t)) return '🧣';
+  if (/\b(sunglass|goggle|aviator|wayfarer)\b/.test(t)) return '🕶️';
+  if (/\b(glass|eyewear|spectacle|frame)\b/.test(t)) return '👓';
+  if (/\b(backpack|rucksack|duffle|duffel)\b/.test(t)) return '🎒';
+  if (/\b(wallet|purse|clutch|pouch|card\s*holder)\b/.test(t)) return '👛';
+  if (/\b(bag|tote|sling|handbag|satchel|messenger)\b/.test(t)) return '👜';
+  if (/\b(watch|smartwatch)\b/.test(t)) return '⌚';
+  return '👕';
+}
+function fmtAgo(epoch, fallbackTxt) {
+  const ep = Number(epoch || 0);
+  if (!ep) return { text: fallbackTxt || 'Not checked', stale: true };
+  const age = Math.max(0, Math.floor(Date.now() / 1000) - ep);
+  if (age < 90) return { text: 'Live · just now', stale: false };
+  if (age < 900) return { text: 'Live · ' + Math.floor(age / 60) + 'm ago', stale: false };
+  if (age < 3600) return { text: Math.floor(age / 60) + 'm ago', stale: true };
+  if (age < 86400) return { text: Math.floor(age / 3600) + 'h ' + Math.floor((age % 3600) / 60) + 'm ago', stale: true };
+  return { text: Math.floor(age / 86400) + 'd ago', stale: true };
+}
 function openExt(url) {
   if (!url) return;
   if (tg && tg.openLink) { try { tg.openLink(url); return; } catch(e){} }
@@ -2165,11 +2262,13 @@ let _logsAutoT = null;
 function _syncLogsAutoRefresh() {
   clearInterval(_logsAutoT);
   _logsAutoT = setInterval(() => {
-    if (document.hidden) return;
-    if (typeof S !== 'undefined' && S.tab === 'logs' && !S.lloading && (S.lpage || 1) === 1 && typeof loadLogs === 'function') {
+    if (document.hidden || typeof S === 'undefined') return;
+    if (S.tab === 'logs' && !S.lloading && (S.lpage || 1) === 1 && typeof loadLogs === 'function') {
       loadLogs(true);
+    } else if (S.tab === 'admin' && S.admSub === 'keys' && typeof loadData === 'function') {
+      loadData(true);
     }
-  }, 25000);
+  }, 15000);
 }
 _syncLogsAutoRefresh();
 async function loadData(silent = false) {
@@ -2619,7 +2718,7 @@ function renderDetailSheet(resetScroll = false) {
     let inner = '';
 
     if (S.detailAnTab === 'all' || S.detailAnTab === 'sizes') {
-      inner += `<div class="ctitle" style="margin-top:4px">📦 Size Stock Timeline (${szs.length})</div>`;
+      inner += `<div class="ctitle" style="margin-top:4px">${itemEmoji(p.title)} Size Stock Timeline (${szs.length})</div>`;
       inner += !szs.length ? '<div class="tli-sub">Abhi size timeline record nahi hua.</div>' : szs.map(s => `
         <div class="tli ${s.live ? 'live' : 'oos'}">
           <div class="tli-top">
@@ -2688,7 +2787,7 @@ function renderDetailSheet(resetScroll = false) {
     <div class="shead">
       <button class="btn sm" style="width:auto;padding:0 10px" data-act="closeDeal">← Deals</button>
       <span class="stitle">${esc(p.brand || p.store)} · ${esc(p.store.toUpperCase())}</span>
-      <span class="fresh ${p.checked_stale ? 'stale' : ''}">● ${esc(p.checked_ago)}</span>
+      ${(() => { const ag = fmtAgo(p.checked_epoch, p.checked_ago); return `<span class="fresh ${ag.stale ? 'stale' : ''}">● ${esc(ag.text)}</span>`; })()}
     </div>
     <div class="sbody">
       <div class="card">
@@ -2700,13 +2799,13 @@ function renderDetailSheet(resetScroll = false) {
           </div>
           <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px">
             <div style="font-size:13.5px;font-weight:900;line-height:1.28">${esc(p.title)}</div>
-            <div style="font-size:10.5px;color:var(--muted)">${p.color ? esc(p.color) + ' · ' : ''}Scraped: <b style="color:var(--text)">${esc(p.checked_at)}</b></div>
+            ${(() => { const sm = (S.lastScrapeMeta && S.lastScrapeMeta[p.id]) || (p.last_spd != null ? { s: p.last_spd, cr: p.last_cr } : null); return `<div style="font-size:10.5px;color:var(--muted)">${p.color ? esc(p.color) + ' · ' : ''}Scraped: <b style="color:var(--text)">${esc(p.checked_at)}</b>${sm ? ` · <b style="color:var(--ok)">⚡ ${sm.s}s${sm.cr != null ? ' · ' + sm.cr + ' cr' : ''}</b>` : ''}</div>`; })()}
             <div class="dprices">
               <span class="pnow" style="font-size:18px">${inr(p.price)}</span>
               ${p.mrp > p.price ? `<span class="pmrp">${inr(p.mrp)}</span>` : ''}
               ${p.off > 0 ? `<span class="poff">${p.off}% OFF</span>` : ''}
             </div>
-            <div style="font-size:11px;color:var(--ok)">${lsz.length ? '🟢 In Stock: ' + esc(lsz.join(', ')) : '⛔ Out of Stock'}</div>
+            <div style="font-size:11px;font-weight:700;color:${lsz.length ? 'var(--ok)' : 'var(--err)'}">${lsz.length ? itemEmoji(p.title) + ' In Stock: ' + esc(lsz.join(', ')) : '⛔ Out of Stock'}</div>
             ${osz.length ? `<div style="font-size:10.5px;color:var(--err)">⛔ OOS: ${esc(osz.join(', '))}</div>` : ''}
           </div>
         </div>
@@ -2742,9 +2841,17 @@ function renderDetailSheet(resetScroll = false) {
 
       <div class="card">
         <div class="chead">
-          <span class="ctitle">📈 Price History (Inline)</span>
-          <span class="mpill">${h.warming ? "⏳ Syncing... · " : ""}${ptsAll.length} pts</span>
+          <span class="ctitle">📈 Price History</span>
+          <div style="display:flex;align-items:center;gap:5px">
+            <span class="mpill">${S.detailHistLoading ? '⏳ Loading...' : ((h.warming ? '⏳ Syncing... · ' : '') + ptsAll.length + ' pts')}</span>
+            <button class="btn sm" style="width:auto;padding:0 7px;min-height:24px;font-size:11px" data-act="refreshHist" data-pid="${p.id}" ${S.detailHistLoading ? 'disabled' : ''}>↻</button>
+          </div>
         </div>
+        ${!S.detailHistLoading && (h.fetched_at_str || h.elapsed_s != null) ? (() => {
+          const gSpd = h.elapsed_s != null ? ` · <b style="color:var(--ok)">⚡ ${h.elapsed_s}s</b>` : '';
+          const gCr = h.credits_used != null ? (Number(h.credits_used) > 0 ? ` · <b>${h.credits_used} cr</b>` : (String(h.source || '').includes('cache') ? ' · 0 cr (Cached)' : ' · 0 cr')) : '';
+          return `<div style="font-size:10.5px;color:var(--muted);margin-top:-3px">Synced: <b style="color:var(--text)">${esc(h.fetched_at_str || 'Just now')}</b>${gSpd}${gCr}</div>`;
+        })() : ''}
         <div class="brow c5">
           ${['24H','7D','30D','90D','All'].map(r => `<button class="btn sm ${S.detailHistRange === r ? 'pri' : ''}" data-hrange="${r}">${r}</button>`).join('')}
         </div>
@@ -3002,38 +3109,23 @@ function viewLogs() {
     </div>
 
     ${S.lloading && !ld ? '<div class="empty">Loading logs & analyse...</div>' : !ld ? '<div class="empty">Tap Go to load logs.</div>' : `
-      <div class="card">
-        <div class="chead">
-          <span class="ctitle">📊 Logs Analyse · ${esc(ld.label || 'Today')}</span>
-          <span class="mpill" style="color:${(st.err || 0) > 0 ? 'var(--warn)' : 'var(--ok)'}">${esc(st.ok_pct_str || '100%')} OK</span>
-        </div>
-        <div class="sgrid c4">
-          <div class="sbox"><div class="slbl">OK</div><div class="sval" style="color:var(--ok)">${st.ok || 0}</div></div>
-          <div class="sbox"><div class="slbl">Errors</div><div class="sval" style="color:var(--err)">${st.err || 0}</div></div>
-          <div class="sbox"><div class="slbl">Credits</div><div class="sval">${(st.credits || 0).toLocaleString('en-IN')}</div></div>
-          <div class="sbox"><div class="slbl">Alerts</div><div class="sval">${wk.alerts || 0}</div></div>
-        </div>
-        <div style="font-size:11px;color:var(--muted);line-height:1.45">
-          Auto: <b style="color:var(--text)">${autoA[0]}</b> (${autoA[1]} cr) ·
-          Tracks: <b style="color:var(--text)">${trkA[0]}</b> ·
-          Search: <b style="color:var(--text)">${srchA[0]}</b> ·
-          Refresh: <b style="color:var(--text)">${refA[0]}</b>
-        </div>
-        ${(st.stores || []).length ? `
-          <div style="font-size:11px;color:var(--muted)">
-            <b style="color:var(--text)">Stores:</b> ${st.stores.map(s => `${esc(s.name)} ${esc(s.pct)} (${s.checks} chk · ${s.cr} cr${s.err ? ' · ⚠' + s.err : ''})`).join(' · ')}
+      <div class="card" style="padding:9px 11px;gap:6px">
+        <div class="chead" style="gap:6px">
+          <span class="ctitle" style="font-size:11.5px">📊 ${esc(ld.label || 'Today')} · <b style="color:var(--ok)">${st.ok || 0} OK</b> · <b style="color:var(--err)">${st.err || 0} Err</b> · ${(st.credits || 0).toLocaleString('en-IN')} cr</span>
+          <div style="display:flex;gap:4px;flex-shrink:0">
+            <button class="btn sm" style="width:auto;padding:0 7px;min-height:26px;font-size:11px" data-act="toggleLogStats">${S.logStatsOpen ? '▴' : '▾'}</button>
+            <button class="btn sm" style="width:auto;padding:0 7px;min-height:26px;font-size:11px" data-act="reloadLogs">↻</button>
+            <button class="btn sm pri" style="width:auto;padding:0 7px;min-height:26px;font-size:11px" data-act="copyActivityLogs">📋</button>
+            ${isAdm ? `<button class="btn sm err" style="width:auto;padding:0 7px;min-height:26px;font-size:11px" data-act="clearAllLogs">🗑️</button>` : ''}
           </div>
-        ` : ''}
-        ${(st.spenders || []).length ? `
-          <div style="font-size:11px;color:var(--muted)">
-            <b style="color:var(--text)">Top Spenders:</b> ${st.spenders.slice(0, 3).map((x, i) => `${i + 1}. ${esc(x.name)} (${x.cr} cr)`).join(' · ')}
+        </div>
+        ${S.logStatsOpen ? `
+          <div style="font-size:11px;color:var(--muted);line-height:1.45">
+            Auto: <b style="color:var(--text)">${autoA[0]}</b> (${autoA[1]} cr) · Tracks: <b style="color:var(--text)">${trkA[0]}</b> · Search: <b style="color:var(--text)">${srchA[0]}</b> · Refresh: <b style="color:var(--text)">${refA[0]}</b> · Alerts: <b style="color:var(--text)">${wk.alerts || 0}</b>
           </div>
+          ${(st.stores || []).length ? `<div style="font-size:11px;color:var(--muted)"><b style="color:var(--text)">Stores:</b> ${st.stores.map(s => `${esc(s.name)} ${esc(s.pct)} (${s.checks} chk · ${s.cr} cr${s.err ? ' · ⚠' + s.err : ''})`).join(' · ')}</div>` : ''}
+          ${(st.spenders || []).length ? `<div style="font-size:11px;color:var(--muted)"><b style="color:var(--text)">Top Spenders:</b> ${st.spenders.slice(0, 3).map((x, i) => `${i + 1}. ${esc(x.name)} (${x.cr} cr)`).join(' · ')}</div>` : ''}
         ` : ''}
-
-        ${isAdm
-          ? `<div class="brow c2"><button class="btn sm" data-act="reloadLogs">↻ Refresh</button><button class="btn sm pri" data-act="copyActivityLogs">📋 Copy Activity</button></div>
-             <div class="brow c2"><button class="btn sm pri" data-act="copyAllLogsCombined">📋 Copy All (Render + Activity)</button><button class="btn sm err" data-act="clearAllLogs">🗑️ Clear</button></div>`
-          : `<div class="brow c2"><button class="btn sm" data-act="reloadLogs">↻ Refresh</button><button class="btn sm pri" data-act="copyActivityLogs">📋 Copy Logs</button></div>`}
       </div>
 
       <div class="card">
@@ -3099,11 +3191,11 @@ function viewAdmin() {
         <button class="btn sm err" data-act="pruneKeys">🧹 Expired</button>
       </div>
       <div class="card">
-        <div class="chead"><span class="ctitle">💳 Credit Store · Keys (${keys.length})</span><span class="mpill">${Number(adm.pool_rem || 0).toLocaleString('en-IN')} cr</span></div>
-        ${!keys.length ? '<div class="empty" style="padding:12px">No API keys added.</div>' : keys.map((k, i) => `
+        <div class="chead"><span class="ctitle">🌐 IP API · Keys (${keys.length})</span><span class="mpill">${Number(adm.pool_rem || 0).toLocaleString('en-IN')} cr</span></div>
+        ${!keys.length ? '<div class="empty" style="padding:12px">No IP API keys added.</div>' : keys.map((k, i) => `
           <div class="chkrow">
             <div style="min-width:0">
-              <div style="font-size:12px;font-weight:900">#${i + 1} ${esc(k.masked || 'Key')}</div>
+              <div style="font-size:12px;font-weight:900">#${i + 1} · IP API · ${esc(k.masked || 'Key')}</div>
               <div style="font-size:10.5px;color:var(--muted)">${k.rem != null ? Number(k.rem).toLocaleString('en-IN') + ' cr' : 'Unchecked'}${k.exp ? ' · Exp: ' + esc(k.exp) : ''}</div>
             </div>
             <button class="btn sm err" style="width:56px;flex-shrink:0" data-act="rmKey" data-idx="${k.idx}">Del</button>
@@ -3210,13 +3302,10 @@ function viewAdmin() {
               ${rd.problems.map(pr => `<div class="tli-sub" style="color:var(--text)">• ${esc(pr)}</div>`).join('')}
             </div>
           ` : `<div style="font-size:11.5px;color:var(--ok)">✅ Koi server problem detect nahi hui — sab smooth chal raha hai.</div>`}
-          <div class="brow c2">
-            <button class="btn sm pri" data-act="checkRender">↻ Check Now</button>
-            <button class="btn sm" data-act="copyRenderLogs">📋 Copy Render</button>
-          </div>
-          <div class="brow c2">
-            <button class="btn sm pri" data-act="copyAllLogsCombined">📋 Copy All (Render + Activity)</button>
-            <button class="btn sm" data-act="dlRenderLogs">⬇️ Save .txt</button>
+          <div class="brow c3">
+            <button class="btn sm pri" data-act="checkRender">↻ Check</button>
+            <button class="btn sm" data-act="copyRenderLogs">📋 Copy</button>
+            <button class="btn sm" data-act="dlRenderLogs">⬇️ .txt</button>
           </div>
         `}
       </div>
@@ -3608,10 +3697,49 @@ document.addEventListener('click', async (e) => {
       const pid = Number(actEl.dataset.pid);
       actEl.disabled = true; actEl.textContent = '...';
       toast('Live scrape chal raha hai...');
-      await api('POST', 'product/refresh', { pid });
-      await loadData(true);
-      await openDeal(pid);
-      toast('Live price updated!');
+      try {
+        const r = await api('POST', 'product/refresh', { pid });
+        if (r && r.product && S.data && Array.isArray(S.data.products)) {
+          const idx = S.data.products.findIndex(x => x.id === pid);
+          if (idx >= 0) S.data.products[idx] = r.product;
+          else S.data.products.unshift(r.product);
+        }
+        if (r && r.elapsed_s != null) {
+          S.lastScrapeMeta[pid] = { s: r.elapsed_s, cr: r.credits_used };
+        }
+        if (S.detailPid === pid) renderDetailSheet(false);
+        renderMain();
+        const spdTxt = (r && r.elapsed_s != null) ? (`⚡ Updated in ${r.elapsed_s}s` + (r.credits_used != null ? ` · ${r.credits_used} cr` : '')) : 'Live price updated!';
+        toast(spdTxt);
+        loadData(true);
+      } catch (err) {
+        actEl.disabled = false; actEl.textContent = '↻ Refresh';
+        toast(err && err.message ? err.message : 'Refresh failed');
+      }
+      return;
+    }
+
+    if (act === 'refreshHist') {
+      const pid = Number(actEl.dataset.pid);
+      S.detailHistLoading = true;
+      renderDetailSheet(false);
+      toast('Live price graph sync ho raha hai...');
+      try {
+        const hr = await api('POST', 'product/history', { pid, force: true });
+        if (S.detailPid === pid) {
+          S.detailHist = hr;
+          S.detailHistLoading = false;
+          S.histCache = S.histCache || {};
+          S.histCache[pid] = { t: Date.now(), d: hr };
+          renderDetailSheet(false);
+        }
+        const crS = (hr && Number(hr.credits_used || 0) > 0) ? ` · ${hr.credits_used} cr` : ' · 0 cr';
+        toast(`📈 Graph synced in ${(hr && hr.elapsed_s != null) ? hr.elapsed_s : '?'}s${crS}`);
+        loadData(true);
+      } catch (err) {
+        if (S.detailPid === pid) { S.detailHistLoading = false; renderDetailSheet(false); }
+        toast(err && err.message ? err.message : 'Graph sync failed');
+      }
       return;
     }
 
@@ -3702,9 +3830,8 @@ document.addEventListener('click', async (e) => {
       const cName = actEl.dataset.cname || 'Colour';
       if (exPid > 0 && (S.data.products || []).some(x => x.id === exPid)) {
         closeModal();
-        S.detailPid = exPid;
         S.detailGalIdx = 0;
-        renderDetailSheet(true);
+        openDeal(exPid);
         toast(`Switched to ${cName}`);
         return;
       }
@@ -3712,17 +3839,24 @@ document.addEventListener('click', async (e) => {
       actEl.disabled = true; actEl.textContent = 'Loading…';
       try {
         const res = await api('POST', 'product/color', { url: actEl.dataset.url });
-        await loadData(true);
         const newPid = Number((res && res.pid) || 0);
+        if (res && res.product && S.data && Array.isArray(S.data.products)) {
+          const idx = S.data.products.findIndex(x => x.id === newPid);
+          if (idx >= 0) S.data.products[idx] = res.product;
+          else S.data.products.unshift(res.product);
+        }
+        if (newPid > 0 && res && res.elapsed_s != null) {
+          S.lastScrapeMeta[newPid] = { s: res.elapsed_s, cr: res.credits_used };
+        }
         closeModal();
         if (newPid > 0 && (S.data.products || []).some(x => x.id === newPid)) {
-          S.detailPid = newPid;
           S.detailGalIdx = 0;
-          renderDetailSheet(true);
-          toast(`Switched to ${cName}!`);
+          openDeal(newPid);
+          toast(`⚡ ${cName} (${res.elapsed_s != null ? res.elapsed_s + 's' : 'done'})`);
         } else {
           toast(`${cName} tracked!`);
         }
+        loadData(true);
       } catch (err) {
         actEl.disabled = false; actEl.textContent = prevTxt;
         toast(err && err.message ? err.message : 'Colour load failed');
@@ -3903,6 +4037,7 @@ document.addEventListener('click', async (e) => {
     }
 
     if (act === 'searchLogs') { S.lq = (document.getElementById('logQInp')?.value || '').trim(); S.lpage = 1; loadLogs(); return; }
+    if (act === 'toggleLogStats') { S.logStatsOpen = !S.logStatsOpen; renderMain(); return; }
     if (act === 'reloadLogs') { loadLogs(); return; }
     if (act === 'copyActivityLogs') {
       const ld = S.ldata || {};

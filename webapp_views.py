@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_views.py | v67 · 19 Dec 2026 · 08:05 AM IST
+# DMRX ALERT | webapp_views.py | v69 · 19 Dec 2026 · 08:42 AM IST
 """
 DMRX ALERT — Zero-OOM Dark-Mode Telegram Mini-App Views (Pure Stdlib)
 Serves:
@@ -1086,6 +1086,8 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
         # --- SMART HYBRID Routing (proven on live Render Deploy #39):
         #   1) T0a productData JSON: Render IP is NOT blocked (200 OK in ~0.3s, 0 cr) -> keep BOTH (Direct first, ScraperAPI fallback!)
         #   2) HTML page (price-in-india): Render IP IS blocked (403) -> skip direct HTML when ScraperAPI keys exist, go straight to T2 ScraperAPI! ---
+        _t_bh0 = time.monotonic()
+        bh_credits = 0
         api_keys = _get_active_scraperapi_keys(db) if (allow_paid and db is not None) else []
         _t0_cands = _extract_bh_pos_pid(clean_u, sku=sku)
 
@@ -1135,6 +1137,14 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
                             max_bytes=1_500_000,
                         )
                         t0_tag = f"{t0_tag}/sapi:{_st0}" if t0_tag != "skip" else f"sapi:{_st0}"
+                        if _st0 == 200:
+                            bh_credits += 1
+                            try:
+                                import scraper as _sc_d0
+                                if _t0_key in _sc_d0._KEY_LAST_REMAINING and isinstance(_sc_d0._KEY_LAST_REMAINING[_t0_key], int):
+                                    _sc_d0._KEY_LAST_REMAINING[_t0_key] = max(0, _sc_d0._KEY_LAST_REMAINING[_t0_key] - 1)
+                            except Exception:
+                                pass
                         if _st0 == 200 and _b0 and _b0.lstrip().startswith("{"):
                             _j0 = json.loads(_b0)
                             _c0, _st_d0, _qp0 = _parse_bh_productdata_json(_j0, _slug, _pos_id)
@@ -1280,6 +1290,14 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
                         logger.info("[PERF] HIST_TIER tier=%s status=%d len=%dk ms=%d", tname, st_s, len(html_s or "") // 1024, int((time.monotonic() - _t_ht) * 1000))
                         sa_fin = hdrs_s.get("sa-final-url") or hdrs_s.get("x-final-url") or ""
                         if st_s == 200 and html_s:
+                            _t_cost = 10 if tname == "sapi_prem" else (5 if tname == "sapi_render" else 1)
+                            bh_credits += _t_cost
+                            try:
+                                import scraper as _sc_dt
+                                if ak in _sc_dt._KEY_LAST_REMAINING and isinstance(_sc_dt._KEY_LAST_REMAINING[ak], int):
+                                    _sc_dt._KEY_LAST_REMAINING[ak] = max(0, _sc_dt._KEY_LAST_REMAINING[ak] - _t_cost)
+                            except Exception:
+                                pass
                             real_tries += 1
                             _ingest_html(html_s, sa_fin)
 
@@ -1312,7 +1330,10 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
                 if _qt not in pts_map:
                     pts_map[_qt] = _qp
         res = _finalize_history_result(pts_map, stats, comp)
-        diag_str = f"T0:{t0_tag} T1:{t1_tag} T2:{t2_tag} T3:{t3_tag} T4:{t4_tag} len:{last_len//1024}k pd:{int(has_pd)} k:{len(api_keys)}"
+        res["credits_used"] = int(bh_credits)
+        res["elapsed_s"] = round(time.monotonic() - _t_bh0, 1)
+        res["fetched_at"] = int(time.time())
+        diag_str = f"T0:{t0_tag} T1:{t1_tag} T2:{t2_tag} T3:{t3_tag} T4:{t4_tag} len:{last_len//1024}k pd:{int(has_pd)} k:{len(api_keys)} cr:{bh_credits}"
         res["diag"] = diag_str
         logger.info(
             "[HIST] %s pts=%d atl=%d ath=%d avg=%d cmp=%d url=%s",
@@ -1337,6 +1358,9 @@ def _fetch_buyhatke_history(product_url: str, db=None, allow_paid: bool = True, 
         if _fb_clean and _fb_clean != clean_u and allow_paid and db is not None:
             fb_res = _fetch_buyhatke_history(_fb_clean, db=db, allow_paid=True, force=force, fallback_url="")
             if fb_res and (fb_res.get("points") or fb_res.get("atl")):
+                fb_res["credits_used"] = int(bh_credits) + int(fb_res.get("credits_used") or 0)
+                fb_res["elapsed_s"] = round(time.monotonic() - _t_bh0, 1)
+                fb_res["fetched_at"] = int(time.time())
                 with _HIST_CACHE_LOCK:
                     _HIST_CACHE[clean_u] = (time.time(), _HIST_TTL_OK, fb_res)
                 _db_set_hist_cache(db, clean_u, fb_res)
@@ -1627,7 +1651,7 @@ def _build_local_points(db, prod: Product) -> List[dict]:
     return points
 
 
-def get_history_data_json(db, product_id: int, force: bool = False) -> Optional[Dict[str, object]]:
+def get_history_data_json(db, product_id: int, force: bool = False, chat_id: int = 0) -> Optional[Dict[str, object]]:
     """Async JSON endpoint payload for /history_data so /history renders in <50ms with a live % loader."""
     t0 = time.monotonic()
     _h_src = "local"
@@ -1691,7 +1715,35 @@ def get_history_data_json(db, product_id: int, force: bool = False) -> Optional[
         atl = int(prod.all_time_low or 0) or cur
         ath = int(prod.all_time_high or 0) or cur
         avg = int(prod.avg_price or 0) or cur
-    logger.info("[PERF] HIST_TOTAL pid=%d src=%s pts=%d ms=%d", product_id, _h_src, len(points), int((time.monotonic() - t0) * 1000))
+    elapsed_s = round(time.monotonic() - t0, 1)
+    bh_credits = int(bh_data.get("credits_used") or 0) if _h_src in ("live", "live_force") else 0
+    if _h_src in ("live", "live_force") and db is not None:
+        try:
+            from database import ActivityLog as _ALog
+            _g_det = (
+                f"📈 {len(points)} pts · Low ₹{atl:,} · High ₹{ath:,} · ({elapsed_s:.1f}s)"
+                if has_bh
+                else f"Graph empty · ({elapsed_s:.1f}s)"
+            )
+            db.add(_ALog(
+                event_type="GRAPH",
+                status="OK" if has_bh else "ERR",
+                site_url=(prod.url or "")[:500],
+                product_title=(prod.title or prod.brand or "Product")[:240],
+                details=_g_det,
+                chat_id=int(chat_id or 0) or None,
+                credits_used=bh_credits,
+            ))
+            db.commit()
+        except Exception as _lge:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.debug("GRAPH ActivityLog write skipped: %s", _lge)
+    logger.info("[PERF] HIST_TOTAL pid=%d src=%s pts=%d cr=%d ms=%d", product_id, _h_src, len(points), bh_credits, int((time.monotonic() - t0) * 1000))
+    _f_ts = int(bh_data.get("fetched_at") or time.time())
+    _f_str = datetime.fromtimestamp(_f_ts, tz=IST).strftime("%d %b · %I:%M %p IST").lstrip("0")
     return {
         "points": points,
         "warming": bool(_hist_warming),
@@ -1701,7 +1753,11 @@ def get_history_data_json(db, product_id: int, force: bool = False) -> Optional[
         "compare": bh_compare,
         "has_bh": has_bh,
         "bh_pts": len(bh_pts),
-        "elapsed_s": round(time.monotonic() - t0, 1),
+        "elapsed_s": elapsed_s,
+        "credits_used": bh_credits,
+        "source": _h_src,
+        "fetched_at": _f_ts,
+        "fetched_at_str": _f_str,
     }
 
 
@@ -2373,15 +2429,19 @@ async function loadAsyncHistory(isForce) {{
       if (eAtl && d.atl > 0) eAtl.textContent = "₹" + Number(d.atl).toLocaleString("en-IN");
       if (eAth && d.ath > 0) eAth.textContent = "₹" + Number(d.ath).toLocaleString("en-IN");
       if (eAvg && d.avg > 0) eAvg.textContent = "₹" + Number(d.avg).toLocaleString("en-IN");
+      const _crVal = Number(d.credits_used || 0);
+      const _isC = String(d.source || "").includes("cache");
+      const _crLbl = _crVal > 0 ? (_crVal + " cr") : (_isC ? "0 cr · Cached" : "0 cr");
+      const _fAt = d.fetched_at_str ? (" · " + d.fetched_at_str) : "";
       if (d.has_bh) {{
-        txt.textContent = `✅ Full history synced in ${{totalS}}s (${{d.bh_pts || d.points.length}} pts)`;
-        hToast(`${{Number(totalS) >= 5 ? "🐢" : "⚡"}} Graph · ${{totalS}}s (${{d.bh_pts || d.points.length}} pts)`);
+        txt.textContent = `✅ Synced: ${{d.fetched_at_str || "Just now"}} · ${{totalS}}s · ${{_crLbl}} (${{d.bh_pts || d.points.length}} pts)`;
+        hToast(`${{Number(totalS) >= 5 ? "🐢" : "⚡"}} Graph · ${{totalS}}s · ${{_crLbl}}`);
         const bw = document.getElementById("srcBadgeWrap");
-        if (bw) bw.innerHTML = '<span class="badge pill-green">⚡ Full History</span>';
-        setTimeout(() => {{ box.style.display = "none"; }}, 1200);
+        if (bw) bw.innerHTML = `<span class="badge pill-green">⚡ ${{totalS}}s · ${{_crLbl}}${{_fAt}}</span>`;
+        setTimeout(() => {{ box.style.display = "none"; }}, 1400);
       }} else {{
-        txt.textContent = `⚠️ Archive empty (${{totalS}}s) — tap to retry`;
-        hToast(`⚠️ Graph empty · ${{totalS}}s`);
+        txt.textContent = `⚠️ Archive empty (${{totalS}}s · ${{_crLbl}}) — tap to retry`;
+        hToast(`⚠️ Graph empty · ${{totalS}}s · ${{_crLbl}}`);
         bar.style.background = "#f59e0b";
         box.style.cursor = "pointer";
         box.onclick = () => {{ box.onclick = null; bar.style.background = ""; loadAsyncHistory(true); }};

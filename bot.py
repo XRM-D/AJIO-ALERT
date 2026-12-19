@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v67 · 19 Dec 2026 · 08:05 AM IST
+# DMRX ALERT | bot.py | v69 · 19 Dec 2026 · 08:42 AM IST
 import asyncio
 import time
 import csv
@@ -2668,7 +2668,7 @@ def _render_admin_user_logs_bundle(
     tot_logs = len(user_logs)
 
     if fm == "check":
-        filtered = [r for r in user_logs if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "COLOR_SWITCH", "EXP_SEARCH", "EXP_TRACK")]
+        filtered = [r for r in user_logs if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "COLOR_SWITCH", "EXP_SEARCH", "EXP_TRACK", "GRAPH")]
         mode_tag = "CHECKS"
     elif fm == "alert":
         filtered = [r for r in user_logs if r.event_type in ("ALERT_HIT", "ALERT_SAVE", "ALERT_BULK") or r.status == "ALERT"]
@@ -3302,7 +3302,7 @@ def _format_box_log_entry(r, u_map: Optional[Dict[int, str]] = None, show_user: 
     ts_s = _fmt_ist_short_hm(r.created_at)
 
     # Actor icon: 🤖 for bot/auto/alert-hit vs 👤 for user-triggered actions
-    is_user_act = et in ("TRACK", "REFRESH", "COLOR_SWITCH", "ALERT_SAVE", "ALERT_BULK", "EXP_SEARCH", "EXP_TRACK", "SETTINGS", "CIRCUIT_RESET")
+    is_user_act = et in ("TRACK", "REFRESH", "COLOR_SWITCH", "ALERT_SAVE", "ALERT_BULK", "EXP_SEARCH", "EXP_TRACK", "GRAPH", "SETTINGS", "CIRCUIT_RESET")
     actor_ic = "👤" if is_user_act else "🤖"
 
     plat_code = detect_platform(r.site_url or "")
@@ -3401,6 +3401,7 @@ def _format_box_log_entry(r, u_map: Optional[Dict[int, str]] = None, show_user: 
             "COLOR_SWITCH": ("🎨", "COLOUR SWITCH"),
             "EXP_SEARCH": ("🔍", "AJIO SEARCH"),
             "EXP_TRACK": ("📌", "SEARCH TRACK"),
+            "GRAPH": ("📈", "PRICE GRAPH"),
             "ALERT_BULK": ("🔔", "ALERTS BULK"),
             "CIRCUIT_RESET": ("🔄", "LINK RESET"),
             "CIRCUIT_BACKOFF": ("⏳", "AUTO BACKOFF"),
@@ -3419,7 +3420,7 @@ def _format_box_log_entry(r, u_map: Optional[Dict[int, str]] = None, show_user: 
         if not m_live and not m_pay and det:
             clean_d = det.split("|")[0].strip()[:58]
             rows.append(f"┃ 📌 Note   ▸ {html.escape(clean_d)}")
-        if cr_n > 0 or et in ("TRACK", "REFRESH", "AUTO_CHECK", "CHECK_ALL", "EXP_SEARCH"):
+        if cr_n > 0 or et in ("TRACK", "REFRESH", "AUTO_CHECK", "CHECK_ALL", "EXP_SEARCH", "GRAPH"):
             rows.append(f"┃ 💸 Cost   ▸ {cr_n} cr")
         if m_spd:
             rows.append(f"┃ ⏱️ Speed  ▸ {m_spd.group(1)}s")
@@ -3463,7 +3464,7 @@ def _render_logs_viewer(filter_mode: str = "all", page: int = 0) -> Tuple[str, I
                 ok_cnt += 1
 
         if filter_mode == "check":
-            filtered = [r for r in all_rows if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "COLOR_SWITCH")]
+            filtered = [r for r in all_rows if r.event_type in ("TRACK", "AUTO_CHECK", "CHECK_ALL", "REFRESH", "COLOR_SWITCH", "GRAPH")]
             mode_tag = "CHECKS"
         elif filter_mode == "alert":
             filtered = [r for r in all_rows if r.event_type in ("ALERT_HIT", "ALERT_SAVE") or r.status == "ALERT"]
@@ -3655,7 +3656,7 @@ def _render_logs_analytics_bundle(db, range_key: str = "all") -> Tuple[str, str,
     prod_spend: Dict[str, List[Any]] = {}  # key -> [display_label, checks, credits]
     recent_errs: List[str] = []
 
-    CHECK_TYPES = {"AUTO_CHECK", "CHECK_ALL", "TRACK", "EXP_TRACK", "REFRESH", "COLOR_SWITCH", "EXP_SEARCH", "ERROR"}
+    CHECK_TYPES = {"AUTO_CHECK", "CHECK_ALL", "TRACK", "EXP_TRACK", "REFRESH", "COLOR_SWITCH", "EXP_SEARCH", "GRAPH", "ERROR"}
     PROD_CHECK_TYPES = {"AUTO_CHECK", "CHECK_ALL", "TRACK", "EXP_TRACK", "REFRESH", "COLOR_SWITCH"}
 
     for r in rows:
