@@ -1,4 +1,4 @@
-# DMRX ALERT | bot.py | v66 · 19 Dec 2026 · 07:55 AM IST
+# DMRX ALERT | bot.py | v67 · 19 Dec 2026 · 08:05 AM IST
 import asyncio
 import time
 import csv
@@ -10213,6 +10213,17 @@ async def handle_tag_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     ok = await _ensure_access(chat_id, update.effective_user, context, reply_fn=msg.reply_text)
     if not ok:
+        return
+    # If user shared a product card (photo + link/ART in caption from Ajio/Flipkart/Amazon/Myntra app),
+    # route straight to handle_text instead of running tag OCR on the product photo!
+    cap_txt = (msg.caption or "").strip()
+    if cap_txt and (
+        re.search(r"https?://\S+", cap_txt, flags=re.I)
+        or re.search(r"\b(?:ajio\.com|ajioapps\.onelink\.me|flipkart\.com|fkrt\.it|amazon\.in|amzn\.in|amzn\.to|myntra\.com)\S*", cap_txt, flags=re.I)
+        or re.search(r"\b[4-7]\d{8,11}\b", cap_txt)
+    ):
+        logger.info("[PHOTO] Caption contains product link/ART — routing to handle_text (skipping OCR) for chat=%s", chat_id)
+        await handle_text(update, context, _override_text=cap_txt)
         return
     has_photo = bool(msg.photo)
     has_doc_img = bool(msg.document and ((msg.document.mime_type or "").lower().startswith("image/") or (msg.document.file_name or "").lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".heic"))))

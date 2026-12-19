@@ -1,4 +1,4 @@
-# DMRX ALERT | webapp_app.py | v66 · 19 Dec 2026 · 07:55 AM IST
+# DMRX ALERT | webapp_app.py | v67 · 19 Dec 2026 · 08:05 AM IST
 """DMRX ALERT — Full-Feature Telegram Mini App (/app).
 
 Complete bot control inside Telegram WebView (all user & admin features):
